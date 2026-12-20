@@ -750,6 +750,7 @@ pub(crate) struct Core {
     pub(crate) program: Program,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) ir: ir::IrArena,
+    pub(crate) aliases: lower::TypeAliases,
     pub(crate) root: ir::LambdaId,
     pub(crate) inferred: typer::Inferred,
     pub(crate) expanded: String,
@@ -937,6 +938,7 @@ fn compile_core_with_budget(
     Ok(Core {
         program,
         ir: lowered.ir,
+        aliases,
         root: lowered.root,
         inferred,
         expanded,
@@ -956,7 +958,8 @@ pub(crate) fn compile_with(
 ) -> Result<Compiled, Diagnostic> {
     let mut budget = budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
     let core = compile_core_with_budget(dialect, name, source, &mut budget)?;
-    let signature = signature::from_inferred(&core.inferred, &core.ir, core.root)?;
+    let signature =
+        signature::from_inferred(&core.inferred, Some(&core.aliases), &core.ir, core.root)?;
     Ok(Compiled {
         program: core.program,
         signature,

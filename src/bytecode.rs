@@ -94,6 +94,7 @@ pub(crate) enum Op {
     MakeVariant {
         enum_name: Arc<str>,
         tag: Arc<str>,
+        ordinal: u32,
         has_payload: bool,
     },
     GetField(Arc<str>),
@@ -1236,7 +1237,16 @@ impl Compiler<'_> {
                             }
                             None => {
                                 let enum_name = self.ir.str_arc(self.ir.enum_def(enum_id).name);
-                                vals.push(Value::variant(enum_name, self.ir.str_arc(tag), None));
+                                let ordinal = self
+                                    .ir
+                                    .enum_variant_ordinal(enum_id, self.ir.str(tag))
+                                    .unwrap_or(0);
+                                vals.push(Value::variant_with_ordinal(
+                                    enum_name,
+                                    self.ir.str_arc(tag),
+                                    ordinal,
+                                    None,
+                                ));
                             }
                         },
                         ExprNode::If {
@@ -1329,9 +1339,14 @@ impl Compiler<'_> {
                 ConstTask::FinishVariant { enum_id, tag, .. } => {
                     let payload_val = vals.pop().expect("variant payload");
                     let enum_name = self.ir.str_arc(self.ir.enum_def(enum_id).name);
-                    vals.push(Value::variant(
+                    let ordinal = self
+                        .ir
+                        .enum_variant_ordinal(enum_id, self.ir.str(tag))
+                        .unwrap_or(0);
+                    vals.push(Value::variant_with_ordinal(
                         enum_name,
                         self.ir.str_arc(tag),
+                        ordinal,
                         Some(payload_val),
                     ));
                 }
@@ -2035,10 +2050,15 @@ impl Compiler<'_> {
                 }
                 let enum_name = self.ir.str_arc(self.ir.enum_def(enum_id).name);
                 let tag_arc = self.ir.str_arc(tag);
+                let ordinal = self
+                    .ir
+                    .enum_variant_ordinal(enum_id, self.ir.str(tag))
+                    .unwrap_or(0);
                 stack.push(EmitTask::EmitOp {
                     op: Op::MakeVariant {
                         enum_name,
                         tag: tag_arc,
+                        ordinal,
                         has_payload: payload.is_some(),
                     },
                     pos,
@@ -2985,6 +3005,7 @@ mod variant_bytecode_tests {
             Op::MakeVariant {
                 enum_name,
                 tag,
+                ordinal: 1,
                 has_payload: true,
             } if enum_name.as_ref() == "Event" && tag.as_ref() == "Num"
         )));

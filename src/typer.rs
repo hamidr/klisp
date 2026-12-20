@@ -3,8 +3,8 @@ use crate::builtins::Builtin;
 #[cfg(feature = "modules")]
 use crate::ir::DefSigIr;
 use crate::ir::{
-    format_hint_ir, resolve_enum_into_arena, ExprId, ExprNode, HintId, IrArena, LambdaId, PatId,
-    PatNode, StrId,
+    format_hint_ir, resolve_enum_into_arena, resolve_hint_into_arena, ExprId, ExprNode, HintId,
+    IrArena, LambdaId, PatId, PatNode, StrId,
 };
 use crate::lower::TypeAliases;
 use crate::syntax::SymbolOrigin;
@@ -279,6 +279,10 @@ struct Checker<'a, 'b, 'g> {
     #[cfg(feature = "modules")]
     defs: BTreeMap<StrId, Scheme>,
     #[cfg(feature = "modules")]
+    def_sources: &'a [Option<Arc<str>>],
+    #[cfg(feature = "modules")]
+    private_defs: BTreeMap<StrId, Arc<str>>,
+    #[cfg(feature = "modules")]
     sig_insts: Vec<SigInst>,
     constraints: Vec<ClassConstraint>,
     recur_targets: Vec<RecurTarget>,
@@ -287,6 +291,7 @@ struct Checker<'a, 'b, 'g> {
     recover_pat_types: BTreeMap<PatId, crate::signature::BoundaryType>,
     lambda_effs: Vec<(LambdaId, EffectRowId)>,
     closed_alias_memo: BTreeMap<StrId, TypeId>,
+    opaque_inners: BTreeMap<NameId, TypeId>,
     current_def: Option<usize>,
     budget: Option<&'b mut crate::budget::CompileBudgetGuard<'g>>,
 }
@@ -668,7 +673,7 @@ fn check_contract_fails(
         }
         crate::contract::FailPolicy::Allowed(allowed) => {
             for ty in arena.canonical_fail_types_id(effects) {
-                let is_allowed = crate::signature::boundary_type_for_recover_id(arena, ty)
+                let is_allowed = crate::signature::boundary_type_for_recover_id(arena, None, ty)
                     .is_ok_and(|bt| allowed.contains(&bt));
                 if !is_allowed {
                     let pos = fail_origin_pos(arena, effects, ty, body_pos);
@@ -812,6 +817,10 @@ pub(crate) fn check_lambda_with_limits(
         #[cfg(feature = "modules")]
         defs: BTreeMap::new(),
         #[cfg(feature = "modules")]
+        def_sources: &[],
+        #[cfg(feature = "modules")]
+        private_defs: BTreeMap::new(),
+        #[cfg(feature = "modules")]
         sig_insts: Vec::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
@@ -820,6 +829,7 @@ pub(crate) fn check_lambda_with_limits(
         recover_pat_types: BTreeMap::new(),
         lambda_effs: Vec::new(),
         closed_alias_memo: BTreeMap::new(),
+        opaque_inners: BTreeMap::new(),
         current_def: None,
         budget: Some(budget),
     };
@@ -897,6 +907,8 @@ pub(crate) fn check_module_defs_with_limits(
     ir: &IrArena,
     aliases: &TypeAliases,
     defs: &[(Arc<str>, LambdaId)],
+    def_sources: &[Option<Arc<str>>],
+    def_privates: &[bool],
     sigs: &BTreeMap<Arc<str>, DefSigIr>,
     type_limits: crate::types::TypeLimits,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
@@ -924,6 +936,14 @@ pub(crate) fn check_module_defs_with_limits(
         check_contract_arity(contract, lam.params_len as usize, lam.pos)
             .map_err(|e| e.with_def_if_none(target_idx))?;
     }
+    let mut private_defs = BTreeMap::new();
+    for (idx, (name, _)) in defs.iter().enumerate() {
+        if def_privates.get(idx).copied().unwrap_or(false) {
+            if let (Some(name_id), Some(Some(src))) = (ir.lookup_str(name), def_sources.get(idx)) {
+                private_defs.insert(name_id, Arc::clone(src));
+            }
+        }
+    }
     let sccs = scc_order_ir(ir, defs);
     let mut c = Checker {
         ir,
@@ -938,6 +958,8 @@ pub(crate) fn check_module_defs_with_limits(
         pipe_sources,
         pure_fns,
         defs: BTreeMap::new(),
+        def_sources,
+        private_defs,
         sig_insts: Vec::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
@@ -946,6 +968,7 @@ pub(crate) fn check_module_defs_with_limits(
         recover_pat_types: BTreeMap::new(),
         lambda_effs: Vec::new(),
         closed_alias_memo: BTreeMap::new(),
+        opaque_inners: BTreeMap::new(),
         current_def: None,
         budget: Some(budget),
     };
@@ -1359,6 +1382,17 @@ impl Checker<'_, '_, '_> {
                     )
                 }
             }
+            (Want::Ord, TypeNode::Enum { name, .. }) => {
+                let name_str = self.infer.arena.name(name);
+                if self.aliases.enum_is_ord(name_str) {
+                    (true, String::new())
+                } else {
+                    (
+                        false,
+                        format!("defdata type `{name_str}` does not support ordering comparisons"),
+                    )
+                }
+            }
             (Want::Ord, _) => (
                 false,
                 format!(
@@ -1386,6 +1420,17 @@ impl Checker<'_, '_, '_> {
                     (
                         false,
                         format!("opaque type `{name_str}` is not opted in as {what}"),
+                    )
+                }
+            }
+            (Want::Key(what), TypeNode::Enum { name, .. }) => {
+                let name_str = self.infer.arena.name(name);
+                if self.aliases.enum_is_key(name_str) {
+                    (true, String::new())
+                } else {
+                    (
+                        false,
+                        format!("defdata type `{name_str}` is not opted in as {what}"),
                     )
                 }
             }
@@ -2033,6 +2078,17 @@ impl Checker<'_, '_, '_> {
                     )
                 }
             }
+            (Want::Ord, TypeNode::Enum { name, .. }) => {
+                let name_str = self.infer.arena.name(name);
+                if self.aliases.enum_is_ord(name_str) {
+                    (true, String::new())
+                } else {
+                    (
+                        false,
+                        format!("defdata type `{name_str}` does not support ordering comparisons"),
+                    )
+                }
+            }
             (Want::Ord, _) => (
                 false,
                 format!(
@@ -2060,6 +2116,17 @@ impl Checker<'_, '_, '_> {
                     (
                         false,
                         format!("opaque type `{name_str}` is not opted in as {what}"),
+                    )
+                }
+            }
+            (Want::Key(what), TypeNode::Enum { name, .. }) => {
+                let name_str = self.infer.arena.name(name);
+                if self.aliases.enum_is_key(name_str) {
+                    (true, String::new())
+                } else {
+                    (
+                        false,
+                        format!("defdata type `{name_str}` is not opted in as {what}"),
                     )
                 }
             }
@@ -2238,6 +2305,67 @@ impl Checker<'_, '_, '_> {
             def_idx: None,
             kind: crate::diag::DiagnosticKind::Type,
         })
+    }
+
+    fn resolve_variant_types(
+        &mut self,
+        enum_id: crate::ir::EnumId,
+        tag: StrId,
+    ) -> Result<(TypeId, Option<Option<TypeId>>), TypeError> {
+        let enum_name_arc = self.ir.str_arc(self.ir.enum_def(enum_id).name);
+        let tag_str = self.ir.str(tag);
+        if self.aliases.is_script_opaque(&enum_name_arc) {
+            let opaque_name = self.infer.arena.intern_arc_name(enum_name_arc);
+            let opaque_ty = self.infer.arena.intern_opaque(opaque_name);
+            let payload_hint = self
+                .ir
+                .enum_variants(enum_id)
+                .iter()
+                .find(|&&(vt, _, _)| self.ir.str(vt) == tag_str)
+                .map(|&(_, p, _)| p);
+            let expected_opt = match payload_hint {
+                Some(Some(p_hint)) => {
+                    let alias_ir = self.aliases.ir();
+                    let resolved = self.aliases.resolved();
+                    let (arena, mut alloc) = self.infer.split_arena_var_alloc();
+                    let mut none = crate::budget::CompileBudgetGuard::new(None);
+                    let budget = self.budget.as_deref_mut().unwrap_or(&mut none);
+                    let payload_ty = resolve_hint_into_arena(
+                        self.ir,
+                        alias_ir,
+                        resolved,
+                        p_hint,
+                        arena,
+                        &mut self.closed_alias_memo,
+                        &mut || alloc.fresh_var(),
+                        budget,
+                    )
+                    .map_err(|d| TypeError {
+                        msg: d.message,
+                        pos: d.pos.unwrap_or_default(),
+                        def_idx: None,
+                        kind: crate::diag::DiagnosticKind::Type,
+                    })?;
+                    self.opaque_inners.insert(opaque_name, payload_ty);
+                    Some(Some(payload_ty))
+                }
+                Some(None) => Some(None),
+                None => None,
+            };
+            return Ok((opaque_ty, expected_opt));
+        }
+        let enum_ty = self.resolve_enum(enum_id)?;
+        let expected_opt = match self.infer.arena.node(enum_ty) {
+            TypeNode::Enum { start, len, .. } => self
+                .infer
+                .arena
+                .variant_slice(start, len)
+                .iter()
+                .find(|&&(vt, _)| self.infer.arena.name(vt) == tag_str)
+                .map(|&(_, p)| (p != u32::MAX).then_some(TypeId(p))),
+            _ => None,
+        };
+        Ok((enum_ty, expected_opt))
     }
 
     fn build_contract_param_types(
@@ -2524,6 +2652,7 @@ impl Checker<'_, '_, '_> {
             check_match_arms_ir(
                 self.ir,
                 &self.infer.arena,
+                &self.opaque_inners,
                 state.arms_start,
                 state.arms_len,
                 scrutinee_ty,
@@ -2595,6 +2724,7 @@ impl Checker<'_, '_, '_> {
                         && is_exhaustive_on_ir(
                             self.ir,
                             &self.infer.arena,
+                            &self.opaque_inners,
                             fail_ty,
                             &matching,
                             state.pos,
@@ -2939,19 +3069,10 @@ impl Checker<'_, '_, '_> {
                             tag,
                             payload,
                         } => {
-                            let enum_ty = self.resolve_enum(enum_id)?;
+                            let (enum_ty, expected_opt) =
+                                self.resolve_variant_types(enum_id, tag)?;
                             let enum_name = self.ir.str(self.ir.enum_def(enum_id).name);
                             let tag_str = self.ir.str(tag);
-                            let expected_opt = match self.infer.arena.node(enum_ty) {
-                                TypeNode::Enum { start, len, .. } => self
-                                    .infer
-                                    .arena
-                                    .variant_slice(start, len)
-                                    .iter()
-                                    .find(|&&(vt, _)| self.infer.arena.name(vt) == tag_str)
-                                    .map(|&(_, p)| (p != u32::MAX).then_some(TypeId(p))),
-                                _ => None,
-                            };
                             match (expected_opt, payload) {
                                 (Some(Some(expected)), Some(expr)) => {
                                     stack.push(ExprFrame::VariantAfterPayload {
@@ -3335,6 +3456,7 @@ impl Checker<'_, '_, '_> {
                         }
                         match crate::signature::boundary_type_for_recover_id(
                             &self.infer.arena,
+                            Some(self.aliases),
                             resolved_pat_ty,
                         ) {
                             Ok(bt) => {
@@ -3850,19 +3972,10 @@ impl Checker<'_, '_, '_> {
                             tag,
                             payload,
                         } => {
-                            let enum_ty = self.resolve_enum(enum_id)?;
+                            let (enum_ty, expected_opt) =
+                                self.resolve_variant_types(enum_id, tag)?;
                             let enum_name = self.ir.str(self.ir.enum_def(enum_id).name);
                             let tag_str = self.ir.str(tag);
-                            let expected_opt = match self.infer.arena.node(enum_ty) {
-                                TypeNode::Enum { start, len, .. } => self
-                                    .infer
-                                    .arena
-                                    .variant_slice(start, len)
-                                    .iter()
-                                    .find(|&&(vt, _)| self.infer.arena.name(vt) == tag_str)
-                                    .map(|&(_, p)| (p != u32::MAX).then_some(TypeId(p))),
-                                _ => None,
-                            };
                             match (expected_opt, payload) {
                                 (Some(Some(_)), Some(sub)) => {
                                     stack.push(PatFrame::Exit(id));
@@ -3951,19 +4064,8 @@ impl Checker<'_, '_, '_> {
                         payload: Some(sub),
                     } => {
                         let actual = vals.pop().expect("variant pat payload");
-                        let enum_ty = self.resolve_enum(enum_id)?;
-                        let tag_str = self.ir.str(tag);
-                        let expected = match self.infer.arena.node(enum_ty) {
-                            TypeNode::Enum { start, len, .. } => self
-                                .infer
-                                .arena
-                                .variant_slice(start, len)
-                                .iter()
-                                .find(|&&(vt, _)| self.infer.arena.name(vt) == tag_str)
-                                .and_then(|&(_, p)| (p != u32::MAX).then_some(TypeId(p)))
-                                .expect("variant payload type"),
-                            _ => unreachable!(),
-                        };
+                        let (enum_ty, expected_opt) = self.resolve_variant_types(enum_id, tag)?;
+                        let expected = expected_opt.flatten().expect("variant payload type");
                         self.expect(expected, actual, self.ir.pat_pos(sub))?;
                         vals.push(enum_ty);
                     }
@@ -3987,6 +4089,21 @@ impl Checker<'_, '_, '_> {
         if origin != SymbolOrigin::Prelude {
             if name_str == self.self_name {
                 return Ok(self.self_ty);
+            }
+            #[cfg(feature = "modules")]
+            if let Some(owner_src) = self.private_defs.get(&name) {
+                let current_src = self
+                    .current_def
+                    .and_then(|idx| self.def_sources.get(idx))
+                    .and_then(|s| s.as_deref());
+                if current_src != Some(owner_src.as_ref()) {
+                    return Err(TypeError {
+                        msg: format!("`{name_str}` is private to `{owner_src}`"),
+                        pos,
+                        def_idx: self.current_def,
+                        kind: crate::diag::DiagnosticKind::Type,
+                    });
+                }
             }
             #[cfg(feature = "modules")]
             if let Some(scheme) = self.defs.get(&name).cloned() {
@@ -5154,6 +5271,10 @@ mod tests {
             #[cfg(feature = "modules")]
             defs: BTreeMap::new(),
             #[cfg(feature = "modules")]
+            def_sources: &[],
+            #[cfg(feature = "modules")]
+            private_defs: BTreeMap::new(),
+            #[cfg(feature = "modules")]
             sig_insts: Vec::new(),
             constraints: Vec::new(),
             recur_targets: Vec::new(),
@@ -5162,6 +5283,7 @@ mod tests {
             recover_pat_types: BTreeMap::new(),
             lambda_effs: Vec::new(),
             closed_alias_memo: BTreeMap::new(),
+            opaque_inners: BTreeMap::new(),
             current_def: None,
             budget: None,
         }

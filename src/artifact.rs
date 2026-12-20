@@ -733,6 +733,7 @@ fn write_op(out: &mut String, op: &Op) {
         Op::MakeVariant {
             enum_name,
             tag,
+            ordinal,
             has_payload,
         } => {
             out.push_str("[\"variant\" ");
@@ -741,6 +742,10 @@ fn write_op(out: &mut String, op: &Op) {
             write_str(out, tag);
             out.push(' ');
             out.push_str(if *has_payload { "true" } else { "false" });
+            if *ordinal != 0 {
+                out.push(' ');
+                out.push_str(&ordinal.to_string());
+            }
             out.push(']');
         }
         Op::GetField(field) => {
@@ -3585,6 +3590,40 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
             Ok(Op::MakeVariant {
                 enum_name: Arc::from(enum_name),
                 tag: Arc::from(tag),
+                ordinal: 0,
+                has_payload: *has_payload,
+            })
+        }
+        (
+            "variant",
+            [_, Node {
+                kind: NodeKind::Str(raw_enum),
+                ..
+            }, Node {
+                kind: NodeKind::Str(raw_tag),
+                ..
+            }, Node {
+                kind: NodeKind::Bool(has_payload),
+                ..
+            }, Node {
+                kind: NodeKind::Int(raw_ord),
+                ..
+            }],
+        ) => {
+            let enum_name = decode_esc(raw_enum)?;
+            let tag = decode_esc(raw_tag)?;
+            if enum_name.is_empty() || tag.is_empty() {
+                return Err(ArtifactError::InvalidFormat(
+                    "variant op requires non-empty enum name and tag".to_string(),
+                ));
+            }
+            let ordinal = u32::try_from(*raw_ord).map_err(|_| {
+                ArtifactError::InvalidFormat("variant ordinal out of range".to_string())
+            })?;
+            Ok(Op::MakeVariant {
+                enum_name: Arc::from(enum_name),
+                tag: Arc::from(tag),
+                ordinal,
                 has_payload: *has_payload,
             })
         }
@@ -5675,6 +5714,7 @@ mod record_artifact_tests {
                 Op::MakeVariant {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Pending"),
+                    ordinal: 0,
                     has_payload: false,
                 },
                 Op::TryMatch {
@@ -5690,6 +5730,7 @@ mod record_artifact_tests {
                 Op::MakeVariant {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Signup"),
+                    ordinal: 1,
                     has_payload: true,
                 },
                 Op::TryMatch {
@@ -5745,6 +5786,7 @@ mod record_artifact_tests {
                 Op::MakeVariant {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Pending"),
+                    ordinal: 0,
                     has_payload: false,
                 },
                 Op::Return,
@@ -5759,6 +5801,7 @@ mod record_artifact_tests {
                 Op::MakeVariant {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Signup"),
+                    ordinal: 1,
                     has_payload: true,
                 },
                 Op::Return,
@@ -5773,6 +5816,7 @@ mod record_artifact_tests {
                 Op::MakeVariant {
                     enum_name: Arc::from(""),
                     tag: Arc::from("Pending"),
+                    ordinal: 0,
                     has_payload: false,
                 },
                 Op::Return,
@@ -5788,6 +5832,7 @@ mod record_artifact_tests {
                 Op::MakeVariant {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Id"),
+                    ordinal: 1,
                     has_payload: true,
                 },
                 Op::TryMatch {
@@ -5816,6 +5861,7 @@ mod record_artifact_tests {
                 Op::MakeVariant {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Pending"),
+                    ordinal: 0,
                     has_payload: false,
                 },
                 Op::TryMatch {

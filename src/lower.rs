@@ -82,6 +82,7 @@ impl TypeAliases {
                     first_forbidden: None,
                     is_concrete_boundary: true,
                     is_key_type: spec.is_key(),
+                    is_ord_type: spec.is_ord(),
                 },
             );
         }
@@ -112,11 +113,71 @@ impl TypeAliases {
         })
     }
 
+    pub(crate) fn enum_is_key(&self, name: &str) -> bool {
+        self.ir.lookup_str(name).is_some_and(|id| {
+            matches!(
+                self.ir.type_defs.get(&id),
+                Some(TypeDefEntry::Enum { key: true, .. })
+            )
+        })
+    }
+
+    pub(crate) fn enum_is_ord(&self, name: &str) -> bool {
+        self.ir.lookup_str(name).is_some_and(|id| {
+            matches!(
+                self.ir.type_defs.get(&id),
+                Some(TypeDefEntry::Enum { ord: true, .. })
+            )
+        })
+    }
+
+    pub(crate) fn is_script_opaque(&self, name: &str) -> bool {
+        self.ir.lookup_str(name).is_some_and(|id| {
+            matches!(
+                self.ir.type_defs.get(&id),
+                Some(TypeDefEntry::ScriptOpaque { .. })
+            )
+        })
+    }
+
+    pub(crate) fn script_opaque_inner_type(&self, name: &str) -> Option<crate::types::TypeId> {
+        let id = self.ir.lookup_str(name)?;
+        self.resolved.script_opaque_inner(id)
+    }
+
+    pub(crate) fn check_type_visible(&self, name: &str, current_source: &str, pos: Pos) -> Res<()> {
+        if current_source.is_empty() {
+            return Ok(());
+        }
+        let Some(id) = self.ir.lookup_str(name) else {
+            return Ok(());
+        };
+        let private_src = match self.ir.type_defs.get(&id) {
+            Some(TypeDefEntry::Alias {
+                private: true,
+                source,
+                ..
+            })
+            | Some(TypeDefEntry::Enum {
+                private: true,
+                source,
+                ..
+            }) if !source.is_empty() && source.as_str() != current_source => Some(source.as_str()),
+            _ => None,
+        };
+        if let Some(def_src) = private_src {
+            return Err(Diagnostic::new(
+                format!("type `{name}` is private to `{def_src}`"),
+                pos,
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn ir(&self) -> &IrArena {
         &self.ir
     }
 
-    #[allow(dead_code)]
     pub(crate) fn type_arena(&self) -> &TypeArena {
         &self.type_arena
     }
@@ -307,6 +368,7 @@ fn plain_item(node: &Syntax) -> Item<'_> {
 enum HintMode<'a> {
     Resolved {
         aliases: &'a TypeAliases,
+        source: &'a str,
         permissive: bool,
     },
     #[cfg(any(feature = "modules", feature = "include"))]
@@ -429,9 +491,13 @@ fn lower_symbol_hint(name: &str, pos: Pos, ir: &mut IrArena, mode: HintMode<'_>)
     match mode {
         HintMode::Resolved {
             aliases,
+            source,
             permissive,
         } => {
             if aliases.contains_name(name) {
+                if !permissive {
+                    aliases.check_type_visible(name, source, pos)?;
+                }
                 let s = ir.intern_str(name);
                 Ok(ir.push_hint(HintNode::Alias(s), pos))
             } else if !name.contains('/')
@@ -652,6 +718,7 @@ fn run_hint_tasks<'a>(
                     HintMode::Resolved {
                         aliases,
                         permissive,
+                        ..
                     } => {
                         if !permissive && !hint_is_key(ir, k_id, aliases.ir(), aliases.resolved()) {
                             return Err(Diagnostic::new(
@@ -670,6 +737,7 @@ fn run_hint_tasks<'a>(
                     HintMode::Resolved {
                         aliases,
                         permissive,
+                        ..
                     } => {
                         if !permissive && !hint_is_key(ir, k_id, aliases.ir(), aliases.resolved()) {
                             return Err(Diagnostic::new(
@@ -688,6 +756,7 @@ fn run_hint_tasks<'a>(
                     HintMode::Resolved {
                         aliases,
                         permissive,
+                        ..
                     } => {
                         if !permissive
                             && ir.hint_contains_open_record(ret, |n| aliases.alias_has_open(n))
@@ -708,6 +777,7 @@ fn run_hint_tasks<'a>(
                     HintMode::Resolved {
                         aliases,
                         permissive,
+                        ..
                     } if !permissive => {
                         if !ir.hint_is_concrete_boundary(ty_id, |n| {
                             aliases.alias_is_concrete_boundary(n)
@@ -1039,6 +1109,7 @@ pub(crate) fn lower_hint_to_ir(
         ir,
         HintMode::Resolved {
             aliases,
+            source: "",
             permissive,
         },
     )
@@ -1048,10 +1119,12 @@ fn items_with_mode<'a>(
     nodes: &'a [Syntax],
     ir: &mut IrArena,
     aliases: &TypeAliases,
+    source: &str,
     permissive: bool,
 ) -> Res<Vec<Item<'a>>> {
     let mode = HintMode::Resolved {
         aliases,
+        source,
         permissive,
     };
     let mut out = Vec::with_capacity(nodes.len());
@@ -1275,7 +1348,7 @@ fn parse_deftype_to_ir(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, Pos, DefM
     }
     let (flags, consumed) = parse_def_meta_tags(&children[1..], DefMetaKind::Deftype)?;
     let empty = TypeAliases::new();
-    let parsed = items_with_mode(&children[1 + consumed..], ir, &empty, false)?;
+    let parsed = items_with_mode(&children[1 + consumed..], ir, &empty, "", false)?;
     let [name_item, rhs_item] = parsed.as_slice() else {
         return Err(Diagnostic::new(
             "deftype takes a name and a type expression: (deftype Name TypeExpr)",
@@ -1333,7 +1406,7 @@ fn parse_defdata_to_ir(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, Pos, DefM
     }
     let (flags, consumed) = parse_def_meta_tags(&children[1..], DefMetaKind::Defdata)?;
     let empty = TypeAliases::new();
-    let parsed = items_with_mode(&children[1 + consumed..], ir, &empty, false)?;
+    let parsed = items_with_mode(&children[1 + consumed..], ir, &empty, "", false)?;
     if parsed.is_empty() {
         return Err(Diagnostic::new(
             "defdata takes a name and at least one variant: (defdata Name Variant...)",
@@ -1412,7 +1485,7 @@ fn parse_defdata_to_ir(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, Pos, DefM
                 variants.push((tag_id, None, v_item.node.pos));
             }
             SyntaxKind::List(v_children) => {
-                let v_parts = items_with_mode(v_children, ir, &empty, false)?;
+                let v_parts = items_with_mode(v_children, ir, &empty, "", false)?;
                 let [tag_item, payload_item] = v_parts.as_slice() else {
                     return Err(Diagnostic::new(
                         format!(
@@ -1624,9 +1697,13 @@ enum EnumLookup {
         enum_name: Arc<str>,
         tag: Arc<str>,
     },
+    Private {
+        enum_name: Arc<str>,
+        owner_source: String,
+    },
 }
 
-fn lookup_enum_variant(name: &str, aliases: &TypeAliases) -> EnumLookup {
+fn lookup_enum_variant(name: &str, aliases: &TypeAliases, current_source: &str) -> EnumLookup {
     let Some((prefix, tag)) = name.split_once('/') else {
         return EnumLookup::NotEnum;
     };
@@ -1637,12 +1714,24 @@ fn lookup_enum_variant(name: &str, aliases: &TypeAliases) -> EnumLookup {
     let Some(prefix_id) = alias_ir.lookup_str(prefix) else {
         return EnumLookup::NotEnum;
     };
-    let Some(TypeDefEntry::Enum { enum_id, .. }) = alias_ir.type_defs.get(&prefix_id) else {
+    let Some(TypeDefEntry::Enum {
+        enum_id,
+        private,
+        source,
+        ..
+    }) = alias_ir.type_defs.get(&prefix_id)
+    else {
         return EnumLookup::NotEnum;
     };
     let enum_def = alias_ir.enum_def(*enum_id);
     if alias_ir.str(enum_def.name) != prefix {
         return EnumLookup::NotEnum;
+    }
+    if *private && !source.is_empty() && !current_source.is_empty() && source != current_source {
+        return EnumLookup::Private {
+            enum_name: alias_ir.str_arc(enum_def.name),
+            owner_source: source.clone(),
+        };
     }
     for &(v_tag, payload, _) in alias_ir.enum_variants(*enum_id) {
         if alias_ir.str(v_tag) == tag {
@@ -1656,6 +1745,47 @@ fn lookup_enum_variant(name: &str, aliases: &TypeAliases) -> EnumLookup {
     EnumLookup::UnknownVariant {
         enum_name: alias_ir.str_arc(enum_def.name),
         tag: Arc::from(tag),
+    }
+}
+
+enum ScriptOpaqueLookup<'a> {
+    NotOpaque,
+    Visible {
+        alias_name_id: StrId,
+        underlying: HintId,
+        def_pos: Pos,
+    },
+    PrivateTo(&'a str),
+}
+
+fn lookup_script_opaque<'a>(
+    name: &str,
+    aliases: &'a TypeAliases,
+    current_source: &str,
+) -> ScriptOpaqueLookup<'a> {
+    if name.contains('/') {
+        return ScriptOpaqueLookup::NotOpaque;
+    }
+    let alias_ir = aliases.ir();
+    let Some(alias_name_id) = alias_ir.lookup_str(name) else {
+        return ScriptOpaqueLookup::NotOpaque;
+    };
+    let Some(TypeDefEntry::ScriptOpaque {
+        underlying,
+        pos,
+        source,
+        ..
+    }) = alias_ir.type_defs.get(&alias_name_id)
+    else {
+        return ScriptOpaqueLookup::NotOpaque;
+    };
+    if !source.is_empty() && !current_source.is_empty() && source != current_source {
+        return ScriptOpaqueLookup::PrivateTo(source.as_str());
+    }
+    ScriptOpaqueLookup::Visible {
+        alias_name_id,
+        underlying: *underlying,
+        def_pos: *pos,
     }
 }
 
@@ -1844,6 +1974,24 @@ fn copy_enum_to_ir(
     dst_id
 }
 
+fn copy_script_opaque_enum_to_ir(
+    alias_ir: &IrArena,
+    alias_name_id: StrId,
+    underlying: HintId,
+    def_pos: Pos,
+    dst: &mut IrArena,
+    cache: &mut BTreeMap<StrId, EnumId>,
+) -> (EnumId, StrId) {
+    let name_id = dst.intern_arc_str(alias_ir.str_arc(alias_name_id));
+    if let Some(&existing) = cache.get(&alias_name_id) {
+        return (existing, name_id);
+    }
+    let dst_underlying = copy_hint_between_arenas(alias_ir, underlying, dst);
+    let dst_id = dst.push_enum(name_id, &[(name_id, Some(dst_underlying), def_pos)]);
+    cache.insert(alias_name_id, dst_id);
+    (dst_id, name_id)
+}
+
 enum RecordPatSlot {
     Ready(StrId, PatId),
     Pending(StrId),
@@ -1878,11 +2026,14 @@ enum PatTask<'a> {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_pattern_with<'a>(
     root: Item<'a>,
     ir: &mut IrArena,
     aliases: &TypeAliases,
     enum_cache: &mut BTreeMap<EnumId, EnumId>,
+    opaque_enum_cache: &mut BTreeMap<StrId, EnumId>,
+    source: &str,
     permissive: bool,
     allow_or: bool,
 ) -> Res<PatId> {
@@ -1907,7 +2058,7 @@ fn lower_pattern_with<'a>(
                         vals.push(ir.push_pat(PatNode::Wild, pos));
                     }
                     SyntaxKind::Symbol(name) if name.contains('/') => {
-                        match lookup_enum_variant(name, aliases) {
+                        match lookup_enum_variant(name, aliases, source) {
                             EnumLookup::Found {
                                 alias_enum_id,
                                 tag,
@@ -1936,6 +2087,15 @@ fn lower_pattern_with<'a>(
                                     format!(
                                         "variant pattern `{enum_name}/{tag}` requires a payload pattern: `({enum_name}/{tag} pat)`"
                                     ),
+                                    pos,
+                                ));
+                            }
+                            EnumLookup::Private {
+                                enum_name,
+                                owner_source,
+                            } => {
+                                return Err(Diagnostic::new(
+                                    format!("type `{enum_name}` is private to `{owner_source}`"),
                                     pos,
                                 ));
                             }
@@ -1971,17 +2131,26 @@ fn lower_pattern_with<'a>(
                     SyntaxKind::Nil => vals.push(ir.push_pat(PatNode::Nil, pos)),
                     SyntaxKind::Vector(nodes) => {
                         push_vector_list_pattern_tasks(
-                            nodes, pos, ir, aliases, permissive, &mut stack,
+                            nodes, pos, ir, aliases, source, permissive, &mut stack,
                         )?;
                     }
                     SyntaxKind::List(children) => {
                         push_list_pattern_tasks(
-                            children, pos, ir, aliases, enum_cache, permissive, can_or, &mut stack,
+                            children,
+                            pos,
+                            ir,
+                            aliases,
+                            enum_cache,
+                            opaque_enum_cache,
+                            source,
+                            permissive,
+                            can_or,
+                            &mut stack,
                         )?;
                     }
                     SyntaxKind::Map(entries) => {
                         push_record_pattern_tasks(
-                            entries, pos, ir, aliases, permissive, &mut stack,
+                            entries, pos, ir, aliases, source, permissive, &mut stack,
                         )?;
                     }
                     _ => return Err(Diagnostic::new("this is not a pattern", pos)),
@@ -2069,11 +2238,13 @@ fn push_list_pattern_tasks<'a>(
     ir: &mut IrArena,
     aliases: &TypeAliases,
     enum_cache: &mut BTreeMap<EnumId, EnumId>,
+    opaque_enum_cache: &mut BTreeMap<StrId, EnumId>,
+    source: &str,
     permissive: bool,
     allow_or: bool,
     stack: &mut Vec<PatTask<'a>>,
 ) -> Res<()> {
-    let items = items_with_mode(children, ir, aliases, permissive)?;
+    let items = items_with_mode(children, ir, aliases, source, permissive)?;
     if let Some(head) = items.first() {
         if let (SyntaxKind::Symbol(sym), false, None) = (&head.node.kind, head.quoted, &head.hint) {
             if sym.as_ref() == "or" {
@@ -2099,7 +2270,7 @@ fn push_list_pattern_tasks<'a>(
                 return Ok(());
             }
             if sym.contains('/') {
-                return match lookup_enum_variant(sym, aliases) {
+                return match lookup_enum_variant(sym, aliases, source) {
                     EnumLookup::Found {
                         alias_enum_id,
                         tag,
@@ -2139,6 +2310,13 @@ fn push_list_pattern_tasks<'a>(
                             pos,
                         ))
                     }
+                    EnumLookup::Private {
+                        enum_name,
+                        owner_source,
+                    } => Err(Diagnostic::new(
+                        format!("type `{enum_name}` is private to `{owner_source}`"),
+                        head.node.pos,
+                    )),
                     EnumLookup::UnknownVariant { enum_name, tag } => Err(Diagnostic::new(
                         format!("unknown variant `{enum_name}/{tag}` in pattern"),
                         head.node.pos,
@@ -2161,6 +2339,45 @@ fn push_list_pattern_tasks<'a>(
                         head.node.pos,
                     )),
                 };
+            }
+            match lookup_script_opaque(sym, aliases, source) {
+                ScriptOpaqueLookup::NotOpaque => {}
+                ScriptOpaqueLookup::PrivateTo(def_src) => {
+                    return Err(Diagnostic::new(
+                        format!("opaque type `{sym}` can only be matched in `{def_src}`"),
+                        head.node.pos,
+                    ));
+                }
+                ScriptOpaqueLookup::Visible {
+                    alias_name_id,
+                    underlying,
+                    def_pos,
+                } => {
+                    let [_, sub] = items.as_slice() else {
+                        return Err(Diagnostic::new(
+                            format!(
+                                "opaque pattern `{sym}` expects 1 payload pattern, found {}",
+                                items.len() - 1
+                            ),
+                            pos,
+                        ));
+                    };
+                    let (enum_id, tag_id) = copy_script_opaque_enum_to_ir(
+                        aliases.ir(),
+                        alias_name_id,
+                        underlying,
+                        def_pos,
+                        ir,
+                        opaque_enum_cache,
+                    );
+                    stack.push(PatTask::BuildVariant {
+                        pos,
+                        enum_id,
+                        tag: tag_id,
+                    });
+                    stack.push(PatTask::Visit(*sub));
+                    return Ok(());
+                }
             }
         }
     }
@@ -2311,15 +2528,17 @@ fn push_tuple_pattern_tasks<'a>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_vector_list_pattern_tasks<'a>(
     nodes: &'a [Syntax],
     pos: Pos,
     ir: &mut IrArena,
     aliases: &TypeAliases,
+    source: &str,
     permissive: bool,
     stack: &mut Vec<PatTask<'a>>,
 ) -> Res<()> {
-    let mut children = items_with_mode(nodes, ir, aliases, permissive)?;
+    let mut children = items_with_mode(nodes, ir, aliases, source, permissive)?;
     let as_bind = extract_trailing_as(&mut children, "list", "[a b & rest :as whole]", ir)?;
     let mut amp_positions = Vec::new();
     for (idx, item) in children.iter().enumerate() {
@@ -2377,11 +2596,13 @@ fn push_vector_list_pattern_tasks<'a>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_record_pattern_tasks<'a>(
     entries: &'a [(Syntax, Syntax)],
     pos: Pos,
     ir: &mut IrArena,
     aliases: &TypeAliases,
+    source: &str,
     permissive: bool,
     stack: &mut Vec<PatTask<'a>>,
 ) -> Res<()> {
@@ -2415,7 +2636,7 @@ fn push_record_pattern_tasks<'a>(
                     v.pos,
                 ));
             };
-            let key_items = items_with_mode(nodes, ir, aliases, permissive)?;
+            let key_items = items_with_mode(nodes, ir, aliases, source, permissive)?;
             if key_items.is_empty() {
                 return Err(Diagnostic::new("`:keys` vector cannot be empty", v.pos));
             }
@@ -2489,11 +2710,14 @@ pub(crate) fn lower_pattern_to_ir(
     permissive: bool,
 ) -> Res<PatId> {
     let mut enum_cache = BTreeMap::new();
+    let mut opaque_enum_cache = BTreeMap::new();
     lower_pattern_with(
         plain_item(node),
         ir,
         aliases,
         &mut enum_cache,
+        &mut opaque_enum_cache,
+        "",
         permissive,
         false,
     )
@@ -2527,7 +2751,7 @@ pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, bool, Syntax)> {
     let (flags, consumed) = parse_def_meta_tags(&children[1..], DefMetaKind::Def)?;
     let empty = TypeAliases::new();
     let mut ir = IrArena::new();
-    let items = items_with_mode(&children[1 + consumed..], &mut ir, &empty, false)?;
+    let items = items_with_mode(&children[1 + consumed..], &mut ir, &empty, "", false)?;
     let [name_item, body_item] = items.as_slice() else {
         return Err(Diagnostic::new(
             "def takes a name and a function form: (def name (fn [params] body))",
@@ -2574,7 +2798,7 @@ pub(crate) fn parse_defsig_to_ir_with_budget(
             node.pos,
         ));
     };
-    let items = items_with_mode(children, ir, aliases, false)?;
+    let items = items_with_mode(children, ir, aliases, reserved.source, false)?;
     let (name_item, params_item, arrow_item, ret_item, eff_clause) = match items.as_slice() {
         [_, name_item, params_item, arrow_item, ret_item] => {
             (name_item, params_item, arrow_item, ret_item, None)
@@ -2628,6 +2852,7 @@ pub(crate) fn parse_defsig_to_ir_with_budget(
     }
     let sig_mode = HintMode::Resolved {
         aliases,
+        source: reserved.source,
         permissive: false,
     };
     let mut fail_arena = TypeArena::new();
@@ -3046,6 +3271,7 @@ struct Lower<'a, 'b, 'g> {
     locals: Vec<(StrId, SymbolOrigin)>,
     aliases: &'a TypeAliases,
     enum_cache: BTreeMap<EnumId, EnumId>,
+    opaque_enum_cache: BTreeMap<StrId, EnumId>,
     reserved: Reservation<'a>,
     permissive: bool,
     free_symbols: Option<BTreeSet<String>>,
@@ -3068,6 +3294,7 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
             locals: Vec::new(),
             aliases,
             enum_cache: BTreeMap::new(),
+            opaque_enum_cache: BTreeMap::new(),
             reserved,
             permissive,
             free_symbols: permissive.then(BTreeSet::new),
@@ -3193,8 +3420,13 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                 ));
             }
         }
-        let param_items =
-            items_with_mode(param_nodes, &mut self.ir, self.aliases, self.permissive)?;
+        let param_items = items_with_mode(
+            param_nodes,
+            &mut self.ir,
+            self.aliases,
+            self.reserved.source,
+            self.permissive,
+        )?;
         let mut params = Vec::with_capacity(param_items.len());
         let mut desugared = Vec::new();
         for (idx, p) in param_items.into_iter().enumerate() {
@@ -3225,6 +3457,8 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                         &mut self.ir,
                         self.aliases,
                         &mut self.enum_cache,
+                        &mut self.opaque_enum_cache,
+                        self.reserved.source,
                         self.permissive,
                         false,
                     )?;
@@ -3316,6 +3550,8 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                         &mut self.ir,
                         self.aliases,
                         &mut self.enum_cache,
+                        &mut self.opaque_enum_cache,
+                        self.reserved.source,
                         self.permissive,
                         false,
                     )?;
@@ -3342,6 +3578,8 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                         &mut self.ir,
                         self.aliases,
                         &mut self.enum_cache,
+                        &mut self.opaque_enum_cache,
+                        self.reserved.source,
                         self.permissive,
                         allow_or,
                     )?;
@@ -3787,7 +4025,13 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     .push(self.ir.push_expr(ExprNode::Text(sid), pos));
             }
             SyntaxKind::Set(nodes) => {
-                let members = items_with_mode(nodes, &mut self.ir, self.aliases, self.permissive)?;
+                let members = items_with_mode(
+                    nodes,
+                    &mut self.ir,
+                    self.aliases,
+                    self.reserved.source,
+                    self.permissive,
+                )?;
                 stack.push(ExprTask::BuildSet {
                     pos,
                     len: members.len(),
@@ -3797,7 +4041,13 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                 }
             }
             SyntaxKind::Vector(nodes) => {
-                let elems = items_with_mode(nodes, &mut self.ir, self.aliases, self.permissive)?;
+                let elems = items_with_mode(
+                    nodes,
+                    &mut self.ir,
+                    self.aliases,
+                    self.reserved.source,
+                    self.permissive,
+                )?;
                 stack.push(ExprTask::BuildList {
                     pos,
                     len: elems.len(),
@@ -3813,8 +4063,17 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                 if item.node.origin != SymbolOrigin::Prelude
                     && !self.is_bound_for(name, item.node.origin)
                 {
-                    match lookup_enum_variant(name, self.aliases) {
+                    match lookup_enum_variant(name, self.aliases, self.reserved.source) {
                         EnumLookup::NotEnum => {}
+                        EnumLookup::Private {
+                            enum_name,
+                            owner_source,
+                        } => {
+                            return Err(Diagnostic::new(
+                                format!("type `{enum_name}` is private to `{owner_source}`"),
+                                pos,
+                            ));
+                        }
                         EnumLookup::UnknownVariant { enum_name, tag } => {
                             return Err(Diagnostic::new(
                                 format!("unknown variant `{enum_name}/{tag}`"),
@@ -3855,6 +4114,59 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                                 &mut self.enum_cache,
                             );
                             let tag_id = self.ir.intern_arc_str(tag);
+                            let param_name = self.ir.intern_str("$payload");
+                            let var_expr = self
+                                .ir
+                                .push_expr(ExprNode::Var(param_name, SymbolOrigin::User), pos);
+                            let body = self.ir.push_expr(
+                                ExprNode::Variant {
+                                    enum_id,
+                                    tag: tag_id,
+                                    payload: Some(var_expr),
+                                },
+                                pos,
+                            );
+                            let (ps, pl) = self.ir.push_params(&[ParamNode {
+                                name: param_name,
+                                origin: SymbolOrigin::User,
+                                hint: None,
+                                pos,
+                            }]);
+                            let lam_id = self.ir.push_lambda(LambdaNode {
+                                params_start: ps,
+                                params_len: pl,
+                                body,
+                                ret_hint: None,
+                                pos,
+                            });
+                            self.expr_stack
+                                .push(self.ir.push_expr(ExprNode::Lambda(lam_id), pos));
+                            return Ok(());
+                        }
+                    }
+                    match lookup_script_opaque(name, self.aliases, self.reserved.source) {
+                        ScriptOpaqueLookup::NotOpaque => {}
+                        ScriptOpaqueLookup::PrivateTo(def_src) => {
+                            return Err(Diagnostic::new(
+                                format!(
+                                    "opaque type `{name}` can only be constructed in `{def_src}`"
+                                ),
+                                pos,
+                            ));
+                        }
+                        ScriptOpaqueLookup::Visible {
+                            alias_name_id,
+                            underlying,
+                            def_pos,
+                        } => {
+                            let (enum_id, tag_id) = copy_script_opaque_enum_to_ir(
+                                self.aliases.ir(),
+                                alias_name_id,
+                                underlying,
+                                def_pos,
+                                &mut self.ir,
+                                &mut self.opaque_enum_cache,
+                            );
                             let param_name = self.ir.intern_str("$payload");
                             let var_expr = self
                                 .ir
@@ -4091,7 +4403,13 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
             self.expr_stack.push(literal);
             return Ok(());
         }
-        let items = items_with_mode(children, &mut self.ir, self.aliases, self.permissive)?;
+        let items = items_with_mode(
+            children,
+            &mut self.ir,
+            self.aliases,
+            self.reserved.source,
+            self.permissive,
+        )?;
         let Some(first) = items.first() else {
             return Err(Diagnostic::new("an empty form is not a call", pos));
         };
@@ -4145,8 +4463,13 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                             bindings.node.pos,
                         ));
                     };
-                    let pairs =
-                        items_with_mode(nodes, &mut self.ir, self.aliases, self.permissive)?;
+                    let pairs = items_with_mode(
+                        nodes,
+                        &mut self.ir,
+                        self.aliases,
+                        self.reserved.source,
+                        self.permissive,
+                    )?;
                     if !pairs.len().is_multiple_of(2) {
                         return Err(Diagnostic::new(
                             "let bindings come in name and value pairs",
@@ -4193,8 +4516,13 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                             bindings.node.pos,
                         ));
                     };
-                    let pairs =
-                        items_with_mode(nodes, &mut self.ir, self.aliases, self.permissive)?;
+                    let pairs = items_with_mode(
+                        nodes,
+                        &mut self.ir,
+                        self.aliases,
+                        self.reserved.source,
+                        self.permissive,
+                    )?;
                     if !pairs.len().is_multiple_of(2) {
                         return Err(Diagnostic::new(
                             "loop bindings come in pattern and value pairs",
@@ -4469,8 +4797,17 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     if first.node.origin != SymbolOrigin::Prelude
                         && !self.is_bound_for(head, first.node.origin)
                     {
-                        match lookup_enum_variant(head, self.aliases) {
+                        match lookup_enum_variant(head, self.aliases, self.reserved.source) {
                             EnumLookup::NotEnum => {}
+                            EnumLookup::Private {
+                                enum_name,
+                                owner_source,
+                            } => {
+                                return Err(Diagnostic::new(
+                                    format!("type `{enum_name}` is private to `{owner_source}`"),
+                                    first.node.pos,
+                                ));
+                            }
                             EnumLookup::UnknownVariant { enum_name, tag } => {
                                 return Err(Diagnostic::new(
                                     format!("unknown variant `{enum_name}/{tag}`"),
@@ -4518,6 +4855,47 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                                     &mut self.enum_cache,
                                 );
                                 let tag_id = self.ir.intern_arc_str(tag);
+                                stack.push(ExprTask::BuildVariantPayload {
+                                    pos,
+                                    enum_id,
+                                    tag: tag_id,
+                                });
+                                stack.push(ExprTask::Visit(*arg));
+                                return Ok(());
+                            }
+                        }
+                        match lookup_script_opaque(head, self.aliases, self.reserved.source) {
+                            ScriptOpaqueLookup::NotOpaque => {}
+                            ScriptOpaqueLookup::PrivateTo(def_src) => {
+                                return Err(Diagnostic::new(
+                                    format!(
+                                        "opaque type `{head}` can only be constructed in `{def_src}`"
+                                    ),
+                                    first.node.pos,
+                                ));
+                            }
+                            ScriptOpaqueLookup::Visible {
+                                alias_name_id,
+                                underlying,
+                                def_pos,
+                            } => {
+                                let [arg] = rest else {
+                                    return Err(Diagnostic::new(
+                                        format!(
+                                            "opaque constructor `{head}` expects 1 argument, found {}",
+                                            rest.len()
+                                        ),
+                                        pos,
+                                    ));
+                                };
+                                let (enum_id, tag_id) = copy_script_opaque_enum_to_ir(
+                                    self.aliases.ir(),
+                                    alias_name_id,
+                                    underlying,
+                                    def_pos,
+                                    &mut self.ir,
+                                    &mut self.opaque_enum_cache,
+                                );
                                 stack.push(ExprTask::BuildVariantPayload {
                                     pos,
                                     enum_id,
@@ -4580,7 +4958,13 @@ fn lower_form_into_ir_inner(
             node.pos,
         ));
     }
-    let items = match items_with_mode(children, &mut lower.ir, aliases, permissive) {
+    let items = match items_with_mode(
+        children,
+        &mut lower.ir,
+        aliases,
+        reserved.source,
+        permissive,
+    ) {
         Ok(items) => items,
         Err(e) => {
             *ir = lower.ir;

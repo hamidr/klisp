@@ -259,62 +259,107 @@ impl KeyType {
         built.pop().expect("root key type")
     }
 
-    pub(crate) fn from_type_id(arena: &TypeArena, id: TypeId) -> Result<KeyType, BoundaryReject> {
+    pub(crate) fn from_type_id(
+        arena: &TypeArena,
+        aliases: Option<&crate::lower::TypeAliases>,
+        id: TypeId,
+    ) -> Result<KeyType, BoundaryReject> {
         match arena.node(id) {
             TypeNode::Int => return Ok(KeyType::Int),
             TypeNode::Bool => return Ok(KeyType::Bool),
             TypeNode::Text => return Ok(KeyType::Text),
-            TypeNode::Opaque(name) => return Ok(KeyType::Opaque(arena.name(name).to_string())),
+            TypeNode::Opaque(name) => {
+                let name_str = arena.name(name);
+                if !aliases.is_some_and(|a| a.is_script_opaque(name_str)) {
+                    return Ok(KeyType::Opaque(name_str.to_string()));
+                }
+            }
             TypeNode::Var(_) => return Err(BoundaryReject::Open),
             TypeNode::Enum { .. } => {}
             _ => return Err(BoundaryReject::Unsupported),
         }
-        Self::from_type_id_compound(arena, id)
+        Self::from_type_id_compound(arena, aliases, id)
     }
 
     #[inline(never)]
-    fn from_type_id_compound(arena: &TypeArena, root: TypeId) -> Result<KeyType, BoundaryReject> {
-        struct EnumExit {
-            name: String,
-            tags: Vec<(String, bool)>,
+    fn from_type_id_compound(
+        arena: &TypeArena,
+        aliases: Option<&crate::lower::TypeAliases>,
+        root: TypeId,
+    ) -> Result<KeyType, BoundaryReject> {
+        enum KeyExit {
+            ScriptOpaque(String),
+            Enum {
+                name: String,
+                tags: Vec<(String, bool)>,
+            },
         }
 
-        let mut walk: Traversal<TypeId, EnumExit> = Traversal::new();
+        let mut walk: Traversal<(bool, TypeId), KeyExit> = Traversal::new();
         let mut built: Vec<KeyType> = Vec::new();
-        walk.enter(root);
+        walk.enter((false, root));
         while let Some(event) = walk.next() {
             match event {
-                Event::Enter(cur) => match arena.node(cur) {
-                    TypeNode::Int => built.push(KeyType::Int),
-                    TypeNode::Bool => built.push(KeyType::Bool),
-                    TypeNode::Text => built.push(KeyType::Text),
-                    TypeNode::Opaque(name) => {
-                        built.push(KeyType::Opaque(arena.name(name).to_string()));
-                    }
-                    TypeNode::Enum { name, start, len } => {
-                        let entries = arena.variant_slice(start, len);
-                        if entries.is_empty() {
-                            return Err(BoundaryReject::Unsupported);
-                        }
-                        let mut tags = Vec::with_capacity(entries.len());
-                        let mut payloads = Vec::new();
-                        for &(tag_id, payload_raw) in entries {
-                            let has_payload = payload_raw != u32::MAX;
-                            tags.push((arena.name(tag_id).to_string(), has_payload));
-                            if has_payload {
-                                payloads.push(TypeId(payload_raw));
+                Event::Enter((use_alias_arena, cur)) => {
+                    let cur_arena = if use_alias_arena {
+                        aliases.expect("alias arena").type_arena()
+                    } else {
+                        arena
+                    };
+                    match cur_arena.node(cur) {
+                        TypeNode::Int => built.push(KeyType::Int),
+                        TypeNode::Bool => built.push(KeyType::Bool),
+                        TypeNode::Text => built.push(KeyType::Text),
+                        TypeNode::Opaque(name) => {
+                            let name_str = cur_arena.name(name);
+                            if let Some(a) = aliases.filter(|a| a.is_script_opaque(name_str)) {
+                                if !a.opaque_is_key(name_str) {
+                                    return Err(BoundaryReject::Unsupported);
+                                }
+                                let Some(inner_ty) = a.script_opaque_inner_type(name_str) else {
+                                    return Err(BoundaryReject::Unsupported);
+                                };
+                                walk.exit(KeyExit::ScriptOpaque(name_str.to_string()));
+                                walk.enter((true, inner_ty));
+                            } else {
+                                built.push(KeyType::Opaque(name_str.to_string()));
                             }
                         }
-                        walk.exit(EnumExit {
-                            name: arena.name(name).to_string(),
-                            tags,
-                        });
-                        walk.enter_all(payloads);
+                        TypeNode::Enum { name, start, len } => {
+                            let name_str = cur_arena.name(name);
+                            if let Some(a) = aliases {
+                                if !a.enum_is_key(name_str) {
+                                    return Err(BoundaryReject::Unsupported);
+                                }
+                            }
+                            let entries = cur_arena.variant_slice(start, len);
+                            if entries.is_empty() {
+                                return Err(BoundaryReject::Unsupported);
+                            }
+                            let mut tags = Vec::with_capacity(entries.len());
+                            let mut payloads = Vec::new();
+                            for &(tag_id, payload_raw) in entries {
+                                let has_payload = payload_raw != u32::MAX;
+                                tags.push((cur_arena.name(tag_id).to_string(), has_payload));
+                                if has_payload {
+                                    payloads.push((use_alias_arena, TypeId(payload_raw)));
+                                }
+                            }
+                            walk.exit(KeyExit::Enum {
+                                name: name_str.to_string(),
+                                tags,
+                            });
+                            walk.enter_all(payloads);
+                        }
+                        TypeNode::Var(_) => return Err(BoundaryReject::Open),
+                        _ => return Err(BoundaryReject::Unsupported),
                     }
-                    TypeNode::Var(_) => return Err(BoundaryReject::Open),
-                    _ => return Err(BoundaryReject::Unsupported),
-                },
-                Event::Exit(EnumExit { name, tags }) => {
+                }
+                Event::Exit(KeyExit::ScriptOpaque(name)) => {
+                    let inner = built.pop().expect("script opaque key inner");
+                    built.push(KeyType::script_opaque(name, inner));
+                }
+                Event::Exit(KeyExit::Enum { name, tags }) => {
                     let payloads = tags.iter().filter(|(_, has)| *has).count();
                     let start = built.len() - payloads;
                     let mut variants = BTreeMap::new();
@@ -1857,6 +1902,7 @@ impl BoundaryType {
     #[inline]
     fn from_type_id(
         arena: &TypeArena,
+        aliases: Option<&crate::lower::TypeAliases>,
         root: TypeId,
         pos: Position,
     ) -> Result<BoundaryType, BoundaryReject> {
@@ -1867,21 +1913,26 @@ impl BoundaryType {
             TypeNode::Text => return Ok(BoundaryType::Text),
             TypeNode::Unit => return Ok(BoundaryType::Unit),
             TypeNode::Opaque(name) => {
-                return Ok(BoundaryType::Opaque(arena.name(name).to_string()))
+                let name_str = arena.name(name);
+                if !aliases.is_some_and(|a| a.is_script_opaque(name_str)) {
+                    return Ok(BoundaryType::Opaque(name_str.to_string()));
+                }
             }
             TypeNode::Var(_) => return Err(BoundaryReject::Open),
             _ => {}
         }
-        Self::from_type_id_compound(arena, root, pos)
+        Self::from_type_id_compound(arena, aliases, root, pos)
     }
 
     #[inline(never)]
     fn from_type_id_compound(
         arena: &TypeArena,
+        aliases: Option<&crate::lower::TypeAliases>,
         root: TypeId,
         pos: Position,
     ) -> Result<BoundaryType, BoundaryReject> {
         enum Exit {
+            ScriptOpaque(String),
             Option,
             List,
             Tuple(usize),
@@ -1897,85 +1948,116 @@ impl BoundaryType {
             Pipe,
         }
 
-        let mut walk: Traversal<(TypeId, Position), Exit> = Traversal::new();
+        let mut walk: Traversal<(bool, TypeId, Position), Exit> = Traversal::new();
         let mut built: Vec<BoundaryType> = Vec::new();
-        walk.enter((root, pos));
+        walk.enter((false, root, pos));
         while let Some(event) = walk.next() {
             match event {
-                Event::Enter((cur, cur_pos)) => match arena.node(cur) {
-                    TypeNode::Int => built.push(BoundaryType::Int),
-                    TypeNode::Float => built.push(BoundaryType::Float),
-                    TypeNode::Bool => built.push(BoundaryType::Bool),
-                    TypeNode::Text => built.push(BoundaryType::Text),
-                    TypeNode::Unit => built.push(BoundaryType::Unit),
-                    TypeNode::Opaque(name) => {
-                        built.push(BoundaryType::Opaque(arena.name(name).to_string()));
-                    }
-                    TypeNode::Option(inner) => {
-                        walk.exit(Exit::Option);
-                        walk.enter((inner, cur_pos));
-                    }
-                    TypeNode::List(elem) => {
-                        walk.exit(Exit::List);
-                        walk.enter((elem, cur_pos));
-                    }
-                    TypeNode::Tuple { start, len } => {
-                        let items = arena.type_slice(start, len);
-                        if items.len() < 2 {
-                            return Err(BoundaryReject::Unsupported);
+                Event::Enter((use_alias_arena, cur, cur_pos)) => {
+                    let cur_arena = if use_alias_arena {
+                        aliases.expect("alias arena").type_arena()
+                    } else {
+                        arena
+                    };
+                    match cur_arena.node(cur) {
+                        TypeNode::Int => built.push(BoundaryType::Int),
+                        TypeNode::Float => built.push(BoundaryType::Float),
+                        TypeNode::Bool => built.push(BoundaryType::Bool),
+                        TypeNode::Text => built.push(BoundaryType::Text),
+                        TypeNode::Unit => built.push(BoundaryType::Unit),
+                        TypeNode::Opaque(name) => {
+                            let name_str = cur_arena.name(name);
+                            if let Some(a) = aliases.filter(|a| a.is_script_opaque(name_str)) {
+                                let Some(inner_ty) = a.script_opaque_inner_type(name_str) else {
+                                    return Err(BoundaryReject::Unsupported);
+                                };
+                                walk.exit(Exit::ScriptOpaque(name_str.to_string()));
+                                walk.enter((true, inner_ty, Position::Return));
+                            } else {
+                                built.push(BoundaryType::Opaque(name_str.to_string()));
+                            }
                         }
-                        walk.exit(Exit::Tuple(items.len()));
-                        walk.enter_all(items.iter().map(|&item| (item, cur_pos)));
-                    }
-                    TypeNode::Map(k, v) => {
-                        let kty = KeyType::from_type_id(arena, k)?;
-                        walk.exit(Exit::Map(kty));
-                        walk.enter((v, cur_pos));
-                    }
-                    TypeNode::Set(k) => {
-                        built.push(BoundaryType::set(KeyType::from_type_id(arena, k)?))
-                    }
-                    TypeNode::Record { start, len, tail } => {
-                        let fields = arena.field_slice(start, len);
-                        let open = tail != u32::MAX;
-                        if open && cur_pos == Position::Return {
-                            return Err(BoundaryReject::Open);
+                        TypeNode::Option(inner) => {
+                            walk.exit(Exit::Option);
+                            walk.enter((use_alias_arena, inner, cur_pos));
                         }
-                        let keys: Vec<String> = fields
-                            .iter()
-                            .map(|&(k, _)| arena.name(k).to_string())
-                            .collect();
-                        walk.exit(Exit::Record { keys, open });
-                        walk.enter_all(fields.iter().map(|&(_, v)| (v, cur_pos)));
-                    }
-                    TypeNode::Enum { name, start, len } => {
-                        let variants = arena.variant_slice(start, len);
-                        if variants.is_empty() {
-                            return Err(BoundaryReject::Unsupported);
+                        TypeNode::List(elem) => {
+                            walk.exit(Exit::List);
+                            walk.enter((use_alias_arena, elem, cur_pos));
                         }
-                        let tags: Vec<(String, bool)> = variants
-                            .iter()
-                            .map(|&(tag, payload)| {
-                                (arena.name(tag).to_string(), payload != u32::MAX)
-                            })
-                            .collect();
-                        walk.exit(Exit::Enum {
-                            name: arena.name(name).to_string(),
-                            tags,
-                        });
-                        walk.enter_all(variants.iter().filter_map(|&(_, p)| {
-                            (p != u32::MAX).then_some((TypeId(p), Position::Return))
-                        }));
+                        TypeNode::Tuple { start, len } => {
+                            let items = cur_arena.type_slice(start, len);
+                            if items.len() < 2 {
+                                return Err(BoundaryReject::Unsupported);
+                            }
+                            walk.exit(Exit::Tuple(items.len()));
+                            walk.enter_all(
+                                items.iter().map(|&item| (use_alias_arena, item, cur_pos)),
+                            );
+                        }
+                        TypeNode::Map(k, v) => {
+                            let kty = KeyType::from_type_id(cur_arena, aliases, k)?;
+                            walk.exit(Exit::Map(kty));
+                            walk.enter((use_alias_arena, v, cur_pos));
+                        }
+                        TypeNode::Set(k) => built.push(BoundaryType::set(KeyType::from_type_id(
+                            cur_arena, aliases, k,
+                        )?)),
+                        TypeNode::Record { start, len, tail } => {
+                            let fields = cur_arena.field_slice(start, len);
+                            let open = tail != u32::MAX;
+                            if open && cur_pos == Position::Return {
+                                return Err(BoundaryReject::Open);
+                            }
+                            let keys: Vec<String> = fields
+                                .iter()
+                                .map(|&(k, _)| cur_arena.name(k).to_string())
+                                .collect();
+                            walk.exit(Exit::Record { keys, open });
+                            walk.enter_all(
+                                fields.iter().map(|&(_, v)| (use_alias_arena, v, cur_pos)),
+                            );
+                        }
+                        TypeNode::Enum { name, start, len } => {
+                            let variants = cur_arena.variant_slice(start, len);
+                            if variants.is_empty() {
+                                return Err(BoundaryReject::Unsupported);
+                            }
+                            let tags: Vec<(String, bool)> = variants
+                                .iter()
+                                .map(|&(tag, payload)| {
+                                    (cur_arena.name(tag).to_string(), payload != u32::MAX)
+                                })
+                                .collect();
+                            walk.exit(Exit::Enum {
+                                name: cur_arena.name(name).to_string(),
+                                tags,
+                            });
+                            walk.enter_all(variants.iter().filter_map(|&(_, p)| {
+                                (p != u32::MAX).then_some((
+                                    use_alias_arena,
+                                    TypeId(p),
+                                    Position::Return,
+                                ))
+                            }));
+                        }
+                        TypeNode::Pipe(elem, _) => {
+                            walk.exit(Exit::Pipe);
+                            walk.enter((use_alias_arena, elem, cur_pos));
+                        }
+                        TypeNode::Var(_) => return Err(BoundaryReject::Open),
+                        _ => return Err(BoundaryReject::Unsupported),
                     }
-                    TypeNode::Pipe(elem, _) => {
-                        walk.exit(Exit::Pipe);
-                        walk.enter((elem, cur_pos));
-                    }
-                    TypeNode::Var(_) => return Err(BoundaryReject::Open),
-                    _ => return Err(BoundaryReject::Unsupported),
-                },
+                }
                 Event::Exit(exit) => {
                     let node = match exit {
+                        Exit::ScriptOpaque(name) => {
+                            let inner = built.pop().expect("script opaque inner");
+                            if inner.contains_pipe() {
+                                return Err(BoundaryReject::Unsupported);
+                            }
+                            BoundaryType::script_opaque(name, inner)
+                        }
                         Exit::Option => BoundaryType::option(built.pop().expect("option inner")),
                         Exit::List => BoundaryType::list(built.pop().expect("list elem")),
                         Exit::Tuple(len) => {
@@ -2107,6 +2189,7 @@ const OPEN_HINT: &str = "use it in the body or add a hint such as ^int";
 
 pub(crate) fn boundary_type_for_recover_id(
     arena: &TypeArena,
+    aliases: Option<&crate::lower::TypeAliases>,
     ty: TypeId,
 ) -> Result<BoundaryType, BoundaryReject> {
     if let Some(limit) = arena.max_nodes() {
@@ -2114,7 +2197,7 @@ pub(crate) fn boundary_type_for_recover_id(
             .count_tree_nodes(ty, limit)
             .map_err(|_| BoundaryReject::TooLarge)?;
     }
-    let bt = BoundaryType::from_type_id(arena, ty, Position::Return)?;
+    let bt = BoundaryType::from_type_id(arena, aliases, ty, Position::Return)?;
     if bt.contains_pipe() {
         return Err(BoundaryReject::Unsupported);
     }
@@ -2166,6 +2249,7 @@ fn scalar_boundary_type(node: TypeNode) -> Option<BoundaryType> {
 
 pub(crate) fn from_inferred(
     inferred: &Inferred,
+    aliases: Option<&crate::lower::TypeAliases>,
     ir: &IrArena,
     root: LambdaId,
 ) -> Result<Signature, Diagnostic> {
@@ -2202,6 +2286,7 @@ pub(crate) fn from_inferred(
     let mut memo = vec![0usize; inferred.arena.node_count()];
     from_arena_sig_with_memo(
         &inferred.arena,
+        aliases,
         &inferred.params,
         inferred.ret,
         inferred.effects,
@@ -2228,6 +2313,7 @@ pub(crate) fn from_arena_sig(
     let mut memo = vec![0usize; arena.node_count()];
     from_arena_sig_with_memo(
         arena,
+        None,
         inferred_params,
         ret_ty,
         effects_id,
@@ -2242,6 +2328,7 @@ pub(crate) fn from_arena_sig(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn from_arena_sig_with_memo(
     arena: &TypeArena,
+    aliases: Option<&crate::lower::TypeAliases>,
     inferred_params: &[TypeId],
     ret_ty: TypeId,
     effects_id: crate::types::EffectRowId,
@@ -2265,7 +2352,7 @@ pub(crate) fn from_arena_sig_with_memo(
     let mut params = Vec::with_capacity(inferred_params.len());
     for (&ty, param) in inferred_params.iter().zip(ir_params) {
         let param_name = ir.str(param.name);
-        match BoundaryType::from_type_id(arena, ty, Position::Param) {
+        match BoundaryType::from_type_id(arena, aliases, ty, Position::Param) {
             Ok(k) => params.push(k),
             Err(BoundaryReject::Open) => {
                 return Err(SigReject::NonBoundary(Diagnostic::new(
@@ -2300,7 +2387,7 @@ pub(crate) fn from_arena_sig_with_memo(
     } else {
         let mut fail_by_name: BTreeMap<String, BoundaryType> = BTreeMap::new();
         for ty in arena.canonical_fail_types_id(effects_id) {
-            match BoundaryType::from_type_id(arena, ty, Position::Return) {
+            match BoundaryType::from_type_id(arena, aliases, ty, Position::Return) {
                 Ok(bt) if !bt.contains_pipe() => {
                     fail_by_name.entry(bt.to_string()).or_insert(bt);
                 }
@@ -2332,7 +2419,7 @@ pub(crate) fn from_arena_sig_with_memo(
             fails: fail_by_name.into_values().collect(),
         }
     };
-    match BoundaryType::from_type_id(arena, inner, Position::Return) {
+    match BoundaryType::from_type_id(arena, aliases, inner, Position::Return) {
         Ok(ret) => Ok(Signature {
             params,
             ret,
@@ -2890,11 +2977,11 @@ mod tests {
         );
         let enum_id = arena.intern_type(&enum_type_ir);
         assert_eq!(
-            BoundaryType::from_type_id(&arena, enum_id, Position::Param),
+            BoundaryType::from_type_id(&arena, None, enum_id, Position::Param),
             Ok(event_ty.clone())
         );
         assert_eq!(
-            KeyType::from_type_id(&arena, enum_id),
+            KeyType::from_type_id(&arena, None, enum_id),
             Err(BoundaryReject::Unsupported)
         );
         assert_eq!(event_ty.to_type_id(&mut arena), enum_id);
@@ -2924,9 +3011,9 @@ mod tests {
 
         let mut arena = crate::types::TypeArena::new();
         let tid = kt.to_type_id(&mut arena);
-        assert_eq!(KeyType::from_type_id(&arena, tid), Ok(kt.clone()));
+        assert_eq!(KeyType::from_type_id(&arena, None, tid), Ok(kt.clone()));
         assert_eq!(
-            KeyType::from_type_id(&arena, crate::types::TypeId::FLOAT),
+            KeyType::from_type_id(&arena, None, crate::types::TypeId::FLOAT),
             Err(BoundaryReject::Unsupported)
         );
     }
@@ -2958,11 +3045,11 @@ mod tests {
         let mut arena = crate::types::TypeArena::new();
         let tid = ts_ty.to_type_id(&mut arena);
         assert_eq!(
-            BoundaryType::from_type_id(&arena, tid, Position::Param),
+            BoundaryType::from_type_id(&arena, None, tid, Position::Param),
             Ok(ts_ty.clone())
         );
         assert_eq!(
-            BoundaryType::from_type_id(&arena, tid, Position::Return),
+            BoundaryType::from_type_id(&arena, None, tid, Position::Return),
             Ok(ts_ty)
         );
     }
@@ -3016,9 +3103,12 @@ mod tests {
 
         let mut arena = crate::types::TypeArena::new();
         let prio_tid = prio_kt.to_type_id(&mut arena);
-        assert_eq!(KeyType::from_type_id(&arena, prio_tid), Ok(prio_kt.clone()));
         assert_eq!(
-            KeyType::from_type_id(&arena, crate::types::TypeId::FLOAT),
+            KeyType::from_type_id(&arena, None, prio_tid),
+            Ok(prio_kt.clone())
+        );
+        assert_eq!(
+            KeyType::from_type_id(&arena, None, crate::types::TypeId::FLOAT),
             Err(BoundaryReject::Unsupported)
         );
     }

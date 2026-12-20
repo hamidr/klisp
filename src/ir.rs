@@ -316,7 +316,6 @@ pub(crate) struct ParamNode {
 pub(crate) enum TypeDefEntry {
     Alias {
         rhs: HintId,
-        #[allow(dead_code)]
         private: bool,
         #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
         pos: Pos,
@@ -334,11 +333,9 @@ pub(crate) enum TypeDefEntry {
     },
     Enum {
         enum_id: EnumId,
-        #[allow(dead_code)]
         private: bool,
         #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
         key: bool,
-        #[allow(dead_code)]
         ord: bool,
         #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
         pos: Pos,
@@ -821,8 +818,6 @@ impl IrArena {
         &self.enum_variants[s..s + def.variants_len as usize]
     }
 
-    #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
-    #[allow(dead_code)]
     pub(crate) fn enum_variant_ordinal(&self, id: EnumId, tag: &str) -> Option<u32> {
         self.enum_variants(id)
             .iter()
@@ -1145,6 +1140,8 @@ pub(crate) struct AliasMeta {
     #[cfg_attr(not(feature = "modules"), allow(dead_code))]
     pub(crate) is_concrete_boundary: bool,
     pub(crate) is_key_type: bool,
+    #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
+    pub(crate) is_ord_type: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1152,11 +1149,16 @@ pub(crate) struct ResolvedTypes {
     pub(crate) aliases: BTreeMap<StrId, AliasMeta>,
     #[allow(dead_code)]
     pub(crate) enum_types: BTreeMap<EnumId, TypeId>,
+    pub(crate) script_opaque_inners: BTreeMap<StrId, TypeId>,
 }
 
 impl ResolvedTypes {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn script_opaque_inner(&self, name: StrId) -> Option<TypeId> {
+        self.script_opaque_inners.get(&name).copied()
     }
 
     pub(crate) fn alias_has_open(&self, name: StrId) -> bool {
@@ -1213,17 +1215,24 @@ struct HintEval {
     first_forbidden: Option<&'static str>,
     is_concrete_boundary: bool,
     is_key_type: bool,
+    is_ord_type: bool,
 }
 
 #[cfg(any(feature = "modules", feature = "include"))]
 impl HintEval {
-    fn scalar(ty: TypeId, is_concrete_boundary: bool, is_key_type: bool) -> Self {
+    fn scalar(
+        ty: TypeId,
+        is_concrete_boundary: bool,
+        is_key_type: bool,
+        is_ord_type: bool,
+    ) -> Self {
         Self {
             ty,
             has_open: false,
             first_forbidden: None,
             is_concrete_boundary,
             is_key_type,
+            is_ord_type,
         }
     }
 }
@@ -1242,6 +1251,9 @@ enum DefResolveFrame {
     ExitScriptOpaque {
         name: StrId,
         key: bool,
+        ord: bool,
+        pos: Pos,
+        owner: String,
     },
     EnterHint {
         hint: HintId,
@@ -1255,12 +1267,15 @@ enum DefResolveFrame {
         enum_id: EnumId,
         name: StrId,
         key: bool,
+        ord: bool,
     },
     CheckVariantPayload {
         enum_name: StrId,
         tag: StrId,
         payload_pos: Pos,
         owner: String,
+        enum_key: bool,
+        enum_ord: bool,
     },
 }
 
@@ -1280,6 +1295,7 @@ pub(crate) fn resolve_type_defs_on_arena(
 ) -> Result<ResolvedTypes, Diagnostic> {
     let mut states: BTreeMap<StrId, VisitState> = BTreeMap::new();
     let mut enum_types: BTreeMap<EnumId, TypeId> = BTreeMap::new();
+    let mut script_opaque_inners: BTreeMap<StrId, TypeId> = BTreeMap::new();
     let mut frames: Vec<DefResolveFrame> = Vec::new();
     let mut vals: Vec<HintEval> = Vec::new();
 
@@ -1319,6 +1335,34 @@ pub(crate) fn resolve_type_defs_on_arena(
                     use_pos,
                     owner,
                 } => {
+                    if !permissive {
+                        if let (Some(owner_src), Some(entry)) =
+                            (owner.as_deref(), ir.type_defs.get(&name))
+                        {
+                            let private_src = match entry {
+                                TypeDefEntry::Alias {
+                                    private: true,
+                                    source,
+                                    ..
+                                }
+                                | TypeDefEntry::Enum {
+                                    private: true,
+                                    source,
+                                    ..
+                                } if !source.is_empty() && source.as_str() != owner_src => {
+                                    Some(source.as_str())
+                                }
+                                _ => None,
+                            };
+                            if let Some(def_src) = private_src {
+                                return Err(Diagnostic::new(
+                                    format!("type `{}` is private to `{def_src}`", ir.str(name)),
+                                    use_pos,
+                                )
+                                .with_source_if_none(owner_src));
+                            }
+                        }
+                    }
                     if let Some(st) = states.get(&name).copied() {
                         match st {
                             VisitState::Done(meta) => {
@@ -1332,6 +1376,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                                     first_forbidden: meta.first_forbidden,
                                     is_concrete_boundary: meta.is_concrete_boundary,
                                     is_key_type: meta.is_key_type,
+                                    is_ord_type: meta.is_ord_type,
                                 });
                                 continue;
                             }
@@ -1349,7 +1394,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                     }
                     let Some(entry) = ir.type_defs.get(&name) else {
                         if permissive {
-                            vals.push(HintEval::scalar(TypeId::UNIT, true, false));
+                            vals.push(HintEval::scalar(TypeId::UNIT, true, false, false));
                             continue;
                         }
                         let mut d =
@@ -1371,10 +1416,17 @@ pub(crate) fn resolve_type_defs_on_arena(
                         TypeDefEntry::ScriptOpaque {
                             underlying,
                             key,
+                            ord,
+                            pos,
                             source,
-                            ..
                         } => {
-                            frames.push(DefResolveFrame::ExitScriptOpaque { name, key: *key });
+                            frames.push(DefResolveFrame::ExitScriptOpaque {
+                                name,
+                                key: *key,
+                                ord: *ord,
+                                pos: *pos,
+                                owner: source.clone(),
+                            });
                             frames.push(DefResolveFrame::EnterHint {
                                 hint: *underlying,
                                 owner: source.clone(),
@@ -1383,6 +1435,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                         TypeDefEntry::Enum {
                             enum_id,
                             key,
+                            ord,
                             source,
                             ..
                         } => {
@@ -1392,6 +1445,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                                 enum_id,
                                 name,
                                 key: *key,
+                                ord: *ord,
                             });
                             for &(tag, payload, payload_pos) in variants.iter().rev() {
                                 if let Some(p_hint) = payload {
@@ -1400,6 +1454,8 @@ pub(crate) fn resolve_type_defs_on_arena(
                                         tag,
                                         payload_pos,
                                         owner: source.clone(),
+                                        enum_key: *key,
+                                        enum_ord: *ord,
                                     });
                                     frames.push(DefResolveFrame::EnterHint {
                                         hint: p_hint,
@@ -1408,7 +1464,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                                 }
                             }
                         }
-                        TypeDefEntry::Opaque { key, .. } => {
+                        TypeDefEntry::Opaque { key, ord } => {
                             let opaque_name = arena.intern_arc_name(ir.str_arc(name));
                             let ty = arena.intern_opaque(opaque_name);
                             let meta = AliasMeta {
@@ -1417,9 +1473,10 @@ pub(crate) fn resolve_type_defs_on_arena(
                                 first_forbidden: None,
                                 is_concrete_boundary: true,
                                 is_key_type: *key,
+                                is_ord_type: *ord,
                             };
                             states.insert(name, VisitState::Done(meta));
-                            vals.push(HintEval::scalar(ty, true, *key));
+                            vals.push(HintEval::scalar(ty, true, *key, *ord));
                         }
                     }
                 }
@@ -1436,30 +1493,63 @@ pub(crate) fn resolve_type_defs_on_arena(
                         first_forbidden: ev.first_forbidden,
                         is_concrete_boundary: ev.is_concrete_boundary,
                         is_key_type: ev.is_key_type,
+                        is_ord_type: ev.is_ord_type,
                     };
                     states.insert(name, VisitState::Done(meta));
                     vals.push(ev);
                 }
-                DefResolveFrame::ExitScriptOpaque { name, key } => {
+                DefResolveFrame::ExitScriptOpaque {
+                    name,
+                    key,
+                    ord,
+                    pos,
+                    owner,
+                } => {
                     let ev = vals.pop().expect("script opaque eval");
+                    if !permissive && key && !ev.is_key_type {
+                        return Err(Diagnostic::new(
+                            format!(
+                                "opaque type `{}` cannot use `^:key`: underlying type is not a valid key type",
+                                ir.str(name)
+                            ),
+                            pos,
+                        )
+                        .with_source_if_none(&owner));
+                    }
+                    if !permissive && ord && !ev.is_ord_type {
+                        return Err(Diagnostic::new(
+                            format!(
+                                "opaque type `{}` cannot use `^:ord`: underlying type does not support ordering",
+                                ir.str(name)
+                            ),
+                            pos,
+                        )
+                        .with_source_if_none(&owner));
+                    }
                     let opaque_name = arena.intern_arc_name(ir.str_arc(name));
                     let ty = arena.intern_opaque(opaque_name);
                     let is_concrete_boundary = ev.is_concrete_boundary && !ev.has_open;
+                    if is_concrete_boundary {
+                        script_opaque_inners.insert(name, ev.ty);
+                    }
                     let meta = AliasMeta {
                         resolved: ResolvedAlias::Closed(ty),
                         has_open: false,
                         first_forbidden: None,
                         is_concrete_boundary,
                         is_key_type: key,
+                        is_ord_type: ord,
                     };
                     states.insert(name, VisitState::Done(meta));
-                    vals.push(HintEval::scalar(ty, is_concrete_boundary, key));
+                    vals.push(HintEval::scalar(ty, is_concrete_boundary, key, ord));
                 }
                 DefResolveFrame::CheckVariantPayload {
                     enum_name,
                     tag,
                     payload_pos,
                     owner,
+                    enum_key,
+                    enum_ord,
                 } => {
                     let ev = *vals.last().expect("variant payload eval");
                     if let Some(what) = ev.first_forbidden {
@@ -1473,8 +1563,35 @@ pub(crate) fn resolve_type_defs_on_arena(
                         )
                         .with_source(owner.as_str()));
                     }
+                    if !permissive && enum_key && !ev.is_key_type {
+                        return Err(Diagnostic::new(
+                            format!(
+                                "defdata `{}` cannot use `^:key`: variant `{}` payload is not a valid key type",
+                                ir.str(enum_name),
+                                ir.str(tag)
+                            ),
+                            payload_pos,
+                        )
+                        .with_source_if_none(&owner));
+                    }
+                    if !permissive && enum_ord && !ev.is_ord_type {
+                        return Err(Diagnostic::new(
+                            format!(
+                                "defdata `{}` cannot use `^:ord`: variant `{}` payload does not support ordering",
+                                ir.str(enum_name),
+                                ir.str(tag)
+                            ),
+                            payload_pos,
+                        )
+                        .with_source_if_none(&owner));
+                    }
                 }
-                DefResolveFrame::ExitEnum { enum_id, name, key } => {
+                DefResolveFrame::ExitEnum {
+                    enum_id,
+                    name,
+                    key,
+                    ord,
+                } => {
                     let variants = ir.enum_variants(enum_id);
                     let payload_count = variants.iter().filter(|(_, p, _)| p.is_some()).count();
                     let start = vals.len() - payload_count;
@@ -1505,18 +1622,23 @@ pub(crate) fn resolve_type_defs_on_arena(
                         first_forbidden: None,
                         is_concrete_boundary: all_concrete,
                         is_key_type: key,
+                        is_ord_type: ord,
                     };
                     states.insert(name, VisitState::Done(meta));
-                    vals.push(HintEval::scalar(ty, all_concrete, key));
+                    vals.push(HintEval::scalar(ty, all_concrete, key, ord));
                 }
                 DefResolveFrame::EnterHint { hint, owner } => match ir.hint(hint) {
-                    HintNode::Int => vals.push(HintEval::scalar(TypeId::INT, true, true)),
-                    HintNode::Float => vals.push(HintEval::scalar(TypeId::FLOAT, true, false)),
-                    HintNode::Text => vals.push(HintEval::scalar(TypeId::TEXT, true, true)),
-                    HintNode::Bool => vals.push(HintEval::scalar(TypeId::BOOL, true, true)),
-                    HintNode::Char => vals.push(HintEval::scalar(TypeId::CHAR, false, false)),
-                    HintNode::Unit => vals.push(HintEval::scalar(TypeId::UNIT, true, false)),
-                    HintNode::Var(_) => vals.push(HintEval::scalar(TypeId::UNIT, false, false)),
+                    HintNode::Int => vals.push(HintEval::scalar(TypeId::INT, true, true, true)),
+                    HintNode::Float => {
+                        vals.push(HintEval::scalar(TypeId::FLOAT, true, false, true))
+                    }
+                    HintNode::Text => vals.push(HintEval::scalar(TypeId::TEXT, true, true, true)),
+                    HintNode::Bool => vals.push(HintEval::scalar(TypeId::BOOL, true, true, true)),
+                    HintNode::Char => vals.push(HintEval::scalar(TypeId::CHAR, false, false, true)),
+                    HintNode::Unit => vals.push(HintEval::scalar(TypeId::UNIT, true, false, false)),
+                    HintNode::Var(_) => {
+                        vals.push(HintEval::scalar(TypeId::UNIT, false, false, false))
+                    }
                     HintNode::Alias(alias_name) => {
                         frames.push(DefResolveFrame::EnterAlias {
                             name: alias_name,
@@ -1620,6 +1742,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                             first_forbidden: inner.first_forbidden,
                             is_concrete_boundary: inner.is_concrete_boundary,
                             is_key_type: false,
+                            is_ord_type: false,
                         });
                     }
                     HintNode::List(_) => {
@@ -1635,6 +1758,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                             first_forbidden: inner.first_forbidden,
                             is_concrete_boundary: inner.is_concrete_boundary,
                             is_key_type: false,
+                            is_ord_type: false,
                         });
                     }
                     HintNode::Set(k_id) => {
@@ -1657,6 +1781,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                             first_forbidden: k.first_forbidden,
                             is_concrete_boundary: k.is_concrete_boundary,
                             is_key_type: false,
+                            is_ord_type: false,
                         });
                     }
                     HintNode::Map(k_id, _) => {
@@ -1681,6 +1806,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                             first_forbidden: k.first_forbidden.or(v.first_forbidden),
                             is_concrete_boundary: k.is_concrete_boundary && v.is_concrete_boundary,
                             is_key_type: false,
+                            is_ord_type: false,
                         });
                     }
                     HintNode::Tuple { len, .. } => {
@@ -1708,6 +1834,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                             first_forbidden,
                             is_concrete_boundary: concrete,
                             is_key_type: false,
+                            is_ord_type: false,
                         });
                     }
                     HintNode::Record { start, len } => {
@@ -1737,6 +1864,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                             first_forbidden,
                             is_concrete_boundary: concrete,
                             is_key_type: false,
+                            is_ord_type: false,
                         });
                     }
                     HintNode::OpenRecord { len, .. } => {
@@ -1749,6 +1877,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                             first_forbidden: Some("(open ...)"),
                             is_concrete_boundary: false,
                             is_key_type: false,
+                            is_ord_type: false,
                         });
                     }
                     HintNode::Pipe(_) => {
@@ -1764,6 +1893,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                             first_forbidden: Some("(pipe ...)"),
                             is_concrete_boundary: false,
                             is_key_type: false,
+                            is_ord_type: false,
                         });
                     }
                     HintNode::Fn {
@@ -1828,6 +1958,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                             first_forbidden: Some("(fn ...)"),
                             is_concrete_boundary: false,
                             is_key_type: false,
+                            is_ord_type: false,
                         });
                     }
                     _ => unreachable!(),
@@ -1860,6 +1991,7 @@ pub(crate) fn resolve_type_defs_on_arena(
     Ok(ResolvedTypes {
         aliases,
         enum_types,
+        script_opaque_inners,
     })
 }
 

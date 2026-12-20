@@ -1391,11 +1391,21 @@ fn compile_collected(
         )
         .map_err(|d| d.with_source_if_none(&raw.source_name))?;
         if let Some(sig) = sig_map.get(&def_name) {
+            let sig_src = sig_sources
+                .get(&def_name)
+                .map_or(module_name, String::as_str);
+            if def_private && sig_src != raw.source_name {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`defsig` for private `{def_name}` must be in `{}`",
+                        raw.source_name
+                    ),
+                    sig.pos,
+                )
+                .with_source(sig_src));
+            }
             let lam = ir.lambda(lam_id);
             if sig.params_len != lam.params_len {
-                let sig_src = sig_sources
-                    .get(&def_name)
-                    .map_or(module_name, String::as_str);
                 return Err(Diagnostic::new(
                     format!(
                         "`defsig` for `{def_name}` declares {} parameter(s), but `{def_name}` takes {}",
@@ -1460,6 +1470,8 @@ fn compile_collected(
         &ir,
         &type_aliases,
         &lowered_defs,
+        &def_sources,
+        &def_privates,
         &sig_map,
         dialect.type_limits,
         &mut budget,
@@ -1498,9 +1510,13 @@ fn compile_collected(
     let mut public_fns = BTreeMap::new();
     let mut copy_memo = vec![0usize; module_inferred.arena.node_count()];
     for (idx, (def_name, lam_id)) in lowered_defs.into_iter().enumerate() {
+        if def_privates[idx] {
+            continue;
+        }
         let inf = inferred_map.get(&def_name).expect("inferred");
         match signature::from_arena_sig_with_memo(
             &module_inferred.arena,
+            Some(&type_aliases),
             &inf.params,
             inf.ret,
             inf.effects,

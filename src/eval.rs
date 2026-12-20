@@ -3107,6 +3107,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::MakeVariant {
                             enum_name,
                             tag,
+                            ordinal,
                             has_payload,
                         } => {
                             self.alloc_variant(enum_name, tag, *has_payload)?;
@@ -3115,9 +3116,10 @@ impl<'p, 'l> Machine<'p, 'l> {
                             } else {
                                 None
                             };
-                            stack.push(Value::variant(
+                            stack.push(Value::variant_with_ordinal(
                                 Arc::clone(enum_name),
                                 Arc::clone(tag),
+                                *ordinal,
                                 payload,
                             ));
                         }
@@ -4289,6 +4291,7 @@ mod record_vm_tests {
                 Op::MakeVariant {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Pending"),
+                    ordinal: 0,
                     has_payload: false,
                 },
                 Op::Return,
@@ -4306,6 +4309,7 @@ mod record_vm_tests {
                 Op::MakeVariant {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Signup"),
+                    ordinal: 1,
                     has_payload: true,
                 },
                 Op::Return,
@@ -4329,6 +4333,7 @@ mod record_vm_tests {
                 Op::MakeVariant {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Pending"),
+                    ordinal: 0,
                     has_payload: false,
                 },
                 Op::Return,
@@ -4347,6 +4352,7 @@ mod record_vm_tests {
                 Op::MakeVariant {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Id"),
+                    ordinal: 1,
                     has_payload: true,
                 },
                 Op::Return,

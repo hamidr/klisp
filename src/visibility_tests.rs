@@ -470,3 +470,521 @@ fn given_defn_meta_prefixes_when_declared_in_module_then_private_works_and_inval
         );
     }
 }
+
+#[cfg(all(feature = "modules", feature = "include"))]
+fn dialect_with_files(files: &'static [(&'static str, &'static str)]) -> Dialect {
+    Dialect::new()
+        .with_module_prelude()
+        .with_loader(move |name| {
+            files
+                .iter()
+                .find(|&&(k, _)| k == name)
+                .map(|&(_, v)| v.to_string())
+                .ok_or_else(|| format!("missing file `{name}`"))
+        })
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn given_private_defn_and_def_when_used_locally_then_ok_and_excluded_from_module_and_rejected_cross_file(
+) {
+    let dialect = dialect_with_files(&[(
+        "lib.klisp",
+        r#"
+(def ^:private base (fn ^int [^int x] (+ x 10)))
+(defn ^:private secret-add ^int [^int x] (base x))
+(defn public-add ^int [^int x] (secret-add x))
+"#,
+    )]);
+    let m = crate::declare_module(
+        &dialect,
+        "main.klisp",
+        r#"
+(include "lib.klisp")
+(defn entry ^int [^int x] (public-add x))
+"#,
+    )
+    .expect("public-add should be callable from main.klisp");
+    assert!(m.get("entry").is_some());
+    assert!(m.get("public-add").is_some());
+    assert!(
+        m.get("secret-add").is_none(),
+        "^:private defn must be excluded from Module::get"
+    );
+    assert!(
+        m.get("base").is_none(),
+        "^:private def must be excluded from Module::get"
+    );
+    assert!(!m.functions().contains_key("secret-add"));
+    assert!(!m.functions().contains_key("base"));
+
+    let out = m.get("entry").unwrap().call(
+        &[crate::Value::Int(5)],
+        &crate::Limits::unbounded(crate::DEFAULT_FUEL),
+    );
+    assert_eq!(out.result.unwrap(), crate::Value::Int(15));
+
+    let err_defn = crate::declare_module(
+        &dialect,
+        "main.klisp",
+        r#"
+(include "lib.klisp")
+(defn bad ^int [^int x] (secret-add x))
+"#,
+    )
+    .expect_err("cross-file call to ^:private defn must fail");
+    assert!(
+        err_defn.message.contains("secret-add") && err_defn.message.contains("lib.klisp"),
+        "unexpected error: {}",
+        err_defn.message
+    );
+
+    let err_def = crate::declare_module(
+        &dialect,
+        "main.klisp",
+        r#"
+(include "lib.klisp")
+(defn bad ^int [^int x] (base x))
+"#,
+    )
+    .expect_err("cross-file call to ^:private def must fail");
+    assert!(
+        err_def.message.contains("base") && err_def.message.contains("lib.klisp"),
+        "unexpected error: {}",
+        err_def.message
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn given_private_deftype_and_defdata_when_referenced_cross_file_then_rejected() {
+    let dialect = dialect_with_files(&[(
+        "types.klisp",
+        r#"
+(deftype ^:private SecretAlias int)
+(defdata ^:private SecretState Idle (Active int))
+(defn use-local ^int [^SecretAlias n]
+  (let [s (SecretState/Active n)]
+    (match s
+      SecretState/Idle 0
+      (SecretState/Active v) v)))
+"#,
+    )]);
+    let m = crate::declare_module(
+        &dialect,
+        "main.klisp",
+        r#"
+(include "types.klisp")
+(defn ok ^int [^int x] (use-local x))
+"#,
+    )
+    .expect("private types should work inside their defining file");
+    let out = m.get("ok").unwrap().call(
+        &[crate::Value::Int(7)],
+        &crate::Limits::unbounded(crate::DEFAULT_FUEL),
+    );
+    assert_eq!(out.result.unwrap(), crate::Value::Int(7));
+
+    let bad_cases = [
+        r#"(include "types.klisp") (defn bad ^int [^SecretAlias x] x)"#,
+        r#"(include "types.klisp") (deftype Leak SecretAlias) (defn f ^int [^int x] x)"#,
+        r#"(include "types.klisp") (defdata Wrap (W SecretAlias)) (defn f ^int [^int x] x)"#,
+        r#"(include "types.klisp") (defn bad ^int [^SecretState s] 0)"#,
+        r#"(include "types.klisp") (defn bad ^int [^int x] (match (SecretState/Active x) SecretState/Idle 0 (SecretState/Active n) n))"#,
+        r#"(include "types.klisp") (defn bad ^int [^int x] (let [v SecretState/Idle] x))"#,
+        r#"(include "types.klisp") (defsig bad [SecretAlias] -> int) (defn bad [x] x)"#,
+    ];
+    for src in bad_cases {
+        let err = crate::declare_module(&dialect, "main.klisp", src)
+            .err()
+            .unwrap_or_else(|| panic!("expected cross-file private type error for `{src}`"));
+        assert!(
+            err.message.contains("private") && err.message.contains("types.klisp"),
+            "for `{src}` expected private + types.klisp, got: {}",
+            err.message
+        );
+    }
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn given_opaque_deftype_when_used_locally_and_cross_file_then_encapsulation_and_capabilities_hold()
+{
+    let dialect = dialect_with_files(&[(
+        "domain.klisp",
+        r#"
+(deftype ^:opaque ^:key Email text)
+(deftype ^:opaque ^:key ^:ord Score int)
+(deftype ^:opaque Token text)
+
+(defn make-email ^Email [^text s] (Email s))
+(defn email-text ^text [^Email e] (match e (Email s) s))
+(defn make-score ^Score [^int n] (Score n))
+(defn score-val ^int [^Score s] (match s (Score n) n))
+(defn make-token ^Token [^text s] (Token s))
+(defn token-text ^text [^Token t] (match t (Token s) s))
+"#,
+    )]);
+    let m = crate::declare_module(
+        &dialect,
+        "app.klisp",
+        r#"
+(include "domain.klisp")
+(defn same-email ^bool [^Email a ^Email b] (= a b))
+(defn diff-token ^bool [^Token a ^Token b] (!= a b))
+(defn pass-email ^Email [^Email e] (match e x x))
+(defn lookup-email ^int [^(map Email int) tbl ^Email k]
+  (match (get tbl k)
+    nil 0
+    (some n) n))
+(defn email-in-set ^bool [^(set Email) s ^Email e] (contains s e))
+(defn score-lt ^bool [^Score a ^Score b] (< a b))
+(defn score-ge ^bool [^Score a ^Score b] (>= a b))
+(defn score-map-get ^int [^(map Score int) tbl ^Score k]
+  (match (get tbl k)
+    nil 0
+    (some n) n))
+(defn roundtrip-email ^text [^text raw] (email-text (pass-email (make-email raw))))
+"#,
+    )
+    .expect("valid opaque usage across files should compile");
+
+    let limits = crate::Limits::unbounded(crate::DEFAULT_FUEL);
+    let rt = m
+        .get("roundtrip-email")
+        .unwrap()
+        .call(&[crate::Value::text("a@b.c")], &limits);
+    assert_eq!(rt.result.unwrap(), crate::Value::text("a@b.c"));
+
+    let s1 = crate::Value::variant("Score", "Score", Some(crate::Value::Int(10)));
+    let s2 = crate::Value::variant("Score", "Score", Some(crate::Value::Int(20)));
+    assert_eq!(
+        m.get("score-lt")
+            .unwrap()
+            .call(&[s1.clone(), s2.clone()], &limits)
+            .result
+            .unwrap(),
+        crate::Value::Bool(true)
+    );
+    assert_eq!(
+        m.get("score-ge")
+            .unwrap()
+            .call(&[s2, s1], &limits)
+            .result
+            .unwrap(),
+        crate::Value::Bool(true)
+    );
+
+    let bad_cross_file = [
+        (
+            r#"(include "domain.klisp") (defn bad ^Email [^text s] (Email s))"#,
+            "Email",
+            "domain.klisp",
+        ),
+        (
+            r#"(include "domain.klisp") (defn bad ^text [^Email e] (match e (Email s) s))"#,
+            "Email",
+            "domain.klisp",
+        ),
+        (
+            r#"(include "domain.klisp") (defn bad ^(list Email) [^(list text) xs] (map Email xs))"#,
+            "Email",
+            "domain.klisp",
+        ),
+        (
+            r#"(include "domain.klisp") (defn bad ^bool [^Email a ^Email b] (< a b))"#,
+            "Email",
+            "ordering",
+        ),
+        (
+            r#"(include "domain.klisp") (defn bad ^bool [^Token a ^Token b] (< a b))"#,
+            "Token",
+            "ordering",
+        ),
+        (
+            r#"(include "domain.klisp") (defn bad ^bool [^(set Token) s ^Token t] (contains s t))"#,
+            "Token",
+            "set element",
+        ),
+        (
+            r#"(include "domain.klisp") (defn bad ^int [^Token t] (match (get (hmap t 1) t) nil 0 (some n) n))"#,
+            "Token",
+            "map keys",
+        ),
+    ];
+    for (src, needle1, needle2) in bad_cross_file {
+        let err = crate::declare_module(&dialect, "app.klisp", src)
+            .err()
+            .unwrap_or_else(|| panic!("expected compile error for `{src}`"));
+        assert!(
+            err.message.contains(needle1) || err.message.contains(needle2),
+            "for `{src}` expected `{needle1}`/`{needle2}`, got: {}",
+            err.message
+        );
+    }
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_key_ord_defdata_when_compared_and_used_as_keys_then_declaration_order_holds() {
+    let dialect = Dialect::new().with_module_prelude();
+    let m = crate::declare_module(
+        &dialect,
+        "prio.klisp",
+        r#"
+(defdata ^:key ^:ord Priority Low Medium High)
+(defdata ^:key ^:ord Tagged (A int) (B text))
+(defdata Plain One Two)
+
+(defn prio-lt ^bool [^Priority a ^Priority b] (< a b))
+(defn prio-le ^bool [^Priority a ^Priority b] (<= a b))
+(defn prio-gt ^bool [^Priority a ^Priority b] (> a b))
+(defn prio-ge ^bool [^Priority a ^Priority b] (>= a b))
+(defn check-order ^bool []
+  (and (< Priority/Low Priority/Medium)
+       (< Priority/Medium Priority/High)
+       (< Priority/Low Priority/High)
+       (not (< Priority/High Priority/Low))
+       (< (Tagged/A 1) (Tagged/A 2))
+       (< (Tagged/A 99) (Tagged/B "a"))))
+(defn prio-map ^int [^Priority p]
+  (let [tbl (hmap Priority/Low 1 Priority/Medium 2 Priority/High 3)]
+    (match (get tbl p)
+      nil 0
+      (some n) n)))
+(defn prio-set-has ^bool [^Priority p]
+  (contains #{Priority/Low Priority/High} p))
+"#,
+    )
+    .expect("valid ^:key ^:ord defdata module should compile");
+
+    let limits = crate::Limits::unbounded(crate::DEFAULT_FUEL);
+    assert_eq!(
+        m.get("check-order")
+            .unwrap()
+            .call(&[], &limits)
+            .result
+            .unwrap(),
+        crate::Value::Bool(true)
+    );
+    assert_eq!(
+        m.get("prio-map")
+            .unwrap()
+            .call(
+                &[crate::Value::variant_with_ordinal(
+                    "Priority", "Medium", 1, None
+                )],
+                &limits
+            )
+            .result
+            .unwrap(),
+        crate::Value::Int(2)
+    );
+    assert_eq!(
+        m.get("prio-set-has")
+            .unwrap()
+            .call(
+                &[crate::Value::variant_with_ordinal(
+                    "Priority", "High", 2, None
+                )],
+                &limits
+            )
+            .result
+            .unwrap(),
+        crate::Value::Bool(true)
+    );
+    assert_eq!(
+        m.get("prio-set-has")
+            .unwrap()
+            .call(
+                &[crate::Value::variant_with_ordinal(
+                    "Priority", "Medium", 1, None
+                )],
+                &limits
+            )
+            .result
+            .unwrap(),
+        crate::Value::Bool(false)
+    );
+
+    let invalid_uses = [
+        r#"(defdata Plain One Two) (defn bad ^bool [^Plain a ^Plain b] (< a b))"#,
+        r#"(defdata Plain One Two) (defn bad ^bool [^Plain a] (contains #{a} a))"#,
+        r#"(defdata ^:key BadFloat (F float)) (defn f ^int [^int x] x)"#,
+        r#"(defdata ^:key BadList (L (list int))) (defn f ^int [^int x] x)"#,
+        r#"(defdata ^:key BadRec (R {:a int})) (defn f ^int [^int x] x)"#,
+        r#"(defdata ^:ord BadList (L (list int))) (defn f ^int [^int x] x)"#,
+        r#"(defdata ^:ord BadRec (R {:a int})) (defn f ^int [^int x] x)"#,
+        r#"(deftype ^:opaque ^:key BadOpaqueFloat float) (defn f ^int [^int x] x)"#,
+        r#"(deftype ^:opaque ^:key BadOpaqueRec {:a int}) (defn f ^int [^int x] x)"#,
+        r#"(deftype ^:opaque ^:key BadOpaqueFn (fn [int] int)) (defn f ^int [^int x] x)"#,
+        r#"(deftype ^:opaque ^:ord BadOpaqueList (list int)) (defn f ^int [^int x] x)"#,
+        r#"(deftype ^:opaque ^:ord BadOpaqueFn (fn [int] int)) (defn f ^int [^int x] x)"#,
+        r#"(defdata ^:key RecKey (Node RecKey) Leaf) (defn f ^int [^int x] x)"#,
+        r#"(defdata ^:ord RecOrd (Node RecOrd) Leaf) (defn f ^int [^int x] x)"#,
+    ];
+    for src in invalid_uses {
+        assert!(
+            crate::declare_module(&dialect, "bad.klisp", src).is_err(),
+            "expected compile error for `{src}`"
+        );
+    }
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn given_opaque_multi_variant_adt_pattern_when_used_then_exhaustive_locally_and_opaque_outside() {
+    let dialect = dialect_with_files(&[(
+        "payment.klisp",
+        r#"
+(defdata ^:private PaymentInner Pending (Paid int) Failed)
+(deftype ^:opaque PaymentState PaymentInner)
+
+(defn new-payment ^PaymentState [] (PaymentState PaymentInner/Pending))
+(defn mark-paid ^PaymentState [^int cents] (PaymentState (PaymentInner/Paid cents)))
+(defn describe ^int [^PaymentState st]
+  (match st
+    (PaymentState PaymentInner/Pending) 0
+    (PaymentState (PaymentInner/Paid n)) n
+    (PaymentState PaymentInner/Failed) -1))
+"#,
+    )]);
+    let m = crate::declare_module(
+        &dialect,
+        "checkout.klisp",
+        r#"
+(include "payment.klisp")
+(defn run-checkout ^int [^int cents] (describe (mark-paid cents)))
+"#,
+    )
+    .expect("opaque multi-variant ADT pattern should compile and be exhaustive");
+    let out = m.get("run-checkout").unwrap().call(
+        &[crate::Value::Int(42)],
+        &crate::Limits::unbounded(crate::DEFAULT_FUEL),
+    );
+    assert_eq!(out.result.unwrap(), crate::Value::Int(42));
+
+    assert!(
+        crate::declare_module(
+            &dialect,
+            "checkout.klisp",
+            r#"(include "payment.klisp") (defn bad ^text [^PaymentState s] (match s (PaymentState _) "x"))"#,
+        )
+        .is_err(),
+        "cross-file match on opaque ADT wrapper must fail"
+    );
+    assert!(
+        crate::declare_module(
+            &Dialect::new().with_module_prelude(),
+            "inexhaustive.klisp",
+            r#"
+(defdata ^:private PaymentInner Pending (Paid int) Failed)
+(deftype ^:opaque PaymentState PaymentInner)
+(defn bad ^text [^PaymentState st]
+  (match st
+    (PaymentState PaymentInner/Pending) "pending"
+    (PaymentState (PaymentInner/Paid n)) (str "paid:" (to-text n))))
+"#,
+        )
+        .is_err(),
+        "missing inner variant inside opaque match must fail exhaustiveness"
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_non_boundary_opaque_deftype_when_declared_then_exposing_fn_stays_module_private() {
+    let dialect = Dialect::new().with_module_prelude();
+    let m = crate::declare_module(
+        &dialect,
+        "fnbox.klisp",
+        r#"
+(deftype ^:opaque FnBox (fn [int] int))
+(defn wrap-inc ^FnBox [] (FnBox (fn [x] (+ x 1))))
+(defn apply-box ^int [^FnBox b ^int x]
+  (match b
+    (FnBox f) (f x)))
+(defn public-inc ^int [^int x] (apply-box (wrap-inc) x))
+"#,
+    )
+    .expect("non-boundary opaque deftype should compile inside module");
+    assert!(m.get("public-inc").is_some());
+    assert!(
+        m.get("wrap-inc").is_none(),
+        "function returning non-boundary ScriptOpaque must stay module-private"
+    );
+    assert!(
+        m.get("apply-box").is_none(),
+        "function taking non-boundary ScriptOpaque must stay module-private"
+    );
+    let out = m.get("public-inc").unwrap().call(
+        &[crate::Value::Int(41)],
+        &crate::Limits::unbounded(crate::DEFAULT_FUEL),
+    );
+    assert_eq!(out.result.unwrap(), crate::Value::Int(42));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_script_opaque_and_keyed_enum_at_host_boundary_then_signature_and_call_validate_nominally()
+{
+    use crate::{BoundaryType, KeyType, Limits, Value, DEFAULT_FUEL};
+    use std::collections::BTreeMap;
+
+    let dialect = Dialect::new().with_module_prelude();
+    let m = crate::declare_module(
+        &dialect,
+        "boundary.klisp",
+        r#"
+(deftype ^:opaque ^:key Email text)
+(defdata ^:key ^:ord Priority Low High)
+(defn echo-email ^Email [^Email e] e)
+(defn map-email ^(map Email int) [^(map Email int) tbl] tbl)
+(defn set-prio ^(set Priority) [^(set Priority) s] s)
+"#,
+    )
+    .expect("boundary module should compile");
+
+    let echo = m.get("echo-email").expect("echo-email");
+    let expected_email = BoundaryType::script_opaque("Email", BoundaryType::Text);
+    assert_eq!(echo.signature().params, vec![expected_email.clone()]);
+    assert_eq!(echo.signature().ret, expected_email);
+
+    let map_fn = m.get("map-email").expect("map-email");
+    let expected_map = BoundaryType::map(
+        KeyType::script_opaque("Email", KeyType::Text),
+        BoundaryType::Int,
+    );
+    assert_eq!(map_fn.signature().params, vec![expected_map.clone()]);
+    assert_eq!(map_fn.signature().ret, expected_map);
+
+    let set_fn = m.get("set-prio").expect("set-prio");
+    let expected_set = BoundaryType::set(KeyType::enum_type(
+        "Priority",
+        BTreeMap::from([("High".to_string(), None), ("Low".to_string(), None)]),
+    ));
+    assert_eq!(set_fn.signature().params, vec![expected_set.clone()]);
+    assert_eq!(set_fn.signature().ret, expected_set);
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let valid_email = Value::variant("Email", "Email", Some(Value::text("a@b.c")));
+    assert_eq!(
+        echo.call(std::slice::from_ref(&valid_email), &limits)
+            .result
+            .unwrap(),
+        valid_email
+    );
+    assert!(
+        echo.call(&[Value::text("a@b.c")], &limits).result.is_err(),
+        "raw underlying text must be rejected at host boundary"
+    );
+    assert!(
+        echo.call(
+            &[Value::variant("Other", "Other", Some(Value::text("a@b.c")))],
+            &limits
+        )
+        .result
+        .is_err(),
+        "wrong enum_name must be rejected at host boundary"
+    );
+}

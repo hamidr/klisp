@@ -701,7 +701,7 @@ fn given_600_distinct_binding_let_chain_when_inferred_on_256kib_stack_then_succe
                 &[],
             )
             .expect("infer let600");
-            let sig = crate::signature::from_inferred(&inf, &lowered.ir, lowered.root)
+            let sig = crate::signature::from_inferred(&inf, None, &lowered.ir, lowered.root)
                 .expect("copy out boundary signature");
             assert!(sig.params.is_empty());
         })
@@ -741,8 +741,9 @@ fn given_250_level_deftype_alias_chain_when_inferred_on_256kib_stack_then_succee
                 &[],
             )
             .expect("infer alias250");
-            let sig = crate::signature::from_inferred(&inf, &lowered.ir, lowered.root)
-                .expect("copy out signature");
+            let sig =
+                crate::signature::from_inferred(&inf, Some(&aliases), &lowered.ir, lowered.root)
+                    .expect("copy out signature");
             assert_eq!(sig.params.len(), 1);
             assert_eq!(sig.params[0], sig.ret);
         })

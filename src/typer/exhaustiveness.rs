@@ -2,7 +2,7 @@ use super::TypeError;
 use crate::ast::Pos;
 use crate::ir::{IrArena, PatId, PatNode};
 use crate::types::{NameId, TypeArena, TypeId, TypeNode};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 fn unwrap_as(ir: &IrArena, mut p: PatId) -> PatId {
@@ -140,7 +140,12 @@ fn ctor_of(ir: &IrArena, arena: &TypeArena, pv: PatView, record_keys: &[Arc<str>
     }
 }
 
-fn complete_ctors(arena: &TypeArena, ty: TypeId, record_keys: &[Arc<str>]) -> Option<Vec<Ctor>> {
+fn complete_ctors(
+    arena: &TypeArena,
+    opaque_inners: &BTreeMap<NameId, TypeId>,
+    ty: TypeId,
+    record_keys: &[Arc<str>],
+) -> Option<Vec<Ctor>> {
     match arena.node(ty) {
         TypeNode::Bool => Some(vec![Ctor::Bool(true), Ctor::Bool(false)]),
         TypeNode::Option(_) => Some(vec![Ctor::Nil, Ctor::Some]),
@@ -157,11 +162,20 @@ fn complete_ctors(arena: &TypeArena, ty: TypeId, record_keys: &[Arc<str>]) -> Op
                 })
                 .collect(),
         ),
+        TypeNode::Opaque(name) if opaque_inners.contains_key(&name) => Some(vec![Ctor::Variant {
+            tag: arena.name_arc(name),
+            has_payload: true,
+        }]),
         _ => None,
     }
 }
 
-fn ctor_sub_tys(arena: &TypeArena, ctor: &Ctor, col_ty: TypeId) -> Vec<TypeId> {
+fn ctor_sub_tys(
+    arena: &TypeArena,
+    opaque_inners: &BTreeMap<NameId, TypeId>,
+    ctor: &Ctor,
+    col_ty: TypeId,
+) -> Vec<TypeId> {
     match ctor {
         Ctor::Int(_)
         | Ctor::Bool(_)
@@ -208,6 +222,8 @@ fn ctor_sub_tys(arena: &TypeArena, ctor: &Ctor, col_ty: TypeId) -> Vec<TypeId> {
                     .and_then(|&(_, p)| (p != u32::MAX).then_some(TypeId(p)))
                     .unwrap_or(TypeId::UNIT);
                 vec![payload]
+            } else if let TypeNode::Opaque(name) = arena.node(col_ty) {
+                vec![opaque_inners.get(&name).copied().unwrap_or(TypeId::UNIT)]
             } else {
                 vec![TypeId::UNIT]
             }
@@ -312,9 +328,11 @@ const MAX_MATCH_MATRIX_STEPS: usize = 50_000;
 
 type UsefulWork = (Vec<Vec<PatView>>, Vec<PatView>, Vec<TypeId>);
 
+#[allow(clippy::too_many_arguments)]
 fn push_specialized(
     ir: &IrArena,
     arena: &TypeArena,
+    opaque_inners: &BTreeMap<NameId, TypeId>,
     matrix: &[Vec<PatView>],
     row: &[PatView],
     tys: &[TypeId],
@@ -328,14 +346,16 @@ fn push_specialized(
         .iter()
         .filter_map(|r| specialize_row(ir, arena, r, ctor))
         .collect();
-    let mut spec_tys = ctor_sub_tys(arena, ctor, tys[0]);
+    let mut spec_tys = ctor_sub_tys(arena, opaque_inners, ctor, tys[0]);
     spec_tys.extend_from_slice(&tys[1..]);
     worklist.push((spec_matrix, spec_row, spec_tys));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_useful_ir(
     ir: &IrArena,
     arena: &TypeArena,
+    opaque_inners: &BTreeMap<NameId, TypeId>,
     init_matrix: &[Vec<PatView>],
     init_row: &[PatView],
     init_tys: &[TypeId],
@@ -365,7 +385,16 @@ fn is_useful_ir(
         }
         let record_keys = collect_record_keys(ir, &matrix, &row);
         if let Some(ctor) = ctor_of(ir, arena, row[0], &record_keys) {
-            push_specialized(ir, arena, &matrix, &row, &tys, &ctor, &mut worklist);
+            push_specialized(
+                ir,
+                arena,
+                opaque_inners,
+                &matrix,
+                &row,
+                &tys,
+                &ctor,
+                &mut worklist,
+            );
             continue;
         }
         let mut present = BTreeSet::new();
@@ -379,10 +408,19 @@ fn is_useful_ir(
             worklist.push((next_matrix, row[1..].to_vec(), tys[1..].to_vec()));
             continue;
         }
-        if let Some(complete) = complete_ctors(arena, tys[0], &record_keys) {
+        if let Some(complete) = complete_ctors(arena, opaque_inners, tys[0], &record_keys) {
             if complete.iter().all(|c| present.contains(c)) {
                 for c in complete.iter().rev() {
-                    push_specialized(ir, arena, &matrix, &row, &tys, c, &mut worklist);
+                    push_specialized(
+                        ir,
+                        arena,
+                        opaque_inners,
+                        &matrix,
+                        &row,
+                        &tys,
+                        c,
+                        &mut worklist,
+                    );
                 }
                 continue;
             }
@@ -400,6 +438,7 @@ fn is_useful_ir(
 pub(super) fn check_match_arms_ir(
     ir: &IrArena,
     arena: &TypeArena,
+    opaque_inners: &BTreeMap<NameId, TypeId>,
     arms_start: u32,
     arms_len: u32,
     scrutinee_ty: TypeId,
@@ -419,6 +458,7 @@ pub(super) fn check_match_arms_ir(
                     if is_useful_ir(
                         ir,
                         arena,
+                        opaque_inners,
                         &prev_matrix,
                         &[PatView::Pat(sub)],
                         &tys,
@@ -434,6 +474,7 @@ pub(super) fn check_match_arms_ir(
                 is_useful_ir(
                     ir,
                     arena,
+                    opaque_inners,
                     &prev_matrix,
                     &[PatView::Pat(pat)],
                     &tys,
@@ -474,6 +515,7 @@ pub(super) fn check_match_arms_ir(
     if is_useful_ir(
         ir,
         arena,
+        opaque_inners,
         &prev_matrix,
         &[PatView::Wild],
         &tys,
@@ -487,6 +529,7 @@ pub(super) fn check_match_arms_ir(
                 if is_useful_ir(
                     ir,
                     arena,
+                    opaque_inners,
                     &prev_matrix,
                     &[PatView::VariantWild {
                         tag,
@@ -527,6 +570,7 @@ pub(super) fn check_match_arms_ir(
 pub(super) fn is_exhaustive_on_ir(
     ir: &IrArena,
     arena: &TypeArena,
+    opaque_inners: &BTreeMap<NameId, TypeId>,
     ty: TypeId,
     pats: &[PatId],
     pos: Pos,
@@ -546,6 +590,7 @@ pub(super) fn is_exhaustive_on_ir(
     Ok(!is_useful_ir(
         ir,
         arena,
+        opaque_inners,
         &matrix,
         &[PatView::Wild],
         &tys,

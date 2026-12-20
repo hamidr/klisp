@@ -184,6 +184,11 @@ fn check_boundary_key_type_id(
             "{what} `{}` in open-record command argument is not opted in as a key",
             arena.name(n)
         )),
+        TypeNode::Enum { name, .. } if aliases.enum_is_key(arena.name(name)) => Ok(()),
+        TypeNode::Enum { name, .. } => Err(format!(
+            "{what} `{}` in open-record command argument is not opted in as a key",
+            arena.name(name)
+        )),
         TypeNode::Var(id) if allowed_open.is_some_and(|s| s.contains(&id)) => Ok(()),
         TypeNode::Var(_) => Err(format!(
             "{what} in open-record command argument has an unresolved type variable; add a type annotation"
@@ -226,8 +231,19 @@ fn check_boundary_value_type_id(
                     | TypeNode::Float
                     | TypeNode::Bool
                     | TypeNode::Text
-                    | TypeNode::Unit
-                    | TypeNode::Opaque(_) => None,
+                    | TypeNode::Unit => None,
+                    TypeNode::Opaque(n) => {
+                        let name = arena.name(n);
+                        if aliases.is_script_opaque(name)
+                            && !aliases.alias_is_concrete_boundary(name)
+                        {
+                            Some(format!(
+                                "opaque type `{name}` in open-record command argument is not boundary-serializable"
+                            ))
+                        } else {
+                            None
+                        }
+                    }
                     TypeNode::Var(v) if allowed_open.is_some_and(|s| s.contains(&v)) => None,
                     TypeNode::Var(_) => Some(
                         "open-record command argument contains an unresolved type variable; add a type annotation"
@@ -363,8 +379,19 @@ pub(super) fn check_any_command_value_type_id(
                     | TypeNode::Text
                     | TypeNode::Char
                     | TypeNode::Unit
-                    | TypeNode::Opaque(_)
                     | TypeNode::Var(_) => None,
+                    TypeNode::Opaque(n) => {
+                        let name = arena.name(n);
+                        if aliases.is_script_opaque(name)
+                            && !aliases.alias_is_concrete_boundary(name)
+                        {
+                            Some(format!(
+                                "opaque type `{name}` in `any` command argument is not serializable"
+                            ))
+                        } else {
+                            None
+                        }
+                    }
                     TypeNode::Option(inner) | TypeNode::List(inner) => {
                         stack.push(Frame::Enter(inner));
                         None
@@ -395,6 +422,10 @@ pub(super) fn check_any_command_value_type_id(
                             stack.push(Frame::Enter(v));
                             None
                         }
+                        TypeNode::Enum { name, .. } if aliases.enum_is_key(arena.name(name)) => {
+                            stack.push(Frame::Enter(v));
+                            None
+                        }
                         _ => Some(format!(
                             "map key `{}` in `any` command argument is not serializable",
                             arena.render_type_for_diagnostic(k)
@@ -407,6 +438,9 @@ pub(super) fn check_any_command_value_type_id(
                         | TypeNode::Char
                         | TypeNode::Var(_) => None,
                         TypeNode::Opaque(n) if aliases.opaque_is_key(arena.name(n)) => None,
+                        TypeNode::Enum { name, .. } if aliases.enum_is_key(arena.name(name)) => {
+                            None
+                        }
                         _ => Some(format!(
                             "set element `{}` in `any` command argument is not serializable",
                             arena.render_type_for_diagnostic(k)
