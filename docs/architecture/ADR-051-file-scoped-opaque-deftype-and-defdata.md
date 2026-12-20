@@ -1,7 +1,7 @@
 ---
 id: ADR-051
 title: File-scoped visibility and opaque types via ^:private, ^:opaque, ^:key, and ^:ord metadata
-status: proposed
+status: accepted
 date: 2026-12-19
 status_date: 2026-12-20
 summary: Add stackable ^:private, ^:opaque, ^:key, and ^:ord metadata prefixes on defn, def, deftype, and defdata
