@@ -1,7 +1,7 @@
 ---
 id: ADR-052
 title: First-class bytes type, builtins, keys, codecs, and C ABI
-status: implementing
+status: implemented
 date: 2026-12-20
 status_date: 2026-12-20
 summary: Add immutable bytes type with Key/Ord, core bytes/* builtins, #klisp/bytes EDN codec, and klisp-capi bindings
@@ -153,4 +153,4 @@ standard script operations and zero UTF-8 encoding overhead.
 - [x] G2 Builtins and UTF-8 / bounds behavior: `klisp-spec` and unit tests pass all 8 `bytes/*` builtins including out-of-bounds and invalid UTF-8 cases (after: T3)
 - [x] G3 EDN, `Journal`, `IoCache`, and artifacts: `cargo test` passes `#klisp/bytes` round-trips and `SourceLimits` rejections (after: T4)
 - [x] G4 C API parity: `cargo test --manifest-path klisp-capi/Cargo.toml` passes `KLISP_ABI_VERSION == 16`, `bytes` type/value/key APIs, and C++ wrapper tests (after: T5)
-- [ ] G5 Full gates: `scripts/gates.sh` passes (`clippy` all/none/`klisp-capi`, `test-all`, `test-none`, `callgraph`, `klisp-spec`) (after: T5)
+- [x] G5 Full gates: `scripts/gates.sh` passes (`clippy` all/none/`klisp-capi`, `test-all`, `test-none`, `callgraph`, `klisp-spec`) (after: T5)

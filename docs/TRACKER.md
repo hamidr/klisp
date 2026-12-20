@@ -16,7 +16,7 @@ document, then regenerate.
 | [PRD-002](product/PRD-002-effects.md) | Effects for IO, failure and optional values | proposed | 0/3 | PRD-001 | One effect model for IO, typed failure and optional short-circuit, replacing IO values and their combinators |  |
 | [PRD-003](product/PRD-003-host-embedding-ergonomics.md) | Host embedding ergonomics for syntax inspection, helpers, and pipe budgets | accepted | 5/5 | PRD-001 | Close five host gaps: free-symbol discovery, syntax spans, prelude/name parity, helper builds, and live pipe budgets |  |
 | [PRD-004](product/PRD-004-opaque-types.md) | Extensible opaque types for hosts and scripts | accepted | 2/2 | PRD-001 | Host-defined bytes-backed opaque types and file-scoped opaque deftype/defdata so klisp stays small and extensible |  |
-| [PRD-005](product/PRD-005-database-host-embedding.md) | Database and high-throughput host embedding capabilities | proposed | 0/5 | PRD-001, PRD-004 | Database-host capabilities: bytes, C API pure fns, read/write effects, dynamic decoding, and batch calls |  |
+| [PRD-005](product/PRD-005-database-host-embedding.md) | Database and high-throughput host embedding capabilities | implementing | 1/5 | PRD-001, PRD-004 | Database-host capabilities: bytes, C API pure fns, read/write effects, dynamic decoding, and batch calls |  |
 
 ## ADRs
 
@@ -73,4 +73,4 @@ document, then regenerate.
 | [ADR-049](architecture/ADR-049-lazy-fast-path.md) | Lazy fast path with a static per-program lazy flag and cheaper checks | implemented | 10/10 | ADR-048 | Skip every lazy check in programs with no MakeLazy op, then cheapen builtin-call checks for programs that use 'expr |  |
 | [ADR-050](architecture/ADR-050-host-bytes-backed-opaque-types.md) | Host bytes-backed opaque types across core klisp, artifacts, and klisp-capi | implemented | 10/10 | ADR-032, ADR-037, ADR-039, ADR-047 | Add nominal host-registered bytes-backed opaque types with =, budgets, redacted display, Journal/EDN, and opt-in Key/Ord |  |
 | [ADR-051](architecture/ADR-051-file-scoped-opaque-deftype-and-defdata.md) | File-scoped visibility and opaque types via ^:private, ^:opaque, ^:key, and ^:ord metadata | implemented | 10/10 | ADR-032, ADR-039, ADR-047, ADR-048, ADR-050 | Add stackable ^:private, ^:opaque, ^:key, and ^:ord metadata prefixes on defn, def, deftype, and defdata |  |
-| [ADR-052](architecture/ADR-052-bytes-type-and-builtins.md) | First-class bytes type, builtins, keys, codecs, and C ABI | implementing | 9/10 | ADR-032, ADR-047, ADR-050 | Add immutable bytes type with Key/Ord, core bytes/* builtins, #klisp/bytes EDN codec, and klisp-capi bindings |  |
+| [ADR-052](architecture/ADR-052-bytes-type-and-builtins.md) | First-class bytes type, builtins, keys, codecs, and C ABI | implemented | 10/10 | ADR-032, ADR-047, ADR-050 | Add immutable bytes type with Key/Ord, core bytes/* builtins, #klisp/bytes EDN codec, and klisp-capi bindings |  |
