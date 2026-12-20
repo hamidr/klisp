@@ -231,6 +231,72 @@ pub unsafe extern "C" fn klisp_type_get_opaque_name(
     }
 }
 
+/// Writes the UTF-8 name of a script-defined opaque type to `*out_name` and
+/// `*out_len`, borrowed from `ty` until that handle is freed and not
+/// NUL-terminated.
+///
+/// # Safety
+///
+/// `ty` is null or a live type handle. `out_name`, `out_len` and `out_error`
+/// are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_get_script_opaque_name(
+    ty: *const klisp_type,
+    out_name: *mut *const c_char,
+    out_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_node_text(ty, out_name, out_len, out_error, |node| match node {
+            TypeNode::ScriptOpaque { name, .. } => Ok(name.as_str()),
+            other => Err(wrong_kind("a script opaque", other)),
+        })
+    }
+}
+
+/// Writes a new handle to the underlying type of a script-defined opaque type
+/// to `*out_inner`; the caller frees it with `klisp_type_free`.
+///
+/// # Safety
+///
+/// `ty` is null or a live type handle. `out_inner` and `out_error` are null
+/// or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_get_script_opaque_inner(
+    ty: *const klisp_type,
+    out_inner: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_child(ty, out_inner, out_error, |node| match node {
+            TypeNode::ScriptOpaque { inner, .. } => Ok((**inner).clone()),
+            other => Err(wrong_kind("a script opaque", other)),
+        })
+    }
+}
+
+/// Writes a new handle to the key type of a map or element type of a set to
+/// `*out_key` (`int`, `bool`, `text`, host `Opaque`, `ScriptOpaque`, or
+/// `Enum`); the caller frees it with `klisp_type_free`.
+///
+/// # Safety
+///
+/// `ty` is null or a live type handle. `out_key` and `out_error` are null or
+/// valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_get_key_type(
+    ty: *const klisp_type,
+    out_key: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_child(ty, out_key, out_error, |node| match node {
+            TypeNode::Map(key, _) | TypeNode::Set(key) => Ok(TypeNode::from_key_type(key)),
+            other => Err(wrong_kind("a map or set", other)),
+        })
+    }
+}
+
 /// Writes the UTF-8 opaque key type name of a map or set with
 /// `KLISP_KEY_KIND_OPAQUE` keys to `*out_name` and `*out_len`, borrowed from
 /// `ty` until that handle is freed and not NUL-terminated.

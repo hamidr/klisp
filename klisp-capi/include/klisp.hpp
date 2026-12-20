@@ -126,16 +126,19 @@ enum class TypeKind : std::int32_t {
   Any = KLISP_TYPE_KIND_ANY,
   Pipe = KLISP_TYPE_KIND_PIPE,
   Opaque = KLISP_TYPE_KIND_OPAQUE,
+  ScriptOpaque = KLISP_TYPE_KIND_SCRIPT_OPAQUE,
   Unknown = KLISP_TYPE_KIND_UNKNOWN,
 };
 
-/// The scalar type of a map key or set element.
+/// The kind of a map key or set element.
 enum class KeyKind : std::int32_t {
   Invalid = KLISP_KEY_KIND_INVALID,
   Int = KLISP_KEY_KIND_INT,
   Bool = KLISP_KEY_KIND_BOOL,
   Text = KLISP_KEY_KIND_TEXT,
   Opaque = KLISP_KEY_KIND_OPAQUE,
+  ScriptOpaque = KLISP_KEY_KIND_SCRIPT_OPAQUE,
+  Enum = KLISP_KEY_KIND_ENUM,
 };
 
 namespace detail {
@@ -977,6 +980,29 @@ class Type
     });
   }
 
+  /// A script-defined opaque type `(deftype ^:opaque name inner)`.
+  static result<Type> script_opaque(std::string_view name, const Type &inner) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_script_opaque(name.data(), name.size(), inner.raw(), out, error);
+    });
+  }
+
+  /// Builds `(map key value)` for any valid key type (`int`, `bool`, `text`,
+  /// `Opaque`, `ScriptOpaque`, or `Enum` with key payloads).
+  static result<Type> map_with_key(const Type &key, const Type &value) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_map_with_key(key.raw(), value.raw(), out, error);
+    });
+  }
+
+  /// Builds `(set key)` for any valid key type (`int`, `bool`, `text`,
+  /// `Opaque`, `ScriptOpaque`, or `Enum` with key payloads).
+  static result<Type> set_with_key(const Type &key) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_set_with_key(key.raw(), out, error);
+    });
+  }
+
   /// Builds `(map key_name value)` keyed by the host opaque type `key_name`.
   static result<Type> map_opaque(std::string_view key_name, const Type &value) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
@@ -1111,6 +1137,19 @@ class Type
       return klisp_type_get_key_opaque_name(raw(), text, len, error);
     });
   }
+
+  /// The nominal type name of a `TypeKind::ScriptOpaque` type.
+  result<std::string_view> script_opaque_name() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_type_get_script_opaque_name(raw(), text, len, error);
+    });
+  }
+
+  /// The underlying type of a `TypeKind::ScriptOpaque` type.
+  result<Type> script_opaque_inner() const { return part(klisp_type_get_script_opaque_inner); }
+
+  /// The key type of a map or element type of a set as a `Type`.
+  result<Type> key_type() const { return part(klisp_type_get_key_type); }
 
  private:
   using new_fn = klisp_status (*)(klisp_type **, klisp_error **);

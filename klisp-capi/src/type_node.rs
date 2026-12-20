@@ -29,6 +29,7 @@ pub(crate) enum TypeNode {
     Any,
     Pipe(Box<TypeNode>),
     Opaque(String),
+    ScriptOpaque { name: String, inner: Box<TypeNode> },
 }
 
 impl TypeNode {
@@ -68,6 +69,159 @@ impl TypeNode {
         Ok(TypeNode::Opaque(name.to_string()))
     }
 
+    pub(crate) fn script_opaque(name: &str, inner: TypeNode) -> Result<TypeNode, String> {
+        if name.is_empty() {
+            return Err("script opaque type name is empty".to_string());
+        }
+        let bt = inner
+            .to_boundary()
+            .map_err(|reason| format!("script opaque inner type: {reason}"))?;
+        if inner.contains_open_record() {
+            return Err(
+                "script opaque inner type holds an open record; script opaque inner types are closed types"
+                    .to_string(),
+            );
+        }
+        if bt.contains_pipe() {
+            return Err(
+                "script opaque inner type holds a pipe; script opaque inner types cannot hold a pipe"
+                    .to_string(),
+            );
+        }
+        Ok(TypeNode::ScriptOpaque {
+            name: name.to_string(),
+            inner: Box::new(inner),
+        })
+    }
+
+    pub(crate) fn to_key_type(&self) -> Result<KeyType, String> {
+        enum Step<'a> {
+            Enter(&'a TypeNode),
+            ScriptOpaque(String),
+            Enum {
+                name: String,
+                tags: Vec<(String, bool)>,
+            },
+        }
+
+        let mut stack = vec![Step::Enter(self)];
+        let mut built: Vec<KeyType> = Vec::new();
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Enter(cur) => match cur {
+                    TypeNode::Int => built.push(KeyType::Int),
+                    TypeNode::Bool => built.push(KeyType::Bool),
+                    TypeNode::Text => built.push(KeyType::Text),
+                    TypeNode::Opaque(name) => built.push(KeyType::opaque(name.clone())),
+                    TypeNode::ScriptOpaque { name, inner } => {
+                        stack.push(Step::ScriptOpaque(name.clone()));
+                        stack.push(Step::Enter(inner));
+                    }
+                    TypeNode::Enum { name, variants } => {
+                        let tags: Vec<(String, bool)> = variants
+                            .iter()
+                            .map(|(tag, payload)| (tag.clone(), payload.is_some()))
+                            .collect();
+                        stack.push(Step::Enum {
+                            name: name.clone(),
+                            tags,
+                        });
+                        stack.extend(variants.values().rev().flatten().map(Step::Enter));
+                    }
+                    other => {
+                        return Err(format!("`{other}` is not a valid map or set key type"));
+                    }
+                },
+                Step::ScriptOpaque(name) => {
+                    let inner = built.pop().expect("script opaque key inner");
+                    built.push(KeyType::script_opaque(name, inner));
+                }
+                Step::Enum { name, tags } => {
+                    let payloads = tags.iter().filter(|(_, has)| *has).count();
+                    let start = built.len() - payloads;
+                    let mut variants = BTreeMap::new();
+                    {
+                        let mut vals = built.drain(start..);
+                        for (tag, has_payload) in tags {
+                            let payload = if has_payload {
+                                Some(vals.next().expect("enum key payload"))
+                            } else {
+                                None
+                            };
+                            variants.insert(tag, payload);
+                        }
+                    }
+                    built.push(KeyType::enum_type(name, variants));
+                }
+            }
+        }
+        Ok(built.pop().expect("root key type"))
+    }
+
+    pub(crate) fn from_key_type(key: &KeyType) -> TypeNode {
+        enum Step<'a> {
+            Enter(&'a KeyType),
+            ScriptOpaque(String),
+            Enum {
+                name: String,
+                tags: Vec<(String, bool)>,
+            },
+        }
+
+        let mut stack = vec![Step::Enter(key)];
+        let mut built: Vec<TypeNode> = Vec::new();
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Enter(cur) => match cur {
+                    KeyType::Int => built.push(TypeNode::Int),
+                    KeyType::Bool => built.push(TypeNode::Bool),
+                    KeyType::Text => built.push(TypeNode::Text),
+                    KeyType::Opaque(name) => built.push(TypeNode::Opaque(name.clone())),
+                    KeyType::ScriptOpaque { name, inner } => {
+                        stack.push(Step::ScriptOpaque(name.clone()));
+                        stack.push(Step::Enter(inner));
+                    }
+                    KeyType::Enum { name, variants } => {
+                        let tags: Vec<(String, bool)> = variants
+                            .iter()
+                            .map(|(tag, payload)| (tag.clone(), payload.is_some()))
+                            .collect();
+                        stack.push(Step::Enum {
+                            name: name.clone(),
+                            tags,
+                        });
+                        stack.extend(variants.values().rev().flatten().map(Step::Enter));
+                    }
+                },
+                Step::ScriptOpaque(name) => {
+                    let inner = built.pop().expect("script opaque inner");
+                    built.push(TypeNode::ScriptOpaque {
+                        name,
+                        inner: Box::new(inner),
+                    });
+                }
+                Step::Enum { name, tags } => {
+                    let payloads = tags.iter().filter(|(_, has)| *has).count();
+                    let start = built.len() - payloads;
+                    let mut variants = Variants::new();
+                    {
+                        let mut vals = built.drain(start..);
+                        for (tag, has_payload) in tags {
+                            let payload = if has_payload {
+                                Some(vals.next().expect("enum variant payload"))
+                            } else {
+                                None
+                            };
+                            variants.insert(tag, payload);
+                        }
+                    }
+                    built.push(TypeNode::Enum { name, variants });
+                }
+            }
+        }
+        built.pop().expect("root key type node")
+    }
+
     pub(crate) fn enum_type(name: &str, variants: Variants) -> Result<TypeNode, String> {
         if name.is_empty() {
             return Err("enum name is empty".to_string());
@@ -96,8 +250,11 @@ impl TypeNode {
     #[inline]
     fn has_children(&self) -> bool {
         match self {
-            TypeNode::Option(_) | TypeNode::List(_) | TypeNode::Map(_, _) => true,
-            TypeNode::Pipe(_) => true,
+            TypeNode::Option(_)
+            | TypeNode::List(_)
+            | TypeNode::Map(_, _)
+            | TypeNode::Pipe(_)
+            | TypeNode::ScriptOpaque { .. } => true,
             TypeNode::Tuple(items) => !items.is_empty(),
             TypeNode::Record(fields) | TypeNode::OpenRecord(fields) => !fields.is_empty(),
             TypeNode::Enum { variants, .. } => !variants.is_empty(),
@@ -114,13 +271,11 @@ impl TypeNode {
 
     fn take_children_into(&mut self, stack: &mut Vec<TypeNode>) {
         match self {
-            TypeNode::Option(inner) | TypeNode::List(inner) | TypeNode::Map(_, inner) => {
-                let child = std::mem::replace(inner.as_mut(), TypeNode::Unit);
-                if child.has_children() {
-                    stack.push(child);
-                }
-            }
-            TypeNode::Pipe(inner) => {
+            TypeNode::Option(inner)
+            | TypeNode::List(inner)
+            | TypeNode::Map(_, inner)
+            | TypeNode::Pipe(inner)
+            | TypeNode::ScriptOpaque { inner, .. } => {
                 let child = std::mem::replace(inner.as_mut(), TypeNode::Unit);
                 if child.has_children() {
                     stack.push(child);
@@ -143,10 +298,13 @@ impl TypeNode {
         let mut stack = vec![self];
         while let Some(cur) = stack.pop() {
             match cur {
-                TypeNode::Option(inner) | TypeNode::List(inner) | TypeNode::Map(_, inner) => {
+                TypeNode::Option(inner)
+                | TypeNode::List(inner)
+                | TypeNode::Map(_, inner)
+                | TypeNode::Pipe(inner)
+                | TypeNode::ScriptOpaque { inner, .. } => {
                     stack.push(inner);
                 }
-                TypeNode::Pipe(inner) => stack.push(inner),
                 TypeNode::Tuple(items) => stack.extend(items.iter()),
                 TypeNode::Record(fields) => stack.extend(fields.values()),
                 TypeNode::OpenRecord(_) => return true,
@@ -163,6 +321,7 @@ impl TypeNode {
             Option,
             List,
             Pipe,
+            ScriptOpaque(String),
             Tuple(usize),
             Map(KeyType),
             Record(Vec<String>),
@@ -183,8 +342,10 @@ impl TypeNode {
                     BoundaryType::Bool => built.push(TypeNode::Bool),
                     BoundaryType::Text => built.push(TypeNode::Text),
                     BoundaryType::Unit => built.push(TypeNode::Unit),
-                    BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
-                        built.push(TypeNode::Opaque(name.clone()))
+                    BoundaryType::Opaque(name) => built.push(TypeNode::Opaque(name.clone())),
+                    BoundaryType::ScriptOpaque { name, inner } => {
+                        stack.push(Step::ScriptOpaque(name.clone()));
+                        stack.push(Step::Enter(inner));
                     }
                     BoundaryType::Set(key) => built.push(TypeNode::Set(key.clone())),
                     BoundaryType::Option(inner) => {
@@ -241,6 +402,13 @@ impl TypeNode {
                     let item = built.pop().expect("pipe");
                     built.push(TypeNode::Pipe(Box::new(item)));
                 }
+                Step::ScriptOpaque(name) => {
+                    let inner = built.pop().expect("script opaque inner");
+                    built.push(TypeNode::ScriptOpaque {
+                        name,
+                        inner: Box::new(inner),
+                    });
+                }
                 Step::Tuple(len) => {
                     let start = built.len() - len;
                     let items = built.drain(start..).collect();
@@ -290,6 +458,7 @@ impl TypeNode {
             Option,
             List,
             Pipe,
+            ScriptOpaque(String),
             Tuple(usize),
             Map(KeyType),
             Record(Vec<String>),
@@ -311,6 +480,10 @@ impl TypeNode {
                     TypeNode::Text => built.push(BoundaryType::Text),
                     TypeNode::Unit => built.push(BoundaryType::Unit),
                     TypeNode::Opaque(name) => built.push(BoundaryType::opaque(name.clone())),
+                    TypeNode::ScriptOpaque { name, inner } => {
+                        stack.push(Step::ScriptOpaque(name.clone()));
+                        stack.push(Step::Enter(inner));
+                    }
                     TypeNode::Set(key) => built.push(BoundaryType::set(key.clone())),
                     TypeNode::Option(inner) => {
                         stack.push(Step::Option);
@@ -366,6 +539,10 @@ impl TypeNode {
                 Step::Pipe => {
                     let item = built.pop().expect("pipe");
                     built.push(BoundaryType::pipe(item));
+                }
+                Step::ScriptOpaque(name) => {
+                    let inner = built.pop().expect("script opaque inner");
+                    built.push(BoundaryType::script_opaque(name, inner));
                 }
                 Step::Tuple(len) => {
                     let start = built.len() - len;
@@ -511,6 +688,7 @@ impl Clone for TypeNode {
             Option,
             List,
             Pipe,
+            ScriptOpaque(String),
             Tuple(usize),
             Map(KeyType),
             Record(Vec<String>),
@@ -534,6 +712,10 @@ impl Clone for TypeNode {
                     TypeNode::Set(key) => built.push(TypeNode::Set(key.clone())),
                     TypeNode::Any => built.push(TypeNode::Any),
                     TypeNode::Opaque(name) => built.push(TypeNode::Opaque(name.clone())),
+                    TypeNode::ScriptOpaque { name, inner } => {
+                        stack.push(Step::ScriptOpaque(name.clone()));
+                        stack.push(Step::Enter(inner));
+                    }
                     TypeNode::Option(inner) => {
                         stack.push(Step::Option);
                         stack.push(Step::Enter(inner));
@@ -587,6 +769,13 @@ impl Clone for TypeNode {
                 Step::Pipe => {
                     let item = built.pop().expect("pipe");
                     built.push(TypeNode::Pipe(Box::new(item)));
+                }
+                Step::ScriptOpaque(name) => {
+                    let inner = built.pop().expect("script opaque inner");
+                    built.push(TypeNode::ScriptOpaque {
+                        name,
+                        inner: Box::new(inner),
+                    });
                 }
                 Step::Tuple(len) => {
                     let start = built.len() - len;
@@ -650,6 +839,21 @@ impl PartialEq for TypeNode {
                     if x != y {
                         return false;
                     }
+                }
+                (
+                    TypeNode::ScriptOpaque {
+                        name: nx,
+                        inner: ix,
+                    },
+                    TypeNode::ScriptOpaque {
+                        name: ny,
+                        inner: iy,
+                    },
+                ) => {
+                    if nx != ny {
+                        return false;
+                    }
+                    stack.push((ix, iy));
                 }
                 (TypeNode::Option(x), TypeNode::Option(y))
                 | (TypeNode::List(x), TypeNode::List(y)) => stack.push((x, y)),
@@ -739,6 +943,11 @@ impl fmt::Debug for TypeNode {
                     TypeNode::Unit => f.write_str("Unit")?,
                     TypeNode::Any => f.write_str("Any")?,
                     TypeNode::Opaque(name) => write!(f, "Opaque({name:?})")?,
+                    TypeNode::ScriptOpaque { name, inner } => {
+                        write!(f, "ScriptOpaque {{ name: {name:?}, inner: ")?;
+                        stack.push(Step::Text(" }"));
+                        stack.push(Step::Node(inner));
+                    }
                     TypeNode::Set(k) => write!(f, "Set({k:?})")?,
                     TypeNode::Option(inner) => {
                         f.write_str("Option(")?;
@@ -835,7 +1044,9 @@ impl fmt::Display for TypeNode {
                     TypeNode::Text => return f.write_str("text"),
                     TypeNode::Unit => return f.write_str("unit"),
                     TypeNode::Any => return f.write_str("any"),
-                    TypeNode::Opaque(name) => return f.write_str(name),
+                    TypeNode::Opaque(name) | TypeNode::ScriptOpaque { name, .. } => {
+                        return f.write_str(name);
+                    }
                     TypeNode::Set(key) => return write!(f, "(set {key})"),
                     TypeNode::Enum { name, .. } => return f.write_str(name),
                     TypeNode::Option(inner) => {
@@ -959,6 +1170,7 @@ mod tests {
         Record,
         OpenRecord,
         Enum,
+        ScriptOpaque,
     }
 
     const EVERY_KIND: &[Kind] = &[
@@ -969,6 +1181,7 @@ mod tests {
         Kind::Record,
         Kind::OpenRecord,
         Kind::Enum,
+        Kind::ScriptOpaque,
     ];
 
     const DISPLAY_KINDS: &[Kind] = &[
@@ -987,6 +1200,7 @@ mod tests {
         Kind::Map,
         Kind::Record,
         Kind::Enum,
+        Kind::ScriptOpaque,
     ];
 
     fn wrap(kind: Kind, inner: TypeNode) -> TypeNode {
@@ -1000,6 +1214,10 @@ mod tests {
             Kind::Enum => TypeNode::Enum {
                 name: "E".to_string(),
                 variants: BTreeMap::from([("V".to_string(), Some(inner))]),
+            },
+            Kind::ScriptOpaque => TypeNode::ScriptOpaque {
+                name: "Wrap".to_string(),
+                inner: Box::new(inner),
             },
         }
     }

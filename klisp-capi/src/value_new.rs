@@ -228,10 +228,10 @@ pub unsafe extern "C" fn klisp_value_new_tuple(
 
 /// Builds a map from `len` entries: `keys[i]` maps to `values[i]`. The
 /// handles are borrowed; both arrays may be null when `len` is 0. Each key
-/// must be an int, bool, text, char, or host opaque value. A key of another
-/// kind, a repeated key or a null handle returns
-/// `KLISP_STATUS_INVALID_ARGUMENT`. Only int, bool, text, and opt-in opaque
-/// keys cross a compiled function's boundary.
+/// must be an int, bool, text, char, host opaque, or key-capable variant
+/// value. A key of another kind, a repeated key or a null handle returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`. Only int, bool, text, opt-in opaque, and
+/// keyed enum/script-opaque keys cross a compiled function's boundary.
 ///
 /// # Safety
 ///
@@ -266,8 +266,9 @@ pub unsafe extern "C" fn klisp_value_new_map(
 
 /// Builds a set of the `len` values at `items`. The handles are borrowed;
 /// `items` may be null when `len` is 0. Each item must be an int, bool,
-/// text, char, or host opaque value; repeated items collapse into one. An item
-/// of another kind or a null handle returns `KLISP_STATUS_INVALID_ARGUMENT`.
+/// text, char, host opaque, or key-capable variant value; repeated items
+/// collapse into one. An item of another kind or a null handle returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`.
 ///
 /// # Safety
 ///

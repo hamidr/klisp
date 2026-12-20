@@ -72,6 +72,10 @@ pub const KLISP_TYPE_KIND_PIPE: klisp_type_kind = 15;
 /// A host-registered nominal opaque type (`klisp_type_get_opaque_name`).
 pub const KLISP_TYPE_KIND_OPAQUE: klisp_type_kind = 16;
 
+/// A script-defined nominal opaque type from `(deftype ^:opaque ...)`
+/// (`klisp_type_get_script_opaque_name`, `klisp_type_get_script_opaque_inner`).
+pub const KLISP_TYPE_KIND_SCRIPT_OPAQUE: klisp_type_kind = 17;
+
 /// A type this header does not name, from a newer klisp. Its value stays
 /// apart from the named kinds so new ones never collide.
 pub const KLISP_TYPE_KIND_UNKNOWN: klisp_type_kind = 255;
@@ -94,6 +98,12 @@ pub const KLISP_KEY_KIND_TEXT: klisp_key_kind = 3;
 
 /// Host-registered nominal opaque keys (`klisp_type_get_key_opaque_name`).
 pub const KLISP_KEY_KIND_OPAQUE: klisp_key_kind = 4;
+
+/// Script-defined nominal opaque keys (`klisp_type_get_key_type`).
+pub const KLISP_KEY_KIND_SCRIPT_OPAQUE: klisp_key_kind = 5;
+
+/// Nominal enum keys (`klisp_type_get_key_type`).
+pub const KLISP_KEY_KIND_ENUM: klisp_key_kind = 6;
 
 /// An immutable klisp type, used to declare io command signatures and to
 /// read the parameter, return and failure types of a `klisp_signature`.
@@ -135,9 +145,9 @@ pub(crate) fn key_kind(key: &KeyType) -> klisp_key_kind {
         KeyType::Int => KLISP_KEY_KIND_INT,
         KeyType::Bool => KLISP_KEY_KIND_BOOL,
         KeyType::Text => KLISP_KEY_KIND_TEXT,
-        KeyType::Opaque(_) | KeyType::ScriptOpaque { .. } | KeyType::Enum { .. } => {
-            KLISP_KEY_KIND_OPAQUE
-        }
+        KeyType::Opaque(_) => KLISP_KEY_KIND_OPAQUE,
+        KeyType::ScriptOpaque { .. } => KLISP_KEY_KIND_SCRIPT_OPAQUE,
+        KeyType::Enum { .. } => KLISP_KEY_KIND_ENUM,
     }
 }
 
@@ -207,6 +217,7 @@ fn kind_of(node: &TypeNode) -> klisp_type_kind {
         TypeNode::Any => KLISP_TYPE_KIND_ANY,
         TypeNode::Pipe(_) => KLISP_TYPE_KIND_PIPE,
         TypeNode::Opaque(_) => KLISP_TYPE_KIND_OPAQUE,
+        TypeNode::ScriptOpaque { .. } => KLISP_TYPE_KIND_SCRIPT_OPAQUE,
     }
 }
 

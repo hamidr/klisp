@@ -74,10 +74,41 @@ static void given_invalid_parts_when_building_types_then_each_is_refused() {
   CHECK(!unit.element());
 }
 
+static void given_script_opaque_and_unified_key_types_when_inspected_then_parts_round_trip() {
+  Type text = OK(Type::text());
+  Type integer = OK(Type::integer());
+  Type email = OK(Type::script_opaque("Email", text));
+  CHECK(email.kind() == TypeKind::ScriptOpaque);
+  CHECK(OK(email.script_opaque_name()) == "Email");
+  CHECK(OK(email.script_opaque_inner()).kind() == TypeKind::Text);
+  CHECK(OK(email.to_text()) == "Email");
+
+  Type prio = OK(Type::enumeration(
+      "Priority", {{"Low", std::nullopt}, {"High", std::nullopt}}));
+  Type by_email = OK(Type::map_with_key(email, prio));
+  CHECK(by_email.kind() == TypeKind::Map);
+  CHECK(OK(by_email.key_kind()) == KeyKind::ScriptOpaque);
+  Type email_key = OK(by_email.key_type());
+  CHECK(email_key.kind() == TypeKind::ScriptOpaque);
+  CHECK(OK(email_key.script_opaque_name()) == "Email");
+
+  Type prio_set = OK(Type::set_with_key(prio));
+  CHECK(prio_set.kind() == TypeKind::Set);
+  CHECK(OK(prio_set.key_kind()) == KeyKind::Enum);
+  Type prio_key = OK(prio_set.key_type());
+  CHECK(prio_key.kind() == TypeKind::Enum);
+  CHECK(OK(prio_key.enum_name()) == "Priority");
+
+  CHECK(!Type::script_opaque("Bad", OK(Type::any())));
+  CHECK(!Type::map_with_key(OK(Type::floating()), integer));
+  CHECK(!Type::set_with_key(OK(Type::list(integer))));
+}
+
 int main() {
   RUN(given_a_nested_type_when_rendered_then_the_text_is_klisp_syntax);
   RUN(given_a_nested_type_when_inspected_then_every_part_reads_back);
   RUN(given_command_only_types_when_built_then_kinds_and_text_match);
   RUN(given_invalid_parts_when_building_types_then_each_is_refused);
+  RUN(given_script_opaque_and_unified_key_types_when_inspected_then_parts_round_trip);
   return check::finish("types");
 }

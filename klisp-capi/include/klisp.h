@@ -922,6 +922,12 @@ typedef int32_t klisp_value_kind;
 #define KLISP_TYPE_KIND_OPAQUE 16
 
 /**
+ * A script-defined nominal opaque type from `(deftype ^:opaque ...)`
+ * (`klisp_type_get_script_opaque_name`, `klisp_type_get_script_opaque_inner`).
+ */
+#define KLISP_TYPE_KIND_SCRIPT_OPAQUE 17
+
+/**
  * A type this header does not name, from a newer klisp. Its value stays
  * apart from the named kinds so new ones never collide.
  */
@@ -951,6 +957,16 @@ typedef int32_t klisp_value_kind;
  * Host-registered nominal opaque keys (`klisp_type_get_key_opaque_name`).
  */
 #define KLISP_KEY_KIND_OPAQUE 4
+
+/**
+ * Script-defined nominal opaque keys (`klisp_type_get_key_type`).
+ */
+#define KLISP_KEY_KIND_SCRIPT_OPAQUE 5
+
+/**
+ * Nominal enum keys (`klisp_type_get_key_type`).
+ */
+#define KLISP_KEY_KIND_ENUM 6
 
 /**
  * Not a value: `klisp_value_get_kind` returns it for a null handle.
@@ -3902,6 +3918,48 @@ klisp_status klisp_type_get_opaque_name(const klisp_type *ty,
                                         klisp_error **out_error);
 
 /**
+ * Writes the UTF-8 name of a script-defined opaque type to `*out_name` and
+ * `*out_len`, borrowed from `ty` until that handle is freed and not
+ * NUL-terminated.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_name`, `out_len` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_type_get_script_opaque_name(const klisp_type *ty,
+                                               const char **out_name,
+                                               size_t *out_len,
+                                               klisp_error **out_error);
+
+/**
+ * Writes a new handle to the underlying type of a script-defined opaque type
+ * to `*out_inner`; the caller frees it with `klisp_type_free`.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_inner` and `out_error` are null
+ * or valid for one write each.
+ */
+klisp_status klisp_type_get_script_opaque_inner(const klisp_type *ty,
+                                                klisp_type **out_inner,
+                                                klisp_error **out_error);
+
+/**
+ * Writes a new handle to the key type of a map or element type of a set to
+ * `*out_key` (`int`, `bool`, `text`, host `Opaque`, `ScriptOpaque`, or
+ * `Enum`); the caller frees it with `klisp_type_free`.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_key` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_type_get_key_type(const klisp_type *ty,
+                                     klisp_type **out_key,
+                                     klisp_error **out_error);
+
+/**
  * Writes the UTF-8 opaque key type name of a map or set with
  * `KLISP_KEY_KIND_OPAQUE` keys to `*out_name` and `*out_len`, borrowed from
  * `ty` until that handle is freed and not NUL-terminated.
@@ -4175,6 +4233,55 @@ klisp_status klisp_type_new_opaque(const char *name,
                                    size_t name_len,
                                    klisp_type **out_type,
                                    klisp_error **out_error);
+
+/**
+ * Builds a script-defined nominal opaque type named by the `name_len` UTF-8
+ * bytes at `name` wrapping the borrowed closed boundary type `inner`. An
+ * empty or invalid UTF-8 name, a null `inner`, or an `inner` holding `any`,
+ * an open record, or a `pipe` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `name` is null or valid for reading `name_len` bytes. `inner` is null or a
+ * live type handle. `out_type` and `out_error` are null or valid for one
+ * write each.
+ */
+klisp_status klisp_type_new_script_opaque(const char *name,
+                                          size_t name_len,
+                                          const klisp_type *inner,
+                                          klisp_type **out_type,
+                                          klisp_error **out_error);
+
+/**
+ * Builds `(map key value)` for any valid key type `key` (`int`, `bool`,
+ * `text`, host `Opaque`, `ScriptOpaque`, or `Enum` whose variants hold valid
+ * key payloads) and borrowed value type `value`. A null handle or non-key
+ * `key` type returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `key` and `value` are null or live type handles. `out_type` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_type_new_map_with_key(const klisp_type *key,
+                                         const klisp_type *value,
+                                         klisp_type **out_type,
+                                         klisp_error **out_error);
+
+/**
+ * Builds `(set key)` for any valid key type `key` (`int`, `bool`, `text`,
+ * host `Opaque`, `ScriptOpaque`, or `Enum` whose variants hold valid key
+ * payloads). A null handle or non-key `key` type returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `key` is null or a live type handle. `out_type` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_type_new_set_with_key(const klisp_type *key,
+                                         klisp_type **out_type,
+                                         klisp_error **out_error);
 
 /**
  * Builds `(map key_name value)` where keys are the host-registered nominal
@@ -4786,10 +4893,10 @@ klisp_status klisp_value_new_tuple(const klisp_value *const *items,
 /**
  * Builds a map from `len` entries: `keys[i]` maps to `values[i]`. The
  * handles are borrowed; both arrays may be null when `len` is 0. Each key
- * must be an int, bool, text, char, or host opaque value. A key of another
- * kind, a repeated key or a null handle returns
- * `KLISP_STATUS_INVALID_ARGUMENT`. Only int, bool, text, and opt-in opaque
- * keys cross a compiled function's boundary.
+ * must be an int, bool, text, char, host opaque, or key-capable variant
+ * value. A key of another kind, a repeated key or a null handle returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`. Only int, bool, text, opt-in opaque, and
+ * keyed enum/script-opaque keys cross a compiled function's boundary.
  *
  * # Safety
  *
@@ -4806,8 +4913,9 @@ klisp_status klisp_value_new_map(const klisp_value *const *keys,
 /**
  * Builds a set of the `len` values at `items`. The handles are borrowed;
  * `items` may be null when `len` is 0. Each item must be an int, bool,
- * text, char, or host opaque value; repeated items collapse into one. An item
- * of another kind or a null handle returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ * text, char, host opaque, or key-capable variant value; repeated items
+ * collapse into one. An item of another kind or a null handle returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
  *
  * # Safety
  *

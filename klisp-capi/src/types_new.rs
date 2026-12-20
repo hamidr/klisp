@@ -240,6 +240,85 @@ pub unsafe extern "C" fn klisp_type_new_opaque(
     }
 }
 
+/// Builds a script-defined nominal opaque type named by the `name_len` UTF-8
+/// bytes at `name` wrapping the borrowed closed boundary type `inner`. An
+/// empty or invalid UTF-8 name, a null `inner`, or an `inner` holding `any`,
+/// an open record, or a `pipe` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `name` is null or valid for reading `name_len` bytes. `inner` is null or a
+/// live type handle. `out_type` and `out_error` are null or valid for one
+/// write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_script_opaque(
+    name: *const c_char,
+    name_len: usize,
+    inner: *const klisp_type,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            let name = text_arg(name, name_len, "script opaque type name")?;
+            let inner = type_arg(inner, "inner")?;
+            checked(TypeNode::script_opaque(name, inner))
+        })
+    }
+}
+
+/// Builds `(map key value)` for any valid key type `key` (`int`, `bool`,
+/// `text`, host `Opaque`, `ScriptOpaque`, or `Enum` whose variants hold valid
+/// key payloads) and borrowed value type `value`. A null handle or non-key
+/// `key` type returns `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `key` and `value` are null or live type handles. `out_type` and `out_error`
+/// are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_map_with_key(
+    key: *const klisp_type,
+    value: *const klisp_type,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            let key = type_arg(key, "key")?
+                .to_key_type()
+                .map_err(klisp_error::invalid_argument)?;
+            let value = type_arg(value, "value")?;
+            Ok(TypeNode::Map(key, Box::new(value)))
+        })
+    }
+}
+
+/// Builds `(set key)` for any valid key type `key` (`int`, `bool`, `text`,
+/// host `Opaque`, `ScriptOpaque`, or `Enum` whose variants hold valid key
+/// payloads). A null handle or non-key `key` type returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `key` is null or a live type handle. `out_type` and `out_error` are null or
+/// valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_set_with_key(
+    key: *const klisp_type,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            let key = type_arg(key, "key")?
+                .to_key_type()
+                .map_err(klisp_error::invalid_argument)?;
+            Ok(TypeNode::Set(key))
+        })
+    }
+}
+
 /// Builds `(map key_name value)` where keys are the host-registered nominal
 /// opaque type named by the `key_name_len` UTF-8 bytes at `key_name` and values
 /// have the borrowed type `value`. An empty or invalid UTF-8 name or a null
