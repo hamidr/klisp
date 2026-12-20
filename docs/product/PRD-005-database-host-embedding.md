@@ -75,8 +75,8 @@ opaque types (`PRD-004-opaque-types`):
   function with managed `user_data` lifetime on `klisp_dialect_builder`, load
   dialect-bound artifacts, and invoke a `klisp` function calling it with no
   `io` effect via `klisp_compiled_fn_call` without stepping or journaling.
-- **Fail-closed compile-time capability checks:** Untagged commands and
-  `pipe_source`s default to untagged `io` (rejected by capability allowlists),
+- **Fail-closed compile-time capability checks:** Untagged commands and pipe
+  terminals default to untagged `io` (rejected by capability allowlists),
   `klisp_signature_get_io` stays `true` for any IO, and a host can tag commands
   with host-defined capability labels (e.g. `db/read`, `db/write`) and inspect
   `Signature` / `klisp_signature` or enforce `IoPolicy::AllowedCapabilities` to
@@ -108,7 +108,7 @@ opaque types (`PRD-004-opaque-types`):
 - **Phase 3: Host-defined IO capability tags** on `CommandSig`, `EffectRow`,
   `Effects`, `defsig`, `SignatureContract` (`IoPolicy::AllowedCapabilities`),
   artifact metadata, and `klisp-capi` (fail-closed untagged `io` default for
-  untagged commands and `pipe_source`s, backward-compatible `Effects.io` /
+  untagged commands and pipe terminals, backward-compatible `Effects.io` /
   `klisp_signature_get_io`).
 - **Phase 4: First-class dynamic value representation and compiler-elaborated
   typed decoding** into built-in `klisp` types with structured failure
@@ -146,9 +146,9 @@ opaque types (`PRD-004-opaque-types`):
    failures cleanly; `klisp` code calls them with full type checking, no `io`
    effect, and fuel/memory/cancellation accounting.
 3. **Fail-closed IO capability classification:** A host can tag registered IO
-   commands and pipe sources with host-defined capability labels (such as
+   commands with host-defined capability labels (such as
    `db/read` vs. `db/write`, defaulting fail-closed to untagged `io` when
-   omitted), enforce allowlists via `IoPolicy::AllowedCapabilities` and
+   omitted, as do pipe terminals), enforce allowlists via `IoPolicy::AllowedCapabilities` and
    `defsig`, and query inferred capabilities from `Signature` /
    `klisp_signature` while keeping `klisp_signature_get_io` true for any IO,
    with artifact serialization and recompilation updated to match.

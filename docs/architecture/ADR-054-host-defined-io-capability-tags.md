@@ -56,8 +56,10 @@ backward compatible and introducing zero runtime or VM changes.
 
 1. **Capability lattice (`io_untagged` + `io_caps`):**
    Every `io` effect row tracks two orthogonal fields:
-   - `io_untagged: bool`: true when an untagged IO command, untagged
-     `pipe_source`, or unrestricted `! #{io}` annotation is present.
+   - `io_untagged: bool`: true when an untagged IO command, a pipe terminal
+     (`pipe/collect`, `pipe/fold`, `pipe/for-each`, `pipe/first`, `pipe/count`
+     at `src/typer.rs:5259-5295`), or an unrestricted `! #{io}` annotation is
+     present.
    - `io_caps: BTreeSet<String>`: sorted set of host-defined capability labels
      (valid klisp symbol names, e.g. `db/read`, `db/write`, `net`).
    - Derived invariant: `has_io = io_untagged || !io_caps.is_empty()`.
@@ -72,9 +74,13 @@ backward compatible and introducing zero runtime or VM changes.
    to `CommandSig`, with builder helpers:
    - `CommandSig::with_io_capability(self, cap: impl Into<String>) -> Self`
    - `CommandSig::with_io_capabilities(self, caps: impl IntoIterator<Item = impl Into<String>>) -> Self`
-   Applies uniformly to `Dialect::command`, `Dialect::specialized_command`
-   (`ADR-045`), and `Dialect::pipe_source`. Invalid/empty capability names are
-   rejected at declare/registration time with a diagnostic / `INVALID_ARGUMENT`.
+   Applies to `Dialect::command` and `Dialect::specialized_command` (`ADR-045`).
+   `Dialect::pipe_source` (`src/typer.rs:4165-4170`) and `Dialect::pure_fn`
+   (`src/typer.rs:4171-4175`) are pure at call time (`EffectRowId::PURE`), so
+   non-empty `io_caps` on a `pipe_source` or `pure_fn` is rejected in
+   `validate_command_sigs`; pipe terminals continue to emit `io_untagged = true`
+   (fail-closed). Invalid or empty capability names are rejected at
+   declare/registration time with a diagnostic / `INVALID_ARGUMENT`.
 
 3. **Type system and `defsig` syntax (`src/types.rs`, `src/ir.rs`, `src/lower.rs`, `src/typer.rs`):**
    - Extend `ArenaEffectRow` (`src/types.rs:522`) and `SigEffectRowNode`
@@ -118,12 +124,13 @@ backward compatible and introducing zero runtime or VM changes.
 6. **C API and C++ wrappers (`klisp-capi`):**
    Keep `KLISP_ABI_VERSION = 16` (unreleased `0.16` cycle, additive symbols):
    - `klisp_dialect_builder_add_command_with_capabilities(builder, name, name_len, params, params_len, ret, caps, cap_lens, caps_len, out_error)`
-   - `klisp_dialect_builder_add_pipe_source_with_capabilities(builder, name, name_len, params, params_len, element, caps, cap_lens, caps_len, out_error)`
-   - Existing `klisp_dialect_builder_add_command` and `*_add_pipe_source` remain
-     unchanged and register untagged commands (fail-closed).
+   - Existing `klisp_dialect_builder_add_command` and
+     `klisp_dialect_builder_add_pipe_source` remain unchanged (`add_command`
+     registers an untagged IO command, fail-closed; `add_pipe_source` stays pure).
    - `klisp_signature_get_io` stays `true` for any IO; add
      `klisp_signature_get_io_untagged`, `klisp_signature_get_io_capability_count`,
-     and `klisp_signature_get_io_capability`.
+     and `klisp_signature_get_io_capability` (borrowing NUL-terminated UTF-8
+     strings owned by `klisp_signature`).
    - Matching methods in `klisp-capi/include/klisp.hpp`.
 
 **Rejected alternatives:**
@@ -170,20 +177,19 @@ backward compatible and introducing zero runtime or VM changes.
   round-trips preserve `io_untagged` and `io_caps`, legacy `:io true` artifacts
   decode as `io_untagged = true`, and `recompile_artifact` /
   `from_artifact_text_with_dialect` detect capability drift.
-- **G4 C API and C++ wrapper parity:** `cargo test --manifest-path klisp-capi/Cargo.toml`
+- **G4 C API and C++ parity:** `cargo test --manifest-path klisp-capi/Cargo.toml`
   and C++ `ctest` verify `add_command_with_capabilities`,
-  `add_pipe_source_with_capabilities`, `klisp_signature_get_io` (backward
-  compatible), `klisp_signature_get_io_untagged`, and
-  `klisp_signature_get_io_capability*`.
+  `klisp_signature_get_io` (backward compatible),
+  `klisp_signature_get_io_untagged`, and `klisp_signature_get_io_capability*`.
 - **G5 Full gates:** `scripts/gates.sh` passes (`fmt`, `clippy` all/none/`capi`,
   `test-all`, `test-none`, `callgraph`, `klisp-spec`).
 
 ## Tasks
 
 - [ ] T1 Add `io_caps: BTreeSet<String>` and builder helpers to `CommandSig` (`src/io.rs`) and `io_untagged` + `io_caps` to `Effects` (`src/signature.rs`) and `IoPolicy::AllowedCapabilities` (`src/contract.rs`), with validation and unit tests
-- [ ] T2 Wire `io_untagged` and `io_caps` through `ArenaEffectRow` (`src/types.rs`), `SigEffectRowNode` (`src/ir.rs`), `defsig` lowering (`! #{(io cap)}`, `src/lower.rs`), and type inference / unification / `defsig` subsumption / contract checking (`src/typer.rs`), including ADR-045 specialized commands and `pipe_source`s (after: T1)
+- [ ] T2 Wire `io_untagged` and `io_caps` through `ArenaEffectRow` (`src/types.rs`), `SigEffectRowNode` (`src/ir.rs`), `defsig` lowering (`! #{(io cap)}`, `src/lower.rs`), and type inference / unification / `defsig` subsumption / contract checking (`src/typer.rs`), including ADR-045 specialized commands and rejecting non-empty `io_caps` on `pipe_source`/`pure_fn` (after: T1)
 - [ ] T3 Serialize and validate `:io-untagged` and `:io-caps` in artifact effects and command metadata (`src/artifact.rs`), preserving backward compatibility for legacy `:io true` artifacts (after: T2)
-- [ ] T4 Expose `klisp_dialect_builder_add_command_with_capabilities`, `klisp_dialect_builder_add_pipe_source_with_capabilities`, `klisp_signature_get_io_untagged`, `klisp_signature_get_io_capability_count`, and `klisp_signature_get_io_capability` in `klisp-capi`, regenerate `klisp.h`, add `klisp.hpp` wrappers, and add Rust/C++ tests (after: T3)
+- [ ] T4 Expose `klisp_dialect_builder_add_command_with_capabilities`, `klisp_signature_get_io_untagged`, `klisp_signature_get_io_capability_count`, and `klisp_signature_get_io_capability` in `klisp-capi`, regenerate `klisp.h`, add `klisp.hpp` wrappers, and add Rust/C++ tests (after: T3)
 - [ ] G1 Lattice, inference, and HOF propagation: `cargo test` passes capability inference, ADR-045 specialization, and tagged+untagged fail-closed join (after: T2)
 - [ ] G2 `defsig` and `SignatureContract`: `cargo test` and `klisp-spec` pass `! #{(io cap)}` subsumption and `IoPolicy::AllowedCapabilities` allowlist enforcement (after: T2)
 - [ ] G3 Artifacts: `cargo test` passes `:io-caps` round-trips, legacy `:io true` compatibility, and capability-drift detection (after: T3)
