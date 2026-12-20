@@ -1,7 +1,7 @@
 ---
 id: ADR-051
 title: File-scoped visibility and opaque types via ^:private, ^:opaque, ^:key, and ^:ord metadata
-status: implementing
+status: implemented
 date: 2026-12-19
 status_date: 2026-12-20
 summary: Add stackable ^:private, ^:opaque, ^:key, and ^:ord metadata prefixes on defn, def, deftype, and defdata
@@ -244,6 +244,6 @@ mechanism and completes `PRD-004-opaque-types` (`2/2`).
 - [x] T5 Expose `KLISP_TYPE_KIND_SCRIPT_OPAQUE`, `KLISP_KEY_KIND_SCRIPT_OPAQUE`, `KLISP_KEY_KIND_ENUM`, `klisp_type_new_script_opaque`/`get_script_opaque_*`, and unified `klisp_type_new_map_with_key`/`new_set_with_key`/`get_key_type` in `klisp-capi` (`klisp.h`, `klisp.hpp`, tests, and callgraph baselines) (after: T4)
 - [x] G1 File-scoped `^:private` and `^:opaque` encapsulation tests pass across `defn`, `def`, `deftype`, `defdata`, and `Module::get` (after: T3)
 - [x] G2 Metadata validation, `^:key`/`^:ord`, declaration-order `Ord`, non-boundary wrapping, and 256 KiB deep `Key`/`KeyType` ADR-032 tests pass (after: T3)
-- [ ] G3 Trusted host boundary and `klisp-capi` tests pass (`ScriptOpaque`, keyed `Enum`, `klisp_type_*_with_key`/`get_key_type`, nominal `matches_value`) (after: T5)
+- [x] G3 Trusted host boundary and `klisp-capi` tests pass (`ScriptOpaque`, keyed `Enum`, `klisp_type_*_with_key`/`get_key_type`, nominal `matches_value`) (after: T5)
 - [x] G4 Artifact and `:expanded` recompilation tests pass (`to_artifact_text`, `from_artifact_text`, `recompile_artifact_with`) (after: T4)
-- [ ] G5 Full `scripts/gates.sh` passes (clippy all/none/capi, test-all/none, callgraph, klisp-spec) (after: T5)
+- [x] G5 Full `scripts/gates.sh` passes (clippy all/none/capi, test-all/none, callgraph, klisp-spec) (after: T5)

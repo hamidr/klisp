@@ -9,7 +9,7 @@ depends_on: [PRD-001]
 supersedes: []
 superseded_by: []
 phases_total: 2
-phases_done: 1
+phases_done: 2
 ---
 
 # PRD-004: Extensible opaque types for hosts and scripts
