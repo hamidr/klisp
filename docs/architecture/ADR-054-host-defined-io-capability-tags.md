@@ -85,14 +85,21 @@ backward compatible and introducing zero runtime or VM changes.
 3. **Type system and `defsig` syntax (`src/types.rs`, `src/ir.rs`, `src/lower.rs`, `src/typer.rs`):**
    - Extend `ArenaEffectRow` (`src/types.rs:522`) and `SigEffectRowNode`
      (`src/ir.rs`) with `io_untagged: bool` and `io_caps` (interned/sorted
-     capability strings).
-   - Extend `defsig` effect-row syntax (`src/lower.rs:689`):
+     host-defined effect names).
+   - Extend `defsig` effect-row syntax (`src/lower.rs:636-695`): host-defined
+     effects appear directly as bare symbols inside `! #{...}` on the same
+     footing as `io` (keeping `#{...}` required for concrete effects, while
+     bare `! e` remains an effect row variable):
      - `! #{io}` sets `io_untagged = true` (unrestricted IO; accepts any
-       tagged or untagged IO command; 100% backward compatible).
-     - `! #{(io db/read)}` sets `io_untagged = false, io_caps = {"db/read"}`
-       (accepts pure code or IO commands whose capabilities are a subset of
-       `{"db/read"}`; rejects untagged IO commands and any other capability).
-     - Multiple capabilities compose in one row: `! #{(io db/read) (io net)}`.
+       host-defined or untagged IO command; 100% backward compatible).
+     - `! #{db/read}` sets `io_untagged = false, io_caps = {"db/read"}`
+       (accepts pure code or IO commands whose effects are a subset of
+       `{"db/read"}`; rejects untagged IO commands and any other effect).
+     - Multiple effects compose in one set:
+       `! #{db/read db/write (fail Err) | e}`.
+     - Unknown effect symbols in `! #{...}` (not declared by any command or
+       `Dialect::io_capability` in the dialect) are rejected at declare time
+       with a diagnostic (catching typos such as `! #{db/raed}`).
    - Subsumption in `defsig` checking: declared row `D` accepts inferred row `I`
      for IO iff `D.io_untagged || (!I.io_untagged && I.io_caps.is_subset(&D.io_caps))`.
    - Row-polymorphic HOFs propagate `io_untagged` and `io_caps` through `tail`
@@ -105,8 +112,8 @@ backward compatible and introducing zero runtime or VM changes.
    - `Display` for `Effects`:
      - Pure: `""`
      - `io_untagged == true` and `io_caps.is_empty()`: `"! {io}"` (unchanged)
-     - `io_untagged == false` and `io_caps == {"db/read"}`: `"! {io db/read}"`
-     - `io_untagged == true` and `io_caps == {"db/read"}`: `"! {io, io db/read}"`
+     - `io_untagged == false` and `io_caps == {"db/read"}`: `"! {db/read}"`
+     - `io_untagged == true` and `io_caps == {"db/read"}`: `"! {io, db/read}"`
    - On `IoPolicy` (`src/contract.rs:48`): add
      `AllowedCapabilities(BTreeSet<String>)` (dropping `Copy` on `IoPolicy`,
      matching `FailPolicy` at `src/contract.rs:60-68`). Accepts pure functions
@@ -170,9 +177,9 @@ backward compatible and introducing zero runtime or VM changes.
   row-polymorphic HOFs (`map`/`filter`), ADR-045 literal-specialized commands,
   and fail-closed joining of tagged + untagged commands.
 - **G2 `defsig` and `SignatureContract`:** `cargo test` and `klisp-spec` verify
-  `! #{io}` accepts any IO, `! #{(io db/read)}` accepts pure + `db/read` and
-  rejects `db/write` or untagged IO, and `IoPolicy::AllowedCapabilities`
-  enforces fail-closed allowlists.
+  `! #{io}` accepts any IO, `! #{db/read}` accepts pure + `db/read` and
+  rejects `db/write`, untagged IO, or unknown effect names, and
+  `IoPolicy::AllowedCapabilities` enforces fail-closed allowlists.
 - **G3 Artifacts and backward compatibility:** `cargo test` verifies artifact
   round-trips preserve `io_untagged` and `io_caps`, legacy `:io true` artifacts
   decode as `io_untagged = true`, and `recompile_artifact` /
@@ -187,11 +194,11 @@ backward compatible and introducing zero runtime or VM changes.
 ## Tasks
 
 - [ ] T1 Add `io_caps: BTreeSet<String>` and builder helpers to `CommandSig` (`src/io.rs`) and `io_untagged` + `io_caps` to `Effects` (`src/signature.rs`) and `IoPolicy::AllowedCapabilities` (`src/contract.rs`), with validation and unit tests
-- [ ] T2 Wire `io_untagged` and `io_caps` through `ArenaEffectRow` (`src/types.rs`), `SigEffectRowNode` (`src/ir.rs`), `defsig` lowering (`! #{(io cap)}`, `src/lower.rs`), and type inference / unification / `defsig` subsumption / contract checking (`src/typer.rs`), including ADR-045 specialized commands and rejecting non-empty `io_caps` on `pipe_source`/`pure_fn` (after: T1)
+- [ ] T2 Wire `io_untagged` and `io_caps` through `ArenaEffectRow` (`src/types.rs`), `SigEffectRowNode` (`src/ir.rs`), `defsig` lowering (`! #{db/read db/write}`, `src/lower.rs`), and type inference / unification / `defsig` subsumption / unknown-effect diagnostics / contract checking (`src/typer.rs`), including ADR-045 specialized commands and rejecting non-empty `io_caps` on `pipe_source`/`pure_fn` (after: T1)
 - [ ] T3 Serialize and validate `:io-untagged` and `:io-caps` in artifact effects and command metadata (`src/artifact.rs`), preserving backward compatibility for legacy `:io true` artifacts (after: T2)
 - [ ] T4 Expose `klisp_dialect_builder_add_command_with_capabilities`, `klisp_signature_get_io_untagged`, `klisp_signature_get_io_capability_count`, and `klisp_signature_get_io_capability` in `klisp-capi`, regenerate `klisp.h`, add `klisp.hpp` wrappers, and add Rust/C++ tests (after: T3)
 - [ ] G1 Lattice, inference, and HOF propagation: `cargo test` passes capability inference, ADR-045 specialization, and tagged+untagged fail-closed join (after: T2)
-- [ ] G2 `defsig` and `SignatureContract`: `cargo test` and `klisp-spec` pass `! #{(io cap)}` subsumption and `IoPolicy::AllowedCapabilities` allowlist enforcement (after: T2)
+- [ ] G2 `defsig` and `SignatureContract`: `cargo test` and `klisp-spec` pass `! #{db/read}` subsumption, unknown-effect rejection, and `IoPolicy::AllowedCapabilities` allowlist enforcement (after: T2)
 - [ ] G3 Artifacts: `cargo test` passes `:io-caps` round-trips, legacy `:io true` compatibility, and capability-drift detection (after: T3)
 - [ ] G4 C API and C++ parity: `cargo test --manifest-path klisp-capi/Cargo.toml` and C++ `ctest` pass capability registration and signature inspection (after: T4)
 - [ ] G5 Full gates: `scripts/gates.sh` passes with updated callgraph baseline (after: T4)
