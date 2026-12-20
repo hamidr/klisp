@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 006
 
-**Next ADR number:** 053
+**Next ADR number:** 054
 
 ## PRDs
 
@@ -74,3 +74,4 @@ document, then regenerate.
 | [ADR-050](architecture/ADR-050-host-bytes-backed-opaque-types.md) | Host bytes-backed opaque types across core klisp, artifacts, and klisp-capi | implemented | 10/10 | ADR-032, ADR-037, ADR-039, ADR-047 | Add nominal host-registered bytes-backed opaque types with =, budgets, redacted display, Journal/EDN, and opt-in Key/Ord |  |
 | [ADR-051](architecture/ADR-051-file-scoped-opaque-deftype-and-defdata.md) | File-scoped visibility and opaque types via ^:private, ^:opaque, ^:key, and ^:ord metadata | implemented | 10/10 | ADR-032, ADR-039, ADR-047, ADR-048, ADR-050 | Add stackable ^:private, ^:opaque, ^:key, and ^:ord metadata prefixes on defn, def, deftype, and defdata |  |
 | [ADR-052](architecture/ADR-052-bytes-type-and-builtins.md) | First-class bytes type, builtins, keys, codecs, and C ABI | implemented | 10/10 | ADR-032, ADR-047, ADR-050 | Add immutable bytes type with Key/Ord, core bytes/* builtins, #klisp/bytes EDN codec, and klisp-capi bindings |  |
+| [ADR-053](architecture/ADR-053-capi-pure-host-functions-and-dialect-artifacts.md) | C API pure host functions and dialect-bound artifact loading | proposed | 0/9 | ADR-031, ADR-037, ADR-050, ADR-052 | Expose Dialect::pure_fn, HostCallContext, and from_artifact_text_with_dialect in klisp-capi and klisp.hpp |  |
