@@ -201,15 +201,16 @@ pub use syntax::{
     klisp_form_info_get_head_position, klisp_inspect_form, klisp_scan_balanced_form,
 };
 pub use types::{
-    KLISP_KEY_KIND_BOOL, KLISP_KEY_KIND_ENUM, KLISP_KEY_KIND_INT, KLISP_KEY_KIND_INVALID,
-    KLISP_KEY_KIND_OPAQUE, KLISP_KEY_KIND_SCRIPT_OPAQUE, KLISP_KEY_KIND_TEXT, KLISP_TYPE_KIND_ANY,
-    KLISP_TYPE_KIND_BOOL, KLISP_TYPE_KIND_ENUM, KLISP_TYPE_KIND_FLOAT, KLISP_TYPE_KIND_INT,
-    KLISP_TYPE_KIND_INVALID, KLISP_TYPE_KIND_LIST, KLISP_TYPE_KIND_MAP, KLISP_TYPE_KIND_OPAQUE,
-    KLISP_TYPE_KIND_OPEN_RECORD, KLISP_TYPE_KIND_OPTION, KLISP_TYPE_KIND_PIPE,
-    KLISP_TYPE_KIND_RECORD, KLISP_TYPE_KIND_SCRIPT_OPAQUE, KLISP_TYPE_KIND_SET,
-    KLISP_TYPE_KIND_TEXT, KLISP_TYPE_KIND_TUPLE, KLISP_TYPE_KIND_UNIT, KLISP_TYPE_KIND_UNKNOWN,
-    klisp_key_kind, klisp_type, klisp_type_clone, klisp_type_free, klisp_type_get_kind,
-    klisp_type_kind, klisp_type_to_text,
+    KLISP_KEY_KIND_BOOL, KLISP_KEY_KIND_BYTES, KLISP_KEY_KIND_ENUM, KLISP_KEY_KIND_INT,
+    KLISP_KEY_KIND_INVALID, KLISP_KEY_KIND_OPAQUE, KLISP_KEY_KIND_SCRIPT_OPAQUE,
+    KLISP_KEY_KIND_TEXT, KLISP_TYPE_KIND_ANY, KLISP_TYPE_KIND_BOOL, KLISP_TYPE_KIND_BYTES,
+    KLISP_TYPE_KIND_ENUM, KLISP_TYPE_KIND_FLOAT, KLISP_TYPE_KIND_INT, KLISP_TYPE_KIND_INVALID,
+    KLISP_TYPE_KIND_LIST, KLISP_TYPE_KIND_MAP, KLISP_TYPE_KIND_OPAQUE, KLISP_TYPE_KIND_OPEN_RECORD,
+    KLISP_TYPE_KIND_OPTION, KLISP_TYPE_KIND_PIPE, KLISP_TYPE_KIND_RECORD,
+    KLISP_TYPE_KIND_SCRIPT_OPAQUE, KLISP_TYPE_KIND_SET, KLISP_TYPE_KIND_TEXT,
+    KLISP_TYPE_KIND_TUPLE, KLISP_TYPE_KIND_UNIT, KLISP_TYPE_KIND_UNKNOWN, klisp_key_kind,
+    klisp_type, klisp_type_clone, klisp_type_free, klisp_type_get_kind, klisp_type_kind,
+    klisp_type_to_text,
 };
 pub use types_get::{
     klisp_type_get_element, klisp_type_get_enum_name, klisp_type_get_field,
@@ -220,36 +221,38 @@ pub use types_get::{
     klisp_type_get_tag, klisp_type_get_value,
 };
 pub use types_new::{
-    klisp_type_new_any, klisp_type_new_any_record, klisp_type_new_bool, klisp_type_new_enum,
-    klisp_type_new_float, klisp_type_new_int, klisp_type_new_list, klisp_type_new_map,
-    klisp_type_new_map_opaque, klisp_type_new_map_with_key, klisp_type_new_opaque,
-    klisp_type_new_open_record, klisp_type_new_option, klisp_type_new_pipe, klisp_type_new_record,
-    klisp_type_new_script_opaque, klisp_type_new_set, klisp_type_new_set_opaque,
-    klisp_type_new_set_with_key, klisp_type_new_text, klisp_type_new_tuple, klisp_type_new_unit,
+    klisp_type_new_any, klisp_type_new_any_record, klisp_type_new_bool, klisp_type_new_bytes,
+    klisp_type_new_enum, klisp_type_new_float, klisp_type_new_int, klisp_type_new_list,
+    klisp_type_new_map, klisp_type_new_map_opaque, klisp_type_new_map_with_key,
+    klisp_type_new_opaque, klisp_type_new_open_record, klisp_type_new_option, klisp_type_new_pipe,
+    klisp_type_new_record, klisp_type_new_script_opaque, klisp_type_new_set,
+    klisp_type_new_set_opaque, klisp_type_new_set_with_key, klisp_type_new_text,
+    klisp_type_new_tuple, klisp_type_new_unit,
 };
 pub use value::{
-    KLISP_VALUE_KIND_BOOL, KLISP_VALUE_KIND_CHAR, KLISP_VALUE_KIND_FLOAT, KLISP_VALUE_KIND_INT,
-    KLISP_VALUE_KIND_INVALID, KLISP_VALUE_KIND_LIST, KLISP_VALUE_KIND_MAP, KLISP_VALUE_KIND_OPAQUE,
-    KLISP_VALUE_KIND_OPTION, KLISP_VALUE_KIND_PIPE, KLISP_VALUE_KIND_RECORD, KLISP_VALUE_KIND_SET,
-    KLISP_VALUE_KIND_TEXT, KLISP_VALUE_KIND_TUPLE, KLISP_VALUE_KIND_UNIT, KLISP_VALUE_KIND_UNKNOWN,
-    KLISP_VALUE_KIND_VARIANT, klisp_value, klisp_value_clone, klisp_value_free,
-    klisp_value_get_kind, klisp_value_kind,
+    KLISP_VALUE_KIND_BOOL, KLISP_VALUE_KIND_BYTES, KLISP_VALUE_KIND_CHAR, KLISP_VALUE_KIND_FLOAT,
+    KLISP_VALUE_KIND_INT, KLISP_VALUE_KIND_INVALID, KLISP_VALUE_KIND_LIST, KLISP_VALUE_KIND_MAP,
+    KLISP_VALUE_KIND_OPAQUE, KLISP_VALUE_KIND_OPTION, KLISP_VALUE_KIND_PIPE,
+    KLISP_VALUE_KIND_RECORD, KLISP_VALUE_KIND_SET, KLISP_VALUE_KIND_TEXT, KLISP_VALUE_KIND_TUPLE,
+    KLISP_VALUE_KIND_UNIT, KLISP_VALUE_KIND_UNKNOWN, KLISP_VALUE_KIND_VARIANT, klisp_value,
+    klisp_value_clone, klisp_value_free, klisp_value_get_kind, klisp_value_kind,
 };
 pub use value_edn::{
     KLISP_DEFAULT_MAX_NESTING, KLISP_DEFAULT_MAX_SOURCE_BYTES, klisp_value_from_edn,
     klisp_value_from_edn_with, klisp_value_to_edn,
 };
 pub use value_get::{
-    klisp_value_get_bool, klisp_value_get_char, klisp_value_get_entry, klisp_value_get_enum_name,
-    klisp_value_get_field, klisp_value_get_field_name, klisp_value_get_float,
-    klisp_value_get_has_payload, klisp_value_get_heap_bytes, klisp_value_get_int,
-    klisp_value_get_is_some, klisp_value_get_item, klisp_value_get_length, klisp_value_get_opaque,
-    klisp_value_get_payload, klisp_value_get_pipe, klisp_value_get_some, klisp_value_get_tag,
-    klisp_value_get_text,
+    klisp_value_get_bool, klisp_value_get_bytes, klisp_value_get_char, klisp_value_get_entry,
+    klisp_value_get_enum_name, klisp_value_get_field, klisp_value_get_field_name,
+    klisp_value_get_float, klisp_value_get_has_payload, klisp_value_get_heap_bytes,
+    klisp_value_get_int, klisp_value_get_is_some, klisp_value_get_item, klisp_value_get_length,
+    klisp_value_get_opaque, klisp_value_get_payload, klisp_value_get_pipe, klisp_value_get_some,
+    klisp_value_get_tag, klisp_value_get_text,
 };
 pub use value_new::{
-    klisp_value_new_bool, klisp_value_new_char, klisp_value_new_float, klisp_value_new_int,
-    klisp_value_new_list, klisp_value_new_map, klisp_value_new_none, klisp_value_new_opaque,
-    klisp_value_new_pipe, klisp_value_new_record, klisp_value_new_set, klisp_value_new_some,
-    klisp_value_new_text, klisp_value_new_tuple, klisp_value_new_unit, klisp_value_new_variant,
+    klisp_value_new_bool, klisp_value_new_bytes, klisp_value_new_char, klisp_value_new_float,
+    klisp_value_new_int, klisp_value_new_list, klisp_value_new_map, klisp_value_new_none,
+    klisp_value_new_opaque, klisp_value_new_pipe, klisp_value_new_record, klisp_value_new_set,
+    klisp_value_new_some, klisp_value_new_text, klisp_value_new_tuple, klisp_value_new_unit,
+    klisp_value_new_variant,
 };

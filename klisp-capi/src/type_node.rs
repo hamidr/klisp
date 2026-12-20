@@ -17,6 +17,7 @@ pub(crate) enum TypeNode {
     Float,
     Bool,
     Text,
+    Bytes,
     Unit,
     Option(Box<TypeNode>),
     List(Box<TypeNode>),
@@ -112,6 +113,7 @@ impl TypeNode {
                     TypeNode::Int => built.push(KeyType::Int),
                     TypeNode::Bool => built.push(KeyType::Bool),
                     TypeNode::Text => built.push(KeyType::Text),
+                    TypeNode::Bytes => built.push(KeyType::Bytes),
                     TypeNode::Opaque(name) => built.push(KeyType::opaque(name.clone())),
                     TypeNode::ScriptOpaque { name, inner } => {
                         stack.push(Step::ScriptOpaque(name.clone()));
@@ -176,6 +178,7 @@ impl TypeNode {
                     KeyType::Int => built.push(TypeNode::Int),
                     KeyType::Bool => built.push(TypeNode::Bool),
                     KeyType::Text => built.push(TypeNode::Text),
+                    KeyType::Bytes => built.push(TypeNode::Bytes),
                     KeyType::Opaque(name) => built.push(TypeNode::Opaque(name.clone())),
                     KeyType::ScriptOpaque { name, inner } => {
                         stack.push(Step::ScriptOpaque(name.clone()));
@@ -262,6 +265,7 @@ impl TypeNode {
             | TypeNode::Float
             | TypeNode::Bool
             | TypeNode::Text
+            | TypeNode::Bytes
             | TypeNode::Unit
             | TypeNode::Set(_)
             | TypeNode::Any
@@ -341,6 +345,7 @@ impl TypeNode {
                     BoundaryType::Float => built.push(TypeNode::Float),
                     BoundaryType::Bool => built.push(TypeNode::Bool),
                     BoundaryType::Text => built.push(TypeNode::Text),
+                    BoundaryType::Bytes => built.push(TypeNode::Bytes),
                     BoundaryType::Unit => built.push(TypeNode::Unit),
                     BoundaryType::Opaque(name) => built.push(TypeNode::Opaque(name.clone())),
                     BoundaryType::ScriptOpaque { name, inner } => {
@@ -478,6 +483,7 @@ impl TypeNode {
                     TypeNode::Float => built.push(BoundaryType::Float),
                     TypeNode::Bool => built.push(BoundaryType::Bool),
                     TypeNode::Text => built.push(BoundaryType::Text),
+                    TypeNode::Bytes => built.push(BoundaryType::Bytes),
                     TypeNode::Unit => built.push(BoundaryType::Unit),
                     TypeNode::Opaque(name) => built.push(BoundaryType::opaque(name.clone())),
                     TypeNode::ScriptOpaque { name, inner } => {
@@ -708,6 +714,7 @@ impl Clone for TypeNode {
                     TypeNode::Float => built.push(TypeNode::Float),
                     TypeNode::Bool => built.push(TypeNode::Bool),
                     TypeNode::Text => built.push(TypeNode::Text),
+                    TypeNode::Bytes => built.push(TypeNode::Bytes),
                     TypeNode::Unit => built.push(TypeNode::Unit),
                     TypeNode::Set(key) => built.push(TypeNode::Set(key.clone())),
                     TypeNode::Any => built.push(TypeNode::Any),
@@ -828,6 +835,7 @@ impl PartialEq for TypeNode {
                 | (TypeNode::Float, TypeNode::Float)
                 | (TypeNode::Bool, TypeNode::Bool)
                 | (TypeNode::Text, TypeNode::Text)
+                | (TypeNode::Bytes, TypeNode::Bytes)
                 | (TypeNode::Unit, TypeNode::Unit)
                 | (TypeNode::Any, TypeNode::Any) => {}
                 (TypeNode::Set(x), TypeNode::Set(y)) => {
@@ -940,6 +948,7 @@ impl fmt::Debug for TypeNode {
                     TypeNode::Float => f.write_str("Float")?,
                     TypeNode::Bool => f.write_str("Bool")?,
                     TypeNode::Text => f.write_str("Text")?,
+                    TypeNode::Bytes => f.write_str("Bytes")?,
                     TypeNode::Unit => f.write_str("Unit")?,
                     TypeNode::Any => f.write_str("Any")?,
                     TypeNode::Opaque(name) => write!(f, "Opaque({name:?})")?,
@@ -1042,6 +1051,7 @@ impl fmt::Display for TypeNode {
                     TypeNode::Float => return f.write_str("float"),
                     TypeNode::Bool => return f.write_str("bool"),
                     TypeNode::Text => return f.write_str("text"),
+                    TypeNode::Bytes => return f.write_str("bytes"),
                     TypeNode::Unit => return f.write_str("unit"),
                     TypeNode::Any => return f.write_str("any"),
                     TypeNode::Opaque(name) | TypeNode::ScriptOpaque { name, .. } => {

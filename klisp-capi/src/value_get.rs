@@ -531,6 +531,39 @@ pub unsafe extern "C" fn klisp_value_get_opaque(
     }
 }
 
+/// Writes the raw byte payload of a `KLISP_VALUE_KIND_BYTES` value to
+/// `*out_bytes` and `*out_bytes_len`. The view is borrowed from `value` and
+/// stays valid until that handle is freed. On failure every non-null output
+/// is cleared to `NULL` or `0`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_bytes`, `out_bytes_len` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_bytes(
+    value: *const klisp_value,
+    out_bytes: *mut *const u8,
+    out_bytes_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            write_if_present(out_bytes, ptr::null());
+            write_if_present(out_bytes_len, 0);
+            if out_bytes.is_null() || out_bytes_len.is_null() {
+                return Err(null_output());
+            }
+            let Value::Bytes(bytes) = value_arg(value, "value")?.value() else {
+                return Err(wrong_kind("bytes", value_arg(value, "value")?.value()));
+            };
+            out_bytes.write(bytes.as_ptr());
+            out_bytes_len.write(bytes.len());
+            Ok(())
+        })
+    }
+}
+
 /// Writes a new handle to the pipe blueprint of a `KLISP_VALUE_KIND_PIPE`
 /// value to `*out_pipe`; the caller frees it with `klisp_pipe_free` (`pipe`
 /// feature).

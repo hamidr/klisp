@@ -368,6 +368,29 @@ pub unsafe extern "C" fn klisp_value_new_variant(
     }
 }
 
+/// Builds a `KLISP_VALUE_KIND_BYTES` value by copying `bytes_len` raw bytes
+/// from `bytes`. `bytes` may be null when `bytes_len` is 0. A null `bytes`
+/// with non-zero `bytes_len` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `bytes` is null or valid for reading `bytes_len` bytes. `out_value` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_new_bytes(
+    bytes: *const u8,
+    bytes_len: usize,
+    out_value: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        value_status(out_value, out_error, || {
+            let bytes = slice_arg(bytes, bytes_len, "bytes")?;
+            Ok(Value::bytes(bytes))
+        })
+    }
+}
+
 /// Builds a host-registered nominal bytes-backed opaque value with nominal
 /// type tag `tag` (`tag_len` UTF-8 bytes) and raw payload `bytes`
 /// (`bytes_len` bytes), copying both. `bytes` may be null when `bytes_len` is

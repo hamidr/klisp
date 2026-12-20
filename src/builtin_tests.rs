@@ -813,7 +813,10 @@ fn given_bytes_builtins_when_called_on_valid_inputs_then_results_match() {
         ])
     );
     assert_eq!(
-        ok("(fn [s] (bytes/to-utf8 (bytes/from-utf8 s)))", vec![Value::text("hello")]),
+        ok(
+            "(fn [s] (bytes/to-utf8 (bytes/from-utf8 s)))",
+            vec![Value::text("hello")]
+        ),
         Value::some(Value::text("hello"))
     );
     assert_eq!(
@@ -833,8 +836,16 @@ fn given_bytes_builtins_when_bounds_or_byte_range_invalid_then_body_error_return
     let limits = crate::budget::Limits::unbounded(crate::DEFAULT_FUEL);
 
     for (name, src, args) in [
-        ("neg_start", "(fn [b] (bytes/slice b -1 2))", vec![sample.clone()]),
-        ("end_lt_start", "(fn [b] (bytes/slice b 2 1))", vec![sample.clone()]),
+        (
+            "neg_start",
+            "(fn [b] (bytes/slice b -1 2))",
+            vec![sample.clone()],
+        ),
+        (
+            "end_lt_start",
+            "(fn [b] (bytes/slice b 2 1))",
+            vec![sample.clone()],
+        ),
         ("end_gt_len", "(fn [b] (bytes/slice b 0 4))", vec![sample]),
         ("neg_byte", "(fn [] (bytes/from-list [-1]))", vec![]),
         ("big_byte", "(fn [] (bytes/from-list [256]))", vec![]),
@@ -858,10 +869,18 @@ fn given_tight_budget_when_allocating_bytes_builtins_run_then_memory_error_stops
     let big_list = Value::list((0..64).map(|i| Value::Int(i % 256)).collect());
 
     for (name, src, args) in [
-        ("concat", "(fn [a b] (bytes/concat a b))", vec![big.clone(), big.clone()]),
+        (
+            "concat",
+            "(fn [a b] (bytes/concat a b))",
+            vec![big.clone(), big.clone()],
+        ),
         ("slice", "(fn [b] (bytes/slice b 0 256))", vec![big.clone()]),
         ("to-list", "(fn [b] (bytes/to-list b))", vec![big]),
-        ("from-list", "(fn [xs] (bytes/from-list xs))", vec![big_list]),
+        (
+            "from-list",
+            "(fn [xs] (bytes/from-list xs))",
+            vec![big_list],
+        ),
         ("from-utf8", "(fn [s] (bytes/from-utf8 s))", vec![big_text]),
     ] {
         let c = compile("f", src).unwrap_or_else(|d| panic!("{name}: {}", d.render("f", src)));

@@ -58,6 +58,16 @@ static void given_command_only_types_when_built_then_kinds_and_text_match() {
   CHECK(pair.kind() == TypeKind::Tuple);
   CHECK(OK(pair.item(1)).kind() == TypeKind::Float);
   CHECK(OK(Type::unit()).kind() == TypeKind::Unit);
+  Type blob = OK(Type::bytes());
+  CHECK(blob.kind() == TypeKind::Bytes);
+  CHECK(OK(blob.to_text()) == "bytes");
+  Type by_blob = OK(Type::map(KeyKind::Bytes, OK(Type::integer())));
+  CHECK(by_blob.kind() == TypeKind::Map);
+  CHECK(OK(by_blob.key_kind()) == KeyKind::Bytes);
+  CHECK(OK(by_blob.to_text()) == "(map bytes int)");
+  Type blob_set = OK(Type::set(KeyKind::Bytes));
+  CHECK(blob_set.kind() == TypeKind::Set);
+  CHECK(OK(blob_set.key_kind()) == KeyKind::Bytes);
 }
 
 static void given_invalid_parts_when_building_types_then_each_is_refused() {

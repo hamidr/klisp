@@ -1106,3 +1106,97 @@ fn given_values_when_heap_bytes_is_queried_then_matches_value_size_and_null_is_r
         assert_eq!(out, 0);
     }
 }
+
+#[test]
+fn given_bytes_value_and_type_in_capi_when_constructed_inspected_and_keyed_then_round_trips() {
+    use crate::build_info::{KLISP_ABI_VERSION, klisp_abi_version};
+    use crate::types::{
+        KLISP_KEY_KIND_BYTES, KLISP_TYPE_KIND_BYTES, klisp_type_free, klisp_type_get_kind,
+    };
+    use crate::types_get::klisp_type_get_key_kind;
+    use crate::types_new::{
+        klisp_type_new_bytes, klisp_type_new_int, klisp_type_new_map, klisp_type_new_set,
+    };
+    use crate::value_get::klisp_value_get_bytes;
+    use crate::value_new::klisp_value_new_bytes;
+
+    assert_eq!(KLISP_ABI_VERSION, 16);
+    assert_eq!(klisp_abi_version(), 16);
+
+    let payload = [0u8, 1, 2, 255];
+    let v = built(Box::new(move |out, err| unsafe {
+        klisp_value_new_bytes(payload.as_ptr(), payload.len(), out, err)
+    }));
+    assert_eq!(
+        unsafe { klisp_value_get_kind(v.ptr()) },
+        KLISP_VALUE_KIND_BYTES
+    );
+
+    let mut ptr_out = ptr::null();
+    let mut len_out = 0;
+    unsafe {
+        assert_eq!(
+            klisp_value_get_bytes(v.ptr(), &mut ptr_out, &mut len_out, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(std::slice::from_raw_parts(ptr_out, len_out), &payload);
+    }
+
+    let empty = built(Box::new(|out, err| unsafe {
+        klisp_value_new_bytes(ptr::null(), 0, out, err)
+    }));
+    unsafe {
+        assert_eq!(
+            klisp_value_get_bytes(empty.ptr(), &mut ptr_out, &mut len_out, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(len_out, 0);
+
+        let mut bad_out = ptr::null_mut();
+        assert_eq!(
+            klisp_value_new_bytes(ptr::null(), 4, &mut bad_out, ptr::null_mut()),
+            KLISP_STATUS_INVALID_ARGUMENT
+        );
+        assert!(bad_out.is_null());
+
+        let mut bty = ptr::null_mut();
+        assert_eq!(
+            klisp_type_new_bytes(&mut bty, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(klisp_type_get_kind(bty), KLISP_TYPE_KIND_BYTES);
+
+        let mut ity = ptr::null_mut();
+        assert_eq!(
+            klisp_type_new_int(&mut ity, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        let mut mty = ptr::null_mut();
+        assert_eq!(
+            klisp_type_new_map(KLISP_KEY_KIND_BYTES, ity, &mut mty, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        let mut kk = 0;
+        assert_eq!(
+            klisp_type_get_key_kind(mty, &mut kk, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(kk, KLISP_KEY_KIND_BYTES);
+
+        let mut sty = ptr::null_mut();
+        assert_eq!(
+            klisp_type_new_set(KLISP_KEY_KIND_BYTES, &mut sty, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_type_get_key_kind(sty, &mut kk, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(kk, KLISP_KEY_KIND_BYTES);
+
+        klisp_type_free(sty);
+        klisp_type_free(mty);
+        klisp_type_free(ity);
+        klisp_type_free(bty);
+    }
+}

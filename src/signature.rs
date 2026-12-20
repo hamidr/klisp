@@ -3212,11 +3212,8 @@ mod tests {
         let out = f_ord.call(&[Value::bytes([1u8, 2]), Value::bytes([1u8, 3])], &limits);
         assert_eq!(out.result, Ok(Value::Bool(true)));
 
-        let f_map = declare(
-            "map_bytes",
-            "(fn [^bytes k ^(map bytes int) m] (get m k))",
-        )
-        .expect("map_bytes");
+        let f_map = declare("map_bytes", "(fn [^bytes k ^(map bytes int) m] (get m k))")
+            .expect("map_bytes");
         assert_eq!(
             f_map.signature().to_string(),
             "(bytes, (map bytes int)) -> int?"
@@ -3243,14 +3240,18 @@ mod tests {
         #[cfg(feature = "modules")]
         {
             let mod_dialect = Dialect::new().with_module_prelude();
-            assert!(
-                crate::declare_module(&mod_dialect, "m", "(deftype bytes int)\n(defn f [x] x)")
-                    .is_err()
-            );
-            assert!(
-                crate::declare_module(&mod_dialect, "m", "(defdata bytes (B))\n(defn f [x] x)")
-                    .is_err()
-            );
+            assert!(crate::declare_module(
+                &mod_dialect,
+                "m",
+                "(deftype bytes int)\n(defn f [x] x)"
+            )
+            .is_err());
+            assert!(crate::declare_module(
+                &mod_dialect,
+                "m",
+                "(defdata bytes (B))\n(defn f [x] x)"
+            )
+            .is_err());
             let m = crate::declare_module(
                 &mod_dialect,
                 "m",

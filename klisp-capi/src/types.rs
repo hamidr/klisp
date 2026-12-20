@@ -76,6 +76,9 @@ pub const KLISP_TYPE_KIND_OPAQUE: klisp_type_kind = 16;
 /// (`klisp_type_get_script_opaque_name`, `klisp_type_get_script_opaque_inner`).
 pub const KLISP_TYPE_KIND_SCRIPT_OPAQUE: klisp_type_kind = 17;
 
+/// `bytes`.
+pub const KLISP_TYPE_KIND_BYTES: klisp_type_kind = 18;
+
 /// A type this header does not name, from a newer klisp. Its value stays
 /// apart from the named kinds so new ones never collide.
 pub const KLISP_TYPE_KIND_UNKNOWN: klisp_type_kind = 255;
@@ -104,6 +107,9 @@ pub const KLISP_KEY_KIND_SCRIPT_OPAQUE: klisp_key_kind = 5;
 
 /// Nominal enum keys (`klisp_type_get_key_type`).
 pub const KLISP_KEY_KIND_ENUM: klisp_key_kind = 6;
+
+/// `bytes` keys.
+pub const KLISP_KEY_KIND_BYTES: klisp_key_kind = 7;
 
 /// An immutable klisp type, used to declare io command signatures and to
 /// read the parameter, return and failure types of a `klisp_signature`.
@@ -134,8 +140,9 @@ pub(crate) fn key_type(kind: klisp_key_kind) -> Result<KeyType, klisp_error> {
         KLISP_KEY_KIND_INT => Ok(KeyType::Int),
         KLISP_KEY_KIND_BOOL => Ok(KeyType::Bool),
         KLISP_KEY_KIND_TEXT => Ok(KeyType::Text),
+        KLISP_KEY_KIND_BYTES => Ok(KeyType::Bytes),
         other => Err(klisp_error::invalid_argument(format!(
-            "key kind {other} is not KLISP_KEY_KIND_INT, _BOOL or _TEXT"
+            "key kind {other} is not KLISP_KEY_KIND_INT, _BOOL, _TEXT or _BYTES"
         ))),
     }
 }
@@ -145,6 +152,7 @@ pub(crate) fn key_kind(key: &KeyType) -> klisp_key_kind {
         KeyType::Int => KLISP_KEY_KIND_INT,
         KeyType::Bool => KLISP_KEY_KIND_BOOL,
         KeyType::Text => KLISP_KEY_KIND_TEXT,
+        KeyType::Bytes => KLISP_KEY_KIND_BYTES,
         KeyType::Opaque(_) => KLISP_KEY_KIND_OPAQUE,
         KeyType::ScriptOpaque { .. } => KLISP_KEY_KIND_SCRIPT_OPAQUE,
         KeyType::Enum { .. } => KLISP_KEY_KIND_ENUM,
@@ -218,6 +226,7 @@ fn kind_of(node: &TypeNode) -> klisp_type_kind {
         TypeNode::Pipe(_) => KLISP_TYPE_KIND_PIPE,
         TypeNode::Opaque(_) => KLISP_TYPE_KIND_OPAQUE,
         TypeNode::ScriptOpaque { .. } => KLISP_TYPE_KIND_SCRIPT_OPAQUE,
+        TypeNode::Bytes => KLISP_TYPE_KIND_BYTES,
     }
 }
 

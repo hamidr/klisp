@@ -70,6 +70,9 @@ pub const KLISP_VALUE_KIND_PIPE: klisp_value_kind = 14;
 /// (`klisp_value_get_opaque`).
 pub const KLISP_VALUE_KIND_OPAQUE: klisp_value_kind = 15;
 
+/// An immutable raw byte buffer (`klisp_value_get_bytes`).
+pub const KLISP_VALUE_KIND_BYTES: klisp_value_kind = 16;
+
 /// A value this header does not name, such as a function, which never
 /// crosses the C boundary in this version, or a variant from a newer klisp.
 /// Its value stays apart from the named kinds so new ones never collide.
@@ -178,6 +181,7 @@ fn kind_of(value: &Value) -> klisp_value_kind {
         Value::Float(_) => KLISP_VALUE_KIND_FLOAT,
         Value::Bool(_) => KLISP_VALUE_KIND_BOOL,
         Value::Text(_) => KLISP_VALUE_KIND_TEXT,
+        Value::Bytes(_) => KLISP_VALUE_KIND_BYTES,
         Value::Char(_) => KLISP_VALUE_KIND_CHAR,
         Value::Unit => KLISP_VALUE_KIND_UNIT,
         Value::List(_) => KLISP_VALUE_KIND_LIST,

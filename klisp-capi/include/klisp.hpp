@@ -104,6 +104,7 @@ enum class ValueKind : std::int32_t {
   Variant = KLISP_VALUE_KIND_VARIANT,
   Pipe = KLISP_VALUE_KIND_PIPE,
   Opaque = KLISP_VALUE_KIND_OPAQUE,
+  Bytes = KLISP_VALUE_KIND_BYTES,
   Unknown = KLISP_VALUE_KIND_UNKNOWN,
 };
 
@@ -127,6 +128,7 @@ enum class TypeKind : std::int32_t {
   Pipe = KLISP_TYPE_KIND_PIPE,
   Opaque = KLISP_TYPE_KIND_OPAQUE,
   ScriptOpaque = KLISP_TYPE_KIND_SCRIPT_OPAQUE,
+  Bytes = KLISP_TYPE_KIND_BYTES,
   Unknown = KLISP_TYPE_KIND_UNKNOWN,
 };
 
@@ -139,6 +141,7 @@ enum class KeyKind : std::int32_t {
   Opaque = KLISP_KEY_KIND_OPAQUE,
   ScriptOpaque = KLISP_KEY_KIND_SCRIPT_OPAQUE,
   Enum = KLISP_KEY_KIND_ENUM,
+  Bytes = KLISP_KEY_KIND_BYTES,
 };
 
 namespace detail {
@@ -721,6 +724,25 @@ class Value
     return variant_of(enum_name, tag, payload.raw());
   }
 
+  /// A borrowed view of a `ValueKind::Bytes` value's raw bytes, valid while
+  /// the `Value` lives.
+  struct BytesView {
+    const std::uint8_t *bytes;
+    std::size_t bytes_len;
+  };
+
+  /// An immutable raw byte buffer copying `bytes_len` bytes.
+  static result<Value> bytes(const std::uint8_t *data, std::size_t len) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_bytes(data, len, out, error);
+    });
+  }
+
+  /// An immutable raw byte buffer copying `data`.
+  static result<Value> bytes(const std::vector<std::uint8_t> &data) {
+    return bytes(data.empty() ? nullptr : data.data(), data.size());
+  }
+
   /// A borrowed view of a host opaque value's tag and bytes, valid while the
   /// `Value` lives.
   struct OpaqueView {
@@ -894,6 +916,18 @@ class Value
     });
   }
 
+  /// Reads the raw bytes of a `ValueKind::Bytes` value.
+  result<BytesView> as_bytes() const {
+    const std::uint8_t *data = nullptr;
+    std::size_t len = 0;
+    klisp_error *error = nullptr;
+    klisp_status status = klisp_value_get_bytes(raw(), &data, &len, &error);
+    if (status != KLISP_STATUS_OK) {
+      return detail::failure(status, error);
+    }
+    return BytesView{data, len};
+  }
+
   /// Builds a `(pipe T)` value wrapping `pipe`.
   static result<Value> pipe(const Pipe &pipe);
 
@@ -933,6 +967,7 @@ class Type
   static result<Type> floating() { return scalar(klisp_type_new_float); }
   static result<Type> boolean() { return scalar(klisp_type_new_bool); }
   static result<Type> text() { return scalar(klisp_type_new_text); }
+  static result<Type> bytes() { return scalar(klisp_type_new_bytes); }
   static result<Type> unit() { return scalar(klisp_type_new_unit); }
 
   /// `any`, for io command parameters only.

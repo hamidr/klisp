@@ -928,6 +928,11 @@ typedef int32_t klisp_value_kind;
 #define KLISP_TYPE_KIND_SCRIPT_OPAQUE 17
 
 /**
+ * `bytes`.
+ */
+#define KLISP_TYPE_KIND_BYTES 18
+
+/**
  * A type this header does not name, from a newer klisp. Its value stays
  * apart from the named kinds so new ones never collide.
  */
@@ -967,6 +972,11 @@ typedef int32_t klisp_value_kind;
  * Nominal enum keys (`klisp_type_get_key_type`).
  */
 #define KLISP_KEY_KIND_ENUM 6
+
+/**
+ * `bytes` keys.
+ */
+#define KLISP_KEY_KIND_BYTES 7
 
 /**
  * Not a value: `klisp_value_get_kind` returns it for a null handle.
@@ -1055,6 +1065,11 @@ typedef int32_t klisp_value_kind;
  * (`klisp_value_get_opaque`).
  */
 #define KLISP_VALUE_KIND_OPAQUE 15
+
+/**
+ * An immutable raw byte buffer (`klisp_value_get_bytes`).
+ */
+#define KLISP_VALUE_KIND_BYTES 16
 
 /**
  * A value this header does not name, such as a function, which never
@@ -4121,6 +4136,15 @@ klisp_status klisp_type_new_bool(klisp_type **out_type, klisp_error **out_error)
 klisp_status klisp_type_new_text(klisp_type **out_type, klisp_error **out_error);
 
 /**
+ * Builds `bytes`.
+ *
+ * # Safety
+ *
+ * `out_type` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_bytes(klisp_type **out_type, klisp_error **out_error);
+
+/**
  * Builds `unit`, the return type of a fire-and-forget command.
  *
  * # Safety
@@ -4750,6 +4774,22 @@ klisp_status klisp_value_get_opaque(const klisp_value *value,
                                     klisp_error **out_error);
 
 /**
+ * Writes the raw byte payload of a `KLISP_VALUE_KIND_BYTES` value to
+ * `*out_bytes` and `*out_bytes_len`. The view is borrowed from `value` and
+ * stays valid until that handle is freed. On failure every non-null output
+ * is cleared to `NULL` or `0`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_bytes`, `out_bytes_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_get_bytes(const klisp_value *value,
+                                   const uint8_t **out_bytes,
+                                   size_t *out_bytes_len,
+                                   klisp_error **out_error);
+
+/**
  * Writes a new handle to the pipe blueprint of a `KLISP_VALUE_KIND_PIPE`
  * value to `*out_pipe`; the caller frees it with `klisp_pipe_free` (`pipe`
  * feature).
@@ -4969,6 +5009,21 @@ klisp_status klisp_value_new_variant(const char *enum_name,
                                      const klisp_value *payload,
                                      klisp_value **out_value,
                                      klisp_error **out_error);
+
+/**
+ * Builds a `KLISP_VALUE_KIND_BYTES` value by copying `bytes_len` raw bytes
+ * from `bytes`. `bytes` may be null when `bytes_len` is 0. A null `bytes`
+ * with non-zero `bytes_len` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `bytes` is null or valid for reading `bytes_len` bytes. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_bytes(const uint8_t *bytes,
+                                   size_t bytes_len,
+                                   klisp_value **out_value,
+                                   klisp_error **out_error);
 
 /**
  * Builds a host-registered nominal bytes-backed opaque value with nominal

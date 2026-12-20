@@ -411,7 +411,7 @@ fn given_a_set_of_each_key_kind_when_built_then_its_key_kind_reads_back() {
 fn given_a_non_scalar_key_kind_when_a_map_or_set_is_built_then_it_is_refused() {
     let value = int();
     for key in [KLISP_KEY_KIND_INVALID, 4, -1] {
-        let expected = format!("key kind {key} is not KLISP_KEY_KIND_INT, _BOOL or _TEXT");
+        let expected = format!("key kind {key} is not KLISP_KEY_KIND_INT, _BOOL, _TEXT or _BYTES");
         let message = refused(Box::new(|out, err| unsafe {
             klisp_type_new_map(key, value.ptr(), out, err)
         }));

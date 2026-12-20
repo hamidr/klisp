@@ -70,6 +70,19 @@ pub unsafe extern "C" fn klisp_type_new_text(
     unsafe { type_status(out_type, out_error, || Ok(TypeNode::Text)) }
 }
 
+/// Builds `bytes`.
+///
+/// # Safety
+///
+/// `out_type` and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_bytes(
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { type_status(out_type, out_error, || Ok(TypeNode::Bytes)) }
+}
+
 /// Builds `unit`, the return type of a fire-and-forget command.
 ///
 /// # Safety

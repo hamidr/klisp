@@ -35,6 +35,15 @@ static void given_scalars_when_built_then_each_reads_back_its_kind_and_payload()
   Value letter = OK(Value::character("\xc3\xa9"));
   CHECK(letter.kind() == ValueKind::Char);
   CHECK(OK(letter.as_char()) == "\xc3\xa9");
+  std::vector<std::uint8_t> raw = {0x00, 0x01, 0x7f, 0xff};
+  Value blob = OK(Value::bytes(raw));
+  CHECK(blob.kind() == ValueKind::Bytes);
+  auto view = OK(blob.as_bytes());
+  CHECK(view.bytes_len == raw.size());
+  CHECK(view.bytes[0] == 0x00 && view.bytes[3] == 0xff);
+  Value empty_blob = OK(Value::bytes(nullptr, 0));
+  CHECK(empty_blob.kind() == ValueKind::Bytes);
+  CHECK(OK(empty_blob.as_bytes()).bytes_len == 0);
   CHECK(OK(Value::unit()).kind() == ValueKind::Unit);
   Value none = OK(Value::none());
   CHECK(none.kind() == ValueKind::Option);

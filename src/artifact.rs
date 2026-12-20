@@ -6828,8 +6828,8 @@ mod record_artifact_tests {
     }
 
     #[test]
-    fn given_bytes_values_and_keys_when_edn_journal_cache_and_artifact_round_tripped_then_preserved()
-    {
+    fn given_bytes_values_and_keys_when_edn_journal_cache_and_artifact_round_tripped_then_preserved(
+    ) {
         use crate::{
             declare_with, recompile_artifact, BoundaryType, ChainLimits, CommandSig, CommandType,
             CompiledFn, IoCache, Journal, Key, Limits, SourceLimits, StepResult, Value,
@@ -6846,7 +6846,10 @@ mod record_artifact_tests {
             Value::map([(k.clone(), raw.clone())]),
             Value::set([Key::Bytes(Arc::from([] as [u8; 0])), k]),
         ]);
-        assert_eq!(Value::from_edn_text(&container.to_edn_text()), Ok(container));
+        assert_eq!(
+            Value::from_edn_text(&container.to_edn_text()),
+            Ok(container)
+        );
 
         assert!(matches!(
             Value::from_edn_text("#klisp/bytes 123"),
