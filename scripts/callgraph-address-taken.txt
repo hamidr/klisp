@@ -175,6 +175,7 @@ address	<klisp::bytecode::PatRule as core::fmt::Debug>::fmt
 address	<klisp::contract::FailPolicy as core::fmt::Debug>::fmt
 address	<klisp::contract::IoPolicy as core::fmt::Debug>::fmt
 address	<klisp::eval::VM_SCRATCH::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::RefCell<klisp::eval::VmScratch>>>,)>>::call_once
+address	<klisp::io::CommandType as core::fmt::Debug>::fmt
 address	<klisp::io::CommandType as core::fmt::Display>::fmt
 address	<klisp::io::DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::io::CommandOrphans>>>,)>>::call_once
 address	<klisp::journal::JournalError as core::fmt::Display>::fmt
@@ -228,6 +229,8 @@ address	core::ptr::drop_glue::<core::option::Option<klisp::contract::ReturnConst
 address	core::ptr::drop_glue::<klisp::artifact::ArtifactError>
 address	core::ptr::drop_glue::<klisp::bytecode::PatRule>
 address	core::ptr::drop_glue::<klisp::contract::FailPolicy>
+address	core::ptr::drop_glue::<klisp::contract::IoPolicy>
+address	core::ptr::drop_glue::<klisp::io::CommandType>
 address	core::ptr::drop_glue::<klisp::signature::BoundaryType>
 address	core::ptr::drop_glue::<klisp_capi::guard::chain_quiet_hook::{closure#0}>
 address	core::ptr::drop_glue::<klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}>

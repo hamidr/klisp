@@ -1,7 +1,7 @@
 ---
 id: ADR-054
 title: Host-defined IO capability tags in effect rows, contracts, and C ABI
-status: implementing
+status: implemented
 date: 2026-12-20
 status_date: 2026-12-20
 summary: Add fail-closed host-defined IO capability tags across EffectRow, defsig, contracts, artifacts, and klisp-capi
@@ -200,5 +200,5 @@ backward compatible and introducing zero runtime or VM changes.
 - [x] G1 Lattice, inference, and HOF propagation: `cargo test` passes capability inference, ADR-045 specialization, and tagged+untagged fail-closed join (after: T2)
 - [x] G2 `defsig` and `SignatureContract`: `cargo test` and `klisp-spec` pass `! #{db/read}` subsumption, unknown-effect rejection, and `IoPolicy::AllowedCapabilities` allowlist enforcement (after: T2)
 - [x] G3 Artifacts: `cargo test` passes `:io-caps` round-trips, legacy `:io true` compatibility, and capability-drift detection (after: T3)
-- [ ] G4 C API and C++ parity: `cargo test --manifest-path klisp-capi/Cargo.toml` and C++ `ctest` pass capability registration and signature inspection (after: T4)
-- [ ] G5 Full gates: `scripts/gates.sh` passes with updated callgraph baseline (after: T4)
+- [x] G4 C API and C++ parity: `cargo test --manifest-path klisp-capi/Cargo.toml` and C++ `ctest` pass capability registration and signature inspection (after: T4)
+- [x] G5 Full gates: `scripts/gates.sh` passes with updated callgraph baseline (after: T4)
