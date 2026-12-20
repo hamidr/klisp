@@ -276,6 +276,7 @@ struct Checker<'a, 'b, 'g> {
     used_specialized_commands: BTreeSet<String>,
     pipe_sources: &'a [crate::io::CommandSig],
     pure_fns: &'a [crate::io::CommandSig],
+    known_io_caps: BTreeSet<String>,
     #[cfg(feature = "modules")]
     defs: BTreeMap<StrId, Scheme>,
     #[cfg(feature = "modules")]
@@ -595,6 +596,37 @@ fn check_contract_arity_inner(
     Ok(())
 }
 
+fn collect_known_io_caps(
+    commands: &[crate::io::CommandSig],
+    dialect_io_caps: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut known = dialect_io_caps.clone();
+    for cmd in commands {
+        for cap in &cmd.io_caps {
+            known.insert(cap.clone());
+        }
+    }
+    known
+}
+
+fn validate_known_sig_io_caps(
+    ir: &IrArena,
+    known_io_caps: &BTreeSet<String>,
+) -> Result<(), TypeError> {
+    for &(cap_id, cap_pos) in ir.sig_io_caps_all() {
+        let cap_name = ir.str(cap_id);
+        if !known_io_caps.contains(cap_name) {
+            return Err(TypeError {
+                msg: format!("unknown IO capability `{cap_name}` in effect row"),
+                pos: cap_pos,
+                def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn check_contract_io(
     arena: &TypeArena,
     effects: EffectRowId,
@@ -605,8 +637,12 @@ fn check_contract_io(
     let row = arena.effect_row(effects);
     match policy {
         crate::contract::IoPolicy::Allow => Ok(()),
-        crate::contract::IoPolicy::Forbid if row.io => {
-            let (msg, pos) = match &row.io_origin {
+        crate::contract::IoPolicy::Forbid if row.has_io() => {
+            let origin = row
+                .io_origin
+                .as_ref()
+                .or_else(|| row.io_cap_origins.values().next());
+            let (msg, pos) = match origin {
                 Some(origin) => (
                     format!("contract forbids `io` effect (via `{}`)", origin.call),
                     origin.pos,
@@ -620,7 +656,7 @@ fn check_contract_io(
                 kind: crate::diag::DiagnosticKind::Type,
             })
         }
-        crate::contract::IoPolicy::Require if !row.io => Err(TypeError {
+        crate::contract::IoPolicy::Require if !row.has_io() => Err(TypeError {
             msg: "contract requires `io` effect".to_string(),
             pos: body_pos,
             def_idx,
@@ -637,7 +673,7 @@ fn check_contract_io(
                     });
                 }
             }
-            if row.io {
+            if row.io_untagged {
                 let (msg, pos) = match &row.io_origin {
                     Some(origin) => (
                         format!(
@@ -657,6 +693,27 @@ fn check_contract_io(
                     def_idx,
                     kind: crate::diag::DiagnosticKind::Type,
                 });
+            }
+            for cap in &row.io_caps {
+                if !allowed.contains(cap) {
+                    let origin = row.io_cap_origins.get(cap).or(row.io_origin.as_ref());
+                    let (msg, pos) = match origin {
+                        Some(origin) => (
+                            format!(
+                                "contract forbids IO capability `{cap}` (via `{}`)",
+                                origin.call
+                            ),
+                            origin.pos,
+                        ),
+                        None => (format!("contract forbids IO capability `{cap}`"), body_pos),
+                    };
+                    return Err(TypeError {
+                        msg,
+                        pos,
+                        def_idx,
+                        kind: crate::diag::DiagnosticKind::Type,
+                    });
+                }
             }
             Ok(())
         }
@@ -801,6 +858,7 @@ pub(crate) fn check_lambda(
     pure_fns: &[crate::io::CommandSig],
 ) -> Result<Inferred, TypeError> {
     let mut none = crate::budget::CompileBudgetGuard::new(None);
+    let empty_caps = BTreeSet::new();
     check_lambda_with_limits(
         ir,
         aliases,
@@ -812,6 +870,7 @@ pub(crate) fn check_lambda(
         &[],
         pipe_sources,
         pure_fns,
+        &empty_caps,
         None,
     )
 }
@@ -828,11 +887,14 @@ pub(crate) fn check_lambda_with_limits(
     specialized_commands: &[crate::io::SpecializedCommand],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
+    dialect_io_caps: &BTreeSet<String>,
     contract: Option<&crate::contract::SignatureContract>,
 ) -> Result<Inferred, TypeError> {
     let lam = ir.lambda(root);
     let root_pos = lam.pos;
     validate_command_sigs(commands, pipe_sources, pure_fns, aliases, root_pos)?;
+    let known_io_caps = collect_known_io_caps(commands, dialect_io_caps);
+    validate_known_sig_io_caps(aliases.ir(), &known_io_caps)?;
     if let Some(contract) = contract {
         check_contract_arity(contract, lam.params_len as usize, root_pos)?;
     }
@@ -848,6 +910,7 @@ pub(crate) fn check_lambda_with_limits(
         used_specialized_commands: BTreeSet::new(),
         pipe_sources,
         pure_fns,
+        known_io_caps,
         #[cfg(feature = "modules")]
         defs: BTreeMap::new(),
         #[cfg(feature = "modules")]
@@ -950,6 +1013,7 @@ pub(crate) fn check_module_defs_with_limits(
     specialized_commands: &[crate::io::SpecializedCommand],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
+    dialect_io_caps: &BTreeSet<String>,
     target_contract: Option<(&str, &crate::contract::SignatureContract)>,
 ) -> Result<ModuleInferred, TypeError> {
     validate_command_sigs(
@@ -960,6 +1024,8 @@ pub(crate) fn check_module_defs_with_limits(
         defs.first()
             .map_or(Pos::default(), |(_, l)| ir.lambda(*l).pos),
     )?;
+    let known_io_caps = collect_known_io_caps(commands, dialect_io_caps);
+    validate_known_sig_io_caps(aliases.ir(), &known_io_caps)?;
     let target_def = target_contract.and_then(|(target_name, contract)| {
         defs.iter()
             .position(|(name, _)| name.as_ref() == target_name)
@@ -991,6 +1057,7 @@ pub(crate) fn check_module_defs_with_limits(
         used_specialized_commands: BTreeSet::new(),
         pipe_sources,
         pure_fns,
+        known_io_caps,
         defs: BTreeMap::new(),
         def_sources,
         private_defs,
@@ -1025,6 +1092,7 @@ pub(crate) fn check_module_defs_with_limits(
                 &mut c.infer,
                 defsig,
                 &mut c.closed_alias_memo,
+                &c.known_io_caps,
                 c.budget.as_deref_mut().expect("module budget"),
             )
             .map_err(|d| TypeError {
@@ -1071,6 +1139,7 @@ pub(crate) fn check_module_defs_with_limits(
                     &mut c.infer,
                     defsig,
                     &mut c.closed_alias_memo,
+                    &c.known_io_caps,
                     c.budget.as_deref_mut().expect("module budget"),
                 )
                 .map_err(|d| TypeError {
@@ -1808,7 +1877,7 @@ impl Checker<'_, '_, '_> {
             }
             let resolved_id = self.infer.resolve_effect_row_id(eff);
             let row = self.infer.arena.effect_row(resolved_id);
-            if row.io || !row.fails.is_empty() {
+            if row.has_io() || !row.fails.is_empty() {
                 lambdas.insert(id);
             }
         }
@@ -2279,6 +2348,7 @@ impl Checker<'_, '_, '_> {
             &mut self.infer,
             hint,
             &mut self.closed_alias_memo,
+            &self.known_io_caps,
             skolems,
             rigid_effs,
             budget,
@@ -2786,8 +2856,10 @@ impl Checker<'_, '_, '_> {
                 }
             }
             let remaining_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
-                io: state.expr_eff.io,
+                io_untagged: state.expr_eff.io_untagged,
+                io_caps: state.expr_eff.io_caps,
                 io_origin: state.expr_eff.io_origin,
+                io_cap_origins: state.expr_eff.io_cap_origins,
                 fails: remaining_fails,
                 tail: state.expr_eff.tail,
                 tail_origin: state.expr_eff.tail_origin,
@@ -3478,7 +3550,7 @@ impl Checker<'_, '_, '_> {
                             if matching_fails.len() == 1 {
                                 self.expect(matching_fails[0], pat_ty, pat_pos)?;
                                 resolved_pat_ty = self.infer.resolve_id(pat_ty);
-                            } else if state.expr_eff.io
+                            } else if state.expr_eff.has_io()
                                 && state.expr_eff.fails.is_empty()
                                 && matches!(self.ir.pat(pat), PatNode::Var(_, _))
                                 && matches!(
@@ -3492,7 +3564,7 @@ impl Checker<'_, '_, '_> {
                         }
                         let has_possible_fail = !state.expr_eff.fails.is_empty()
                             || state.expr_eff.tail.is_some()
-                            || state.expr_eff.io;
+                            || state.expr_eff.has_io();
                         if matches!(self.ir.pat(pat), PatNode::Var(_, _))
                             && matches!(self.infer.arena.node(resolved_pat_ty), TypeNode::Var(_))
                             && has_possible_fail
@@ -4180,10 +4252,13 @@ impl Checker<'_, '_, '_> {
             let eff = self
                 .infer
                 .arena
-                .intern_effect_row(ArenaEffectRow::io(Some(EffectOrigin {
-                    call: self.ir.str_arc(name),
-                    pos,
-                })));
+                .intern_effect_row(ArenaEffectRow::from_command_io_caps(
+                    &cmd.io_caps,
+                    Some(EffectOrigin {
+                        call: self.ir.str_arc(name),
+                        pos,
+                    }),
+                ));
             return Ok(self.infer.arena.intern_fn(&params, ret, eff));
         }
         if self.specialized_commands.iter().any(|c| c.name == name_str) {
@@ -4683,11 +4758,13 @@ impl Checker<'_, '_, '_> {
                     .arena
                     .intern_effect_row(ArenaEffectRow::open(tail));
                 let term_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
-                    io: true,
+                    io_untagged: true,
+                    io_caps: BTreeSet::new(),
                     io_origin: Some(EffectOrigin {
                         call: Arc::from("pipe/fold"),
                         pos,
                     }),
+                    io_cap_origins: BTreeMap::new(),
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
@@ -4704,11 +4781,13 @@ impl Checker<'_, '_, '_> {
                     .arena
                     .intern_effect_row(ArenaEffectRow::open(tail));
                 let term_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
-                    io: true,
+                    io_untagged: true,
+                    io_caps: BTreeSet::new(),
                     io_origin: Some(EffectOrigin {
                         call: Arc::from("pipe/collect"),
                         pos,
                     }),
+                    io_cap_origins: BTreeMap::new(),
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
@@ -4725,11 +4804,13 @@ impl Checker<'_, '_, '_> {
                     .arena
                     .intern_effect_row(ArenaEffectRow::open(tail));
                 let term_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
-                    io: true,
+                    io_untagged: true,
+                    io_caps: BTreeSet::new(),
                     io_origin: Some(EffectOrigin {
                         call: Arc::from("pipe/first"),
                         pos,
                     }),
+                    io_cap_origins: BTreeMap::new(),
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
@@ -4746,11 +4827,13 @@ impl Checker<'_, '_, '_> {
                     .arena
                     .intern_effect_row(ArenaEffectRow::open(tail));
                 let term_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
-                    io: true,
+                    io_untagged: true,
+                    io_caps: BTreeSet::new(),
                     io_origin: Some(EffectOrigin {
                         call: Arc::from("pipe/count"),
                         pos,
                     }),
+                    io_cap_origins: BTreeMap::new(),
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
@@ -4766,11 +4849,13 @@ impl Checker<'_, '_, '_> {
                     .arena
                     .intern_effect_row(ArenaEffectRow::open(tail));
                 let term_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
-                    io: true,
+                    io_untagged: true,
+                    io_caps: BTreeSet::new(),
                     io_origin: Some(EffectOrigin {
                         call: Arc::from("pipe/for-each"),
                         pos,
                     }),
+                    io_cap_origins: BTreeMap::new(),
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
@@ -4898,10 +4983,13 @@ impl Checker<'_, '_, '_> {
             let eff = self
                 .infer
                 .arena
-                .intern_effect_row(ArenaEffectRow::io(Some(EffectOrigin {
-                    call: Arc::from(spec.name.as_str()),
-                    pos,
-                })));
+                .intern_effect_row(ArenaEffectRow::from_command_io_caps(
+                    &sig.io_caps,
+                    Some(EffectOrigin {
+                        call: Arc::from(spec.name.as_str()),
+                        pos,
+                    }),
+                ));
             let fn_ty = self.infer.arena.intern_fn(&params, ret, eff);
             stack.push(ExprFrame::CallFinish(CallFinishKind::Specialized {
                 fn_ty,
@@ -5362,6 +5450,7 @@ mod tests {
             used_specialized_commands: BTreeSet::new(),
             pipe_sources: &[],
             pure_fns: &[],
+            known_io_caps: BTreeSet::new(),
             #[cfg(feature = "modules")]
             defs: BTreeMap::new(),
             #[cfg(feature = "modules")]

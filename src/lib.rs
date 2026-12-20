@@ -975,6 +975,7 @@ fn compile_core_with_budget(
         &dialect.specialized_commands,
         &dialect.pipe_sources,
         &dialect.pure_fns,
+        &dialect.io_capabilities,
         resolved_contract.as_deref(),
     )
     .map_err(|e| Diagnostic::new(e.msg, e.pos).with_kind(e.kind))?;

@@ -96,6 +96,17 @@ pub(super) fn validate_command_sigs(
                 kind: crate::diag::DiagnosticKind::Type,
             });
         }
+        if !sig.io_caps.is_empty() {
+            return Err(TypeError {
+                msg: format!(
+                    "pipe source `{}` cannot declare IO capabilities (pipe sources are pure at call time)",
+                    sig.name
+                ),
+                pos,
+                def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
+            });
+        }
     }
     let mut seen_pure: BTreeSet<&str> = BTreeSet::new();
     for sig in pure_fns {
@@ -105,6 +116,17 @@ pub(super) fn validate_command_sigs(
         {
             return Err(TypeError {
                 msg,
+                pos,
+                def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
+            });
+        }
+        if !sig.io_caps.is_empty() {
+            return Err(TypeError {
+                msg: format!(
+                    "pure host function `{}` cannot declare IO capabilities",
+                    sig.name
+                ),
                 pos,
                 def_idx: None,
                 kind: crate::diag::DiagnosticKind::Type,

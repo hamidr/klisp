@@ -1,6 +1,9 @@
+#[cfg(feature = "modules")]
+use crate::declare_module;
 use crate::{
     declare_with, BoundaryType, CommandSig, CommandType, DiagnosticKind, Dialect, EffectPolicy,
-    Effects, IoPolicy, SignatureContract,
+    Effects, HostCallContext, HostPureError, HostPureFn, IoPolicy, LiteralArg, SignatureContract,
+    Value,
 };
 use std::collections::BTreeSet;
 
@@ -229,5 +232,426 @@ fn given_contract_with_allowed_capabilities_when_declaring_pure_or_untagged_io_o
     assert!(
         bad_err.message.contains("invalid IO capability"),
         "unexpected error: {bad_err:?}"
+    );
+}
+
+fn db_dialect() -> Dialect {
+    Dialect::new()
+        .command(
+            CommandSig::new(
+                "db/get",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            )
+            .with_io_capability("db/read"),
+        )
+        .command(
+            CommandSig::new(
+                "db/put",
+                vec![
+                    CommandType::Scalar(BoundaryType::Int),
+                    CommandType::Scalar(BoundaryType::Int),
+                ],
+                CommandType::unit(),
+            )
+            .with_io_capability("db/write"),
+        )
+        .command(
+            CommandSig::new(
+                "db/audit-get",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            )
+            .with_io_capabilities(["db/read", "audit"]),
+        )
+        .command(CommandSig::new(
+            "raw/io",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+        .pipe_source(CommandSig::new(
+            "rows/all",
+            vec![],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+}
+
+fn caps(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn given_tagged_and_untagged_commands_when_called_directly_then_infers_io_caps_and_io_untagged() {
+    let dialect = db_dialect();
+
+    let read_fn = declare_with(&dialect, "read_one", "(fn [id] (db/get id))").unwrap();
+    let eff = &read_fn.signature().effects;
+    assert!(eff.io);
+    assert!(!eff.io_untagged);
+    assert_eq!(eff.io_caps, caps(&["db/read"]));
+    assert_eq!(eff.to_string(), "! {db/read}");
+
+    let multi_fn = declare_with(&dialect, "audit_read", "(fn [id] (db/audit-get id))").unwrap();
+    let eff = &multi_fn.signature().effects;
+    assert!(eff.io);
+    assert!(!eff.io_untagged);
+    assert_eq!(eff.io_caps, caps(&["audit", "db/read"]));
+    assert_eq!(eff.to_string(), "! {audit, db/read}");
+
+    let raw_fn = declare_with(&dialect, "raw_call", "(fn [id] (raw/io id))").unwrap();
+    let eff = &raw_fn.signature().effects;
+    assert!(eff.io);
+    assert!(eff.io_untagged);
+    assert!(eff.io_caps.is_empty());
+    assert_eq!(eff.to_string(), "! {io}");
+}
+
+#[test]
+fn given_branches_and_tagged_plus_untagged_when_joined_then_preserves_fail_closed_lattice() {
+    let dialect = db_dialect();
+
+    let branch_fn = declare_with(
+        &dialect,
+        "branch_rw",
+        "(fn [flag id] (if flag (db/get id) (let [_ (db/put id 1)] id)))",
+    )
+    .unwrap();
+    let eff = &branch_fn.signature().effects;
+    assert!(eff.io);
+    assert!(!eff.io_untagged);
+    assert_eq!(eff.io_caps, caps(&["db/read", "db/write"]));
+
+    let pure_and_read = declare_with(
+        &dialect,
+        "maybe_read",
+        "(fn [flag id] (if flag (db/get id) id))",
+    )
+    .unwrap();
+    let eff = &pure_and_read.signature().effects;
+    assert!(eff.io);
+    assert!(!eff.io_untagged);
+    assert_eq!(eff.io_caps, caps(&["db/read"]));
+
+    let mixed_seq = declare_with(
+        &dialect,
+        "mixed_seq",
+        "(fn [id] (+ (db/get id) (raw/io id)))",
+    )
+    .unwrap();
+    let eff = &mixed_seq.signature().effects;
+    assert!(eff.io);
+    assert!(eff.io_untagged);
+    assert_eq!(eff.io_caps, caps(&["db/read"]));
+    assert_eq!(eff.to_string(), "! {io, db/read}");
+
+    let mixed_branch = declare_with(
+        &dialect,
+        "mixed_branch",
+        "(fn [flag id] (if flag (db/get id) (raw/io id)))",
+    )
+    .unwrap();
+    let eff = &mixed_branch.signature().effects;
+    assert!(eff.io);
+    assert!(eff.io_untagged);
+    assert_eq!(eff.io_caps, caps(&["db/read"]));
+
+    let pipe_and_read = declare_with(
+        &dialect,
+        "pipe_read",
+        "(fn [] (pipe/collect (pipe/map (rows/all) (fn [x] (db/get x)))))",
+    )
+    .unwrap();
+    let eff = &pipe_and_read.signature().effects;
+    assert!(eff.io);
+    assert!(eff.io_untagged);
+    assert_eq!(eff.io_caps, caps(&["db/read"]));
+}
+
+#[test]
+fn given_row_polymorphic_hofs_when_callback_has_io_caps_then_propagates_through_tail() {
+    let dialect = db_dialect();
+
+    let mapped = declare_with(
+        &dialect,
+        "map_reads",
+        "(fn [ids] (map (fn [id] (db/get id)) ids))",
+    )
+    .unwrap();
+    let eff = &mapped.signature().effects;
+    assert!(eff.io);
+    assert!(!eff.io_untagged);
+    assert_eq!(eff.io_caps, caps(&["db/read"]));
+
+    let filtered = declare_with(
+        &dialect,
+        "filter_reads",
+        "(fn [ids] (filter (fn [id] (> (db/get id) 0)) ids))",
+    )
+    .unwrap();
+    let eff = &filtered.signature().effects;
+    assert!(eff.io);
+    assert!(!eff.io_untagged);
+    assert_eq!(eff.io_caps, caps(&["db/read"]));
+}
+
+#[test]
+fn given_adr_045_specialized_command_when_resolved_per_call_site_then_infers_distinct_io_caps() {
+    let dialect = Dialect::new()
+        .io_capability("db/read")
+        .io_capability("db/write")
+        .specialized_command("db/query", |call| {
+            let Some(LiteralArg::Text(sql)) = call.literal_args.first() else {
+                return Err("db/query requires a literal SQL string".to_string());
+            };
+            let cap = if sql.trim_start().starts_with("SELECT") {
+                "db/read"
+            } else {
+                "db/write"
+            };
+            Ok(CommandSig::new(
+                "db/query",
+                vec![CommandType::Scalar(BoundaryType::Text)],
+                CommandType::Scalar(BoundaryType::Int),
+            )
+            .with_io_capability(cap))
+        });
+
+    let select_fn = declare_with(&dialect, "q_read", r#"(fn [] (db/query "SELECT 1"))"#).unwrap();
+    assert!(!select_fn.signature().effects.io_untagged);
+    assert_eq!(select_fn.signature().effects.io_caps, caps(&["db/read"]));
+
+    let delete_fn =
+        declare_with(&dialect, "q_write", r#"(fn [] (db/query "DELETE FROM t"))"#).unwrap();
+    assert!(!delete_fn.signature().effects.io_untagged);
+    assert_eq!(delete_fn.signature().effects.io_caps, caps(&["db/write"]));
+
+    let both_fn = declare_with(
+        &dialect,
+        "q_both",
+        r#"(fn [] (+ (db/query "SELECT 1") (db/query "DELETE FROM t")))"#,
+    )
+    .unwrap();
+    assert!(!both_fn.signature().effects.io_untagged);
+    assert_eq!(
+        both_fn.signature().effects.io_caps,
+        caps(&["db/read", "db/write"])
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_defsig_with_io_caps_when_checking_module_then_enforces_subsumption_and_hof_polymorphism() {
+    let dialect = db_dialect();
+
+    let ok_src = r#"
+(defsig apply-twice [(fn [int] int ! e) int] -> int ! e)
+(def apply-twice (fn [f x] (f (f x))))
+
+(defsig pure-as-read [int] -> int ! #{db/read})
+(def pure-as-read (fn [x] (+ x 1)))
+
+(defsig read-only [int] -> int ! #{db/read})
+(def read-only (fn [x] (apply-twice (fn [y] (db/get y)) x)))
+
+(defsig read-write-fail [int] -> int ! #{db/read db/write (fail text)})
+(def read-write-fail (fn [x]
+  (let [v (db/get x)
+        _ (db/put x v)]
+    (if (= v 0) (fail "zero") v))))
+
+(defsig any-io-from-read [int] -> int ! #{io})
+(def any-io-from-read (fn [x] (db/get x)))
+
+(defsig any-io-from-raw [int] -> int ! #{io})
+(def any-io-from-raw (fn [x] (raw/io x)))
+"#;
+    let module = declare_module(&dialect, "m", ok_src).unwrap();
+    let ro_sig = module.get("read-only").unwrap().signature();
+    assert!(ro_sig.effects.io);
+    assert!(!ro_sig.effects.io_untagged);
+    assert_eq!(ro_sig.effects.io_caps, caps(&["db/read"]));
+
+    let any_sig = module.get("any-io-from-read").unwrap().signature();
+    assert!(any_sig.effects.io);
+    assert!(any_sig.effects.io_untagged);
+    assert!(any_sig.effects.io_caps.is_empty());
+
+    let reject_write = r#"
+(defsig read-only [int] -> unit ! #{db/read})
+(def read-only (fn [x] (db/put x 1)))
+"#;
+    let err = declare_module(&dialect, "m", reject_write).unwrap_err();
+    assert!(
+        err.message.contains("db/write"),
+        "expected db/write rejection, got: {err:?}"
+    );
+
+    let reject_untagged = r#"
+(defsig read-only [int] -> int ! #{db/read})
+(def read-only (fn [x] (raw/io x)))
+"#;
+    let err = declare_module(&dialect, "m", reject_untagged).unwrap_err();
+    assert!(
+        err.message.contains("io"),
+        "expected untagged io rejection, got: {err:?}"
+    );
+
+    let reject_mixed_untagged = r#"
+(defsig read-only [int] -> int ! #{db/read})
+(def read-only (fn [x] (+ (db/get x) (raw/io x))))
+"#;
+    let err = declare_module(&dialect, "m", reject_mixed_untagged).unwrap_err();
+    assert!(
+        err.message.contains("io"),
+        "expected untagged io rejection on mixed call, got: {err:?}"
+    );
+
+    let reject_pure_calling_cap = r#"
+(defsig pure-fn [int] -> int)
+(def pure-fn (fn [x] (db/get x)))
+"#;
+    let err = declare_module(&dialect, "m", reject_pure_calling_cap).unwrap_err();
+    assert!(
+        err.message.contains("db/read"),
+        "expected db/read rejection on pure defsig, got: {err:?}"
+    );
+
+    let reject_dup = r#"
+(defsig dup-cap [int] -> int ! #{db/read db/read})
+(def dup-cap (fn [x] (db/get x)))
+"#;
+    let err = declare_module(&dialect, "m", reject_dup).unwrap_err();
+    assert!(
+        err.message.contains("duplicate"),
+        "expected duplicate capability error, got: {err:?}"
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_unknown_io_capability_in_defsig_or_inline_hint_then_rejected_at_declare_time() {
+    let dialect = db_dialect();
+
+    let typo_defsig = r#"
+(defsig read-typo [int] -> int ! #{db/raed})
+(def read-typo (fn [x] x))
+"#;
+    let err = declare_module(&dialect, "m", typo_defsig).unwrap_err();
+    assert!(
+        err.message.contains("db/raed") && err.message.contains("unknown"),
+        "expected unknown capability diagnostic, got: {err:?}"
+    );
+
+    let typo_inline = "(fn [^(fn [int] int ! #{db/raed}) f ^int x] (f x))";
+    let err = declare_with(&dialect, "inline_typo", typo_inline).unwrap_err();
+    assert!(
+        err.message.contains("db/raed") && err.message.contains("unknown"),
+        "expected unknown capability diagnostic on inline hint, got: {err:?}"
+    );
+
+    let dialect_registered =
+        Dialect::new()
+            .io_capability("db/read")
+            .specialized_command("db/query", |_call| {
+                Ok(CommandSig::new(
+                    "db/query",
+                    vec![CommandType::Scalar(BoundaryType::Text)],
+                    CommandType::Scalar(BoundaryType::Int),
+                )
+                .with_io_capability("db/read"))
+            });
+    let ok_src = r#"
+(defsig q [text] -> int ! #{db/read})
+(def q (fn [s] (db/query "SELECT 1")))
+"#;
+    assert!(declare_module(&dialect_registered, "m", ok_src).is_ok());
+}
+
+#[test]
+fn given_contract_allowed_capabilities_when_declaring_tagged_and_untagged_fns_then_enforces_allowlist(
+) {
+    let contract = SignatureContract::new()
+        .with_effects(EffectPolicy::new().with_io(IoPolicy::allowed_capabilities(["db/read"])));
+    let dialect = db_dialect().with_contract(contract);
+
+    let ok_read = declare_with(&dialect, "ok_read", "(fn [id] (db/get id))").unwrap();
+    assert_eq!(ok_read.signature().effects.io_caps, caps(&["db/read"]));
+
+    let ok_map = declare_with(
+        &dialect,
+        "ok_map",
+        "(fn [ids] (map (fn [id] (db/get id)) ids))",
+    )
+    .unwrap();
+    assert_eq!(ok_map.signature().effects.io_caps, caps(&["db/read"]));
+
+    let err_write = declare_with(&dialect, "bad_write", "(fn [id] (db/put id 1))").unwrap_err();
+    assert_eq!(err_write.kind, DiagnosticKind::Contract);
+    assert!(
+        err_write.message.contains("db/write"),
+        "unexpected error: {err_write:?}"
+    );
+
+    let err_both = declare_with(
+        &dialect,
+        "bad_both",
+        "(fn [id] (let [v (db/get id) _ (db/put id v)] v))",
+    )
+    .unwrap_err();
+    assert_eq!(err_both.kind, DiagnosticKind::Contract);
+    assert!(
+        err_both.message.contains("db/write"),
+        "unexpected error: {err_both:?}"
+    );
+
+    let err_mixed = declare_with(
+        &dialect,
+        "bad_mixed",
+        "(fn [id] (+ (db/get id) (raw/io id)))",
+    )
+    .unwrap_err();
+    assert_eq!(err_mixed.kind, DiagnosticKind::Contract);
+    assert!(
+        err_mixed.message.contains("untagged"),
+        "unexpected error: {err_mixed:?}"
+    );
+
+    let err_pipe =
+        declare_with(&dialect, "bad_pipe", "(fn [] (pipe/collect (rows/all)))").unwrap_err();
+    assert_eq!(err_pipe.kind, DiagnosticKind::Contract);
+}
+
+struct DummyPure;
+impl HostPureFn for DummyPure {
+    fn call(
+        &self,
+        _args: &[Value],
+        _ctx: &mut HostCallContext<'_>,
+    ) -> Result<Value, HostPureError> {
+        Ok(Value::Int(0))
+    }
+}
+
+#[test]
+fn given_pipe_source_or_pure_fn_with_io_caps_when_declaring_then_rejected() {
+    let pipe_dialect = Dialect::new().pipe_source(
+        CommandSig::new("rows/all", vec![], CommandType::Scalar(BoundaryType::Int))
+            .with_io_capability("db/read"),
+    );
+    let err = declare_with(&pipe_dialect, "f", "(fn [x] (+ x 1))").unwrap_err();
+    assert!(
+        err.message.contains("pipe source") && err.message.contains("IO capabilities"),
+        "unexpected error: {err:?}"
+    );
+
+    let pure_dialect = Dialect::new().pure_fn(
+        CommandSig::new("host/zero", vec![], CommandType::Scalar(BoundaryType::Int))
+            .with_io_capability("db/read"),
+        DummyPure,
+    );
+    let err = declare_with(&pure_dialect, "f", "(fn [x] (+ x 1))").unwrap_err();
+    assert!(
+        err.message.contains("pure host function") && err.message.contains("IO capabilities"),
+        "unexpected error: {err:?}"
     );
 }

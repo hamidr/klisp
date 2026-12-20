@@ -108,14 +108,13 @@ fn given_arena_effect_row_and_fresh_id_when_rendered_and_unified_then_matches_ow
     assert_eq!(inf.resolve_id(fresh), TypeId::TEXT);
 
     let eff = inf.arena.intern_effect_row(ArenaEffectRow {
-        io: true,
-        io_origin: None,
+        io_untagged: true,
         fails: vec![ArenaFailEffect {
             ty: TypeId::TEXT,
             origin: None,
         }],
         tail: Some(0),
-        tail_origin: None,
+        ..ArenaEffectRow::default()
     });
     assert_eq!(inf.arena.render_effect_row(eff), "! {io, fail text | e}");
     assert_eq!(inf.arena.render_effect_row(EffectRowId::PURE), "");
@@ -191,14 +190,11 @@ fn given_100k_deep_effect_fn_chain_when_rendered_on_256k_stack_then_no_overflow(
         let mut cur = TypeId::INT;
         for _ in 0..50_000 {
             let eff = arena.intern_effect_row(ArenaEffectRow {
-                io: false,
-                io_origin: None,
                 fails: vec![ArenaFailEffect {
                     ty: cur,
                     origin: None,
                 }],
-                tail: None,
-                tail_origin: None,
+                ..ArenaEffectRow::default()
             });
             cur = arena.intern_fn(&[], TypeId::UNIT, eff);
         }
@@ -249,7 +245,7 @@ fn given_every_type_and_effect_variant_when_roundtripped_and_operated_on_then_ar
         pos: Pos { line: 3, col: 7 },
     });
     let eff = EffectRow {
-        io: true,
+        io_untagged: true,
         io_origin: origin.clone(),
         fails: vec![FailEffect {
             ty: Type::Text,
@@ -257,6 +253,7 @@ fn given_every_type_and_effect_variant_when_roundtripped_and_operated_on_then_ar
         }],
         tail: Some(e_tail),
         tail_origin: origin,
+        ..EffectRow::default()
     };
 
     let mut rec_fields = BTreeMap::new();
@@ -330,14 +327,13 @@ fn given_pipe_type_when_interned_unified_and_rendered_then_matches_owned_behavio
     let v = inf.fresh_var();
     let e = inf.fresh_effect_var();
     let eff = EffectRow {
-        io: true,
-        io_origin: None,
+        io_untagged: true,
         fails: vec![FailEffect {
             ty: Type::Var(v),
             origin: None,
         }],
         tail: Some(e),
-        tail_origin: None,
+        ..EffectRow::default()
     };
     let pipe = Type::Pipe(Box::new(Type::Var(v)), Box::new(eff));
     let id = inf.arena.intern_type(&pipe);

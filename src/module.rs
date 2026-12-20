@@ -1522,6 +1522,7 @@ fn compile_collected(
         &dialect.specialized_commands,
         &dialect.pipe_sources,
         &dialect.pure_fns,
+        &dialect.io_capabilities,
         target_contract,
     )
     .map_err(|e| {

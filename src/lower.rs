@@ -404,7 +404,8 @@ enum HintTask<'a> {
         has_eff: bool,
     },
     BuildEffectRow {
-        io: bool,
+        io_untagged: bool,
+        io_caps: Vec<(StrId, Pos)>,
         fails_len: usize,
         tail: Option<StrId>,
     },
@@ -626,7 +627,9 @@ fn run_hint_tasks<'a>(
                     let tail = parse_effect_var(name, node.pos, mode)?;
                     let tail_id = ir.intern_arc_str(tail);
                     let eff_id = ir.push_sig_effect(SigEffectRowNode {
-                        io: false,
+                        io_untagged: false,
+                        io_caps_start: 0,
+                        io_caps_len: 0,
                         fails_start: 0,
                         fails_len: 0,
                         tail: Some(tail_id),
@@ -634,7 +637,8 @@ fn run_hint_tasks<'a>(
                     eff_vals.push(eff_id);
                 }
                 SyntaxKind::Set(elems) => {
-                    let mut io = false;
+                    let mut io_untagged = false;
+                    let mut io_caps: Vec<(StrId, Pos)> = Vec::new();
                     let mut tail: Option<StrId> = None;
                     let mut fail_nodes: Vec<(Pos, &'a Syntax)> = Vec::new();
                     let mut i = 0;
@@ -660,25 +664,47 @@ fn run_hint_tasks<'a>(
                         }
                         match &elem.kind {
                             SyntaxKind::Symbol(s) if s.as_ref() == "io" => {
-                                if io {
+                                if io_untagged {
                                     return Err(Diagnostic::new(
                                         "duplicate `io` effect in effect row",
                                         elem.pos,
                                     ));
                                 }
-                                io = true;
+                                io_untagged = true;
+                            }
+                            SyntaxKind::Symbol(s) if s.as_ref() == "fail" => {
+                                return Err(Diagnostic::new(
+                                    "expected `(fail T)`, not bare `fail`, in effect row",
+                                    elem.pos,
+                                ));
+                            }
+                            SyntaxKind::Symbol(s) => {
+                                if !crate::io::is_valid_io_capability_name(s) {
+                                    return Err(Diagnostic::new(
+                                        format!("invalid IO capability `{s}` in effect row"),
+                                        elem.pos,
+                                    ));
+                                }
+                                let cap_id = ir.intern_arc_str(Arc::clone(s));
+                                if io_caps.iter().any(|&(id, _)| id == cap_id) {
+                                    return Err(Diagnostic::new(
+                                        format!("duplicate `{s}` effect in effect row"),
+                                        elem.pos,
+                                    ));
+                                }
+                                io_caps.push((cap_id, elem.pos));
                             }
                             SyntaxKind::List(list_elems) => {
                                 let [head, ty_node] = list_elems.as_slice() else {
                                     return Err(Diagnostic::new(
-                                        "effect item must be `io` or `(fail T)`",
+                                        "effect item must be `io`, an IO capability, or `(fail T)`",
                                         elem.pos,
                                     ));
                                 };
                                 if !matches!(&head.kind, SyntaxKind::Symbol(s) if s.as_ref() == "fail")
                                 {
                                     return Err(Diagnostic::new(
-                                        "effect item must be `io` or `(fail T)`",
+                                        "effect item must be `io`, an IO capability, or `(fail T)`",
                                         head.pos,
                                     ));
                                 }
@@ -686,7 +712,7 @@ fn run_hint_tasks<'a>(
                             }
                             _ => {
                                 return Err(Diagnostic::new(
-                                    "expected `io`, `(fail T)`, or `| e` in effect row",
+                                    "expected `io`, an IO capability, `(fail T)`, or `| e` in effect row",
                                     elem.pos,
                                 ));
                             }
@@ -695,7 +721,8 @@ fn run_hint_tasks<'a>(
                     }
                     fail_sets.push(Vec::new());
                     stack.push(HintTask::BuildEffectRow {
-                        io,
+                        io_untagged,
+                        io_caps,
                         fails_len: fail_nodes.len(),
                         tail,
                     });
@@ -873,7 +900,9 @@ fn run_hint_tasks<'a>(
                     eff_vals.pop().expect("fn hint eff")
                 } else {
                     ir.push_sig_effect(SigEffectRowNode {
-                        io: false,
+                        io_untagged: false,
+                        io_caps_start: 0,
+                        io_caps_len: 0,
                         fails_start: 0,
                         fails_len: 0,
                         tail: None,
@@ -894,7 +923,8 @@ fn run_hint_tasks<'a>(
                 ));
             }
             HintTask::BuildEffectRow {
-                io,
+                io_untagged,
+                mut io_caps,
                 fails_len,
                 tail,
             } => {
@@ -902,8 +932,14 @@ fn run_hint_tasks<'a>(
                 let start = vals.len() - fails_len;
                 let fails: Vec<HintId> = vals.drain(start..).collect();
                 let (fs, fl) = ir.push_hint_slice(&fails);
+                if io_caps.len() > 1 {
+                    crate::ir::heapsort_by(&mut io_caps, |a, b| ir.str(a.0).cmp(ir.str(b.0)));
+                }
+                let (cs, cl) = ir.push_sig_io_cap_slice(&io_caps);
                 let eff_id = ir.push_sig_effect(SigEffectRowNode {
-                    io,
+                    io_untagged,
+                    io_caps_start: cs,
+                    io_caps_len: cl,
                     fails_start: fs,
                     fails_len: fl,
                     tail,
@@ -1927,8 +1963,16 @@ fn copy_hint_between_arenas(src: &IrArena, root: HintId, dst: &mut IrArena) -> H
                         let fails: Vec<HintId> = vals.drain(fail_start..).collect();
                         let (fs, fl) = dst.push_hint_slice(&fails);
                         let tail = eff_node.tail.map(|t| dst.intern_arc_str(src.str_arc(t)));
+                        let copied_caps: Vec<(StrId, Pos)> = src
+                            .sig_io_cap_slice(eff_node.io_caps_start, eff_node.io_caps_len)
+                            .iter()
+                            .map(|&(cap, pos)| (dst.intern_arc_str(src.str_arc(cap)), pos))
+                            .collect();
+                        let (cs, cl) = dst.push_sig_io_cap_slice(&copied_caps);
                         let new_eff = dst.push_sig_effect(SigEffectRowNode {
-                            io: eff_node.io,
+                            io_untagged: eff_node.io_untagged,
+                            io_caps_start: cs,
+                            io_caps_len: cl,
                             fails_start: fs,
                             fails_len: fl,
                             tail,
@@ -2878,7 +2922,9 @@ pub(crate) fn parse_defsig_to_ir_with_budget(
     }
     let effects = match eff_clause {
         None => ir.push_sig_effect(SigEffectRowNode {
-            io: false,
+            io_untagged: false,
+            io_caps_start: 0,
+            io_caps_len: 0,
             fails_start: 0,
             fails_len: 0,
             tail: None,

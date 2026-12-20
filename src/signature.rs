@@ -2332,9 +2332,9 @@ pub(crate) fn from_inferred(
                     ret,
                     ret_optional: false,
                     effects: Effects {
-                        io: eff_row.io,
-                        io_untagged: eff_row.io,
-                        io_caps: BTreeSet::new(),
+                        io: eff_row.has_io(),
+                        io_untagged: eff_row.io_untagged,
+                        io_caps: eff_row.io_caps.clone(),
                         fails: Vec::new(),
                     },
                 });
@@ -2439,9 +2439,9 @@ pub(crate) fn from_arena_sig_with_memo(
     let eff_row = arena.effect_row(effects_id);
     let effects = if eff_row.fails.is_empty() {
         Effects {
-            io: eff_row.io,
-            io_untagged: eff_row.io,
-            io_caps: BTreeSet::new(),
+            io: eff_row.has_io(),
+            io_untagged: eff_row.io_untagged,
+            io_caps: eff_row.io_caps.clone(),
             fails: Vec::new(),
         }
     } else {
@@ -2475,9 +2475,9 @@ pub(crate) fn from_arena_sig_with_memo(
             }
         }
         Effects {
-            io: eff_row.io,
-            io_untagged: eff_row.io,
-            io_caps: BTreeSet::new(),
+            io: eff_row.has_io(),
+            io_untagged: eff_row.io_untagged,
+            io_caps: eff_row.io_caps.clone(),
             fails: fail_by_name.into_values().collect(),
         }
     };

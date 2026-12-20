@@ -137,7 +137,9 @@ pub(crate) struct EnumDef {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SigEffectRowNode {
-    pub(crate) io: bool,
+    pub(crate) io_untagged: bool,
+    pub(crate) io_caps_start: u32,
+    pub(crate) io_caps_len: u32,
     pub(crate) fails_start: u32,
     pub(crate) fails_len: u32,
     pub(crate) tail: Option<StrId>,
@@ -374,6 +376,7 @@ pub(crate) struct IrArena {
     hint_pool: Vec<HintId>,
     hint_field_pool: Vec<(StrId, HintId)>,
     sig_effects: Vec<SigEffectRowNode>,
+    sig_io_caps_pool: Vec<(StrId, Pos)>,
     enums: Vec<EnumDef>,
     enum_variants: Vec<(StrId, Option<HintId>, Pos)>,
 
@@ -415,6 +418,7 @@ impl IrArena {
             hint_pool: Vec::new(),
             hint_field_pool: Vec::new(),
             sig_effects: Vec::new(),
+            sig_io_caps_pool: Vec::new(),
             enums: Vec::new(),
             enum_variants: Vec::new(),
             type_defs: BTreeMap::new(),
@@ -445,6 +449,7 @@ impl IrArena {
             .saturating_add(ir_vec_bytes(&self.hint_pool))
             .saturating_add(ir_vec_bytes(&self.hint_field_pool))
             .saturating_add(ir_vec_bytes(&self.sig_effects))
+            .saturating_add(ir_vec_bytes(&self.sig_io_caps_pool))
             .saturating_add(ir_vec_bytes(&self.enums))
             .saturating_add(ir_vec_bytes(&self.enum_variants))
             .saturating_add(
@@ -835,6 +840,24 @@ impl IrArena {
     #[inline]
     pub(crate) fn sig_effect(&self, id: SigEffectRowId) -> SigEffectRowNode {
         self.sig_effects[id.0 as usize]
+    }
+
+    pub(crate) fn push_sig_io_cap_slice(&mut self, items: &[(StrId, Pos)]) -> (u32, u32) {
+        let start = u32::try_from(self.sig_io_caps_pool.len()).expect("sig io cap pool overflow");
+        let len = u32::try_from(items.len()).expect("sig io cap slice too large");
+        self.sig_io_caps_pool.extend_from_slice(items);
+        (start, len)
+    }
+
+    #[inline]
+    pub(crate) fn sig_io_cap_slice(&self, start: u32, len: u32) -> &[(StrId, Pos)] {
+        let s = start as usize;
+        &self.sig_io_caps_pool[s..s + len as usize]
+    }
+
+    #[inline]
+    pub(crate) fn sig_io_caps_all(&self) -> &[(StrId, Pos)] {
+        &self.sig_io_caps_pool
     }
 
     pub(crate) fn pat_is_irrefutable(&self, root: PatId) -> bool {
@@ -1943,9 +1966,16 @@ pub(crate) fn resolve_type_defs_on_arena(
                         let ty = if has_open {
                             TypeId::UNIT
                         } else {
+                            let io_caps: BTreeSet<String> = ir
+                                .sig_io_cap_slice(eff_node.io_caps_start, eff_node.io_caps_len)
+                                .iter()
+                                .map(|&(cap, _)| ir.str(cap).to_string())
+                                .collect();
                             let row = crate::types::ArenaEffectRow {
-                                io: eff_node.io,
+                                io_untagged: eff_node.io_untagged,
+                                io_caps,
                                 io_origin: None,
+                                io_cap_origins: BTreeMap::new(),
                                 fails: fail_tys
                                     .into_iter()
                                     .map(|ty| crate::types::ArenaFailEffect { ty, origin: None })
@@ -2267,9 +2297,16 @@ pub(crate) fn resolve_hint_into_arena(
                         let ret = vals.pop().expect("fn ret");
                         let arg_start = vals.len() - args_len as usize;
                         let args: Vec<TypeId> = vals.drain(arg_start..).collect();
+                        let io_caps: BTreeSet<String> = ir
+                            .sig_io_cap_slice(eff_node.io_caps_start, eff_node.io_caps_len)
+                            .iter()
+                            .map(|&(cap, _)| ir.str(cap).to_string())
+                            .collect();
                         let row = crate::types::ArenaEffectRow {
-                            io: eff_node.io,
+                            io_untagged: eff_node.io_untagged,
+                            io_caps,
                             io_origin: None,
+                            io_cap_origins: BTreeMap::new(),
                             fails: fail_tys
                                 .into_iter()
                                 .map(|ty| crate::types::ArenaFailEffect { ty, origin: None })
@@ -2466,10 +2503,15 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
                         out.push_str("(fn [");
                         tasks.push(Task::Lit(")"));
                         let eff_node = ir.sig_effect(eff);
-                        let has_eff =
-                            eff_node.io || eff_node.fails_len > 0 || eff_node.tail.is_some();
+                        let has_eff = eff_node.io_untagged
+                            || eff_node.io_caps_len > 0
+                            || eff_node.fails_len > 0
+                            || eff_node.tail.is_some();
                         if has_eff {
-                            if !eff_node.io && eff_node.fails_len == 0 {
+                            if !eff_node.io_untagged
+                                && eff_node.io_caps_len == 0
+                                && eff_node.fails_len == 0
+                            {
                                 if let Some(tail) = eff_node.tail {
                                     tasks.push(Task::Sym(src, tail));
                                     tasks.push(Task::Lit(" ! "));
@@ -2492,7 +2534,16 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
                                     tasks.push(Task::Lit("(fail "));
                                     need_sep = true;
                                 }
-                                if eff_node.io {
+                                let caps = ir
+                                    .sig_io_cap_slice(eff_node.io_caps_start, eff_node.io_caps_len);
+                                for &(cap, _) in caps.iter().rev() {
+                                    if need_sep {
+                                        tasks.push(Task::Lit(" "));
+                                    }
+                                    tasks.push(Task::Sym(src, cap));
+                                    need_sep = true;
+                                }
+                                if eff_node.io_untagged {
                                     if need_sep {
                                         tasks.push(Task::Lit(" "));
                                     }

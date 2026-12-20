@@ -97,18 +97,15 @@ fn effect_row_unification_merges_open_rows_and_reports_mismatch_with_origin() {
     let e1 = inf.fresh_effect_var();
     let e2 = inf.fresh_effect_var();
     let a = EffectRow {
-        io: true,
+        io_untagged: true,
         io_origin: Some(EffectOrigin {
             call: Arc::from("fetch"),
             pos: Pos { line: 1, col: 5 },
         }),
-        fails: Vec::new(),
         tail: Some(e1),
-        tail_origin: None,
+        ..EffectRow::default()
     };
     let b = EffectRow {
-        io: false,
-        io_origin: None,
         fails: vec![FailEffect {
             ty: Type::Text,
             origin: Some(EffectOrigin {
@@ -117,7 +114,7 @@ fn effect_row_unification_merges_open_rows_and_reports_mismatch_with_origin() {
             }),
         }],
         tail: Some(e2),
-        tail_origin: None,
+        ..EffectRow::default()
     };
     inf.unify_effect_rows(&a, &b)
         .expect("two open rows unify by sharing fresh tail");
@@ -143,21 +140,17 @@ fn effect_row_unification_merges_open_rows_and_reports_mismatch_with_origin() {
     let mut inf2 = Infer::default();
     let e3 = inf2.fresh_effect_var();
     let open = EffectRow {
-        io: true,
-        io_origin: None,
-        fails: Vec::new(),
+        io_untagged: true,
         tail: Some(e3),
-        tail_origin: None,
+        ..EffectRow::default()
     };
     let closed = EffectRow {
-        io: true,
-        io_origin: None,
+        io_untagged: true,
         fails: vec![FailEffect {
             ty: Type::Int,
             origin: None,
         }],
-        tail: None,
-        tail_origin: None,
+        ..EffectRow::default()
     };
     inf2.unify_effect_rows(&open, &closed)
         .expect("open subset unifies with closed superset");
@@ -170,21 +163,17 @@ fn effect_row_unification_merges_open_rows_and_reports_mismatch_with_origin() {
     let mut inf3 = Infer::default();
     let shared = inf3.fresh_effect_var();
     let s1 = EffectRow {
-        io: true,
-        io_origin: None,
-        fails: Vec::new(),
+        io_untagged: true,
         tail: Some(shared),
-        tail_origin: None,
+        ..EffectRow::default()
     };
     let s2 = EffectRow {
-        io: false,
-        io_origin: None,
         fails: vec![FailEffect {
             ty: Type::Text,
             origin: None,
         }],
         tail: Some(shared),
-        tail_origin: None,
+        ..EffectRow::default()
     };
     inf3.unify_effect_rows(&s1, &s2)
         .expect("shared-tail rows unify by extending shared tail");
@@ -1339,14 +1328,12 @@ fn given_rigid_effect_row_in_infer_when_unified_with_flexible_then_rigidity_prop
         inf.unify_effect_rows(
             &EffectRow::open(rigid_e),
             &EffectRow {
-                io: false,
-                io_origin: None,
                 fails: vec![FailEffect {
                     ty: Type::Text,
                     origin: None,
                 }],
                 tail: Some(rigid_e),
-                tail_origin: None,
+                ..EffectRow::default()
             }
         )
         .is_err(),

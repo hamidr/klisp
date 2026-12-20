@@ -118,8 +118,10 @@ impl Eq for FailEffect {}
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EffectRow {
-    pub(crate) io: bool,
+    pub(crate) io_untagged: bool,
+    pub(crate) io_caps: BTreeSet<String>,
     pub(crate) io_origin: Option<EffectOrigin>,
+    pub(crate) io_cap_origins: BTreeMap<String, EffectOrigin>,
     pub(crate) fails: Vec<FailEffect>,
     pub(crate) tail: Option<u32>,
     pub(crate) tail_origin: Option<EffectOrigin>,
@@ -128,7 +130,10 @@ pub(crate) struct EffectRow {
 #[cfg(test)]
 impl PartialEq for EffectRow {
     fn eq(&self, other: &Self) -> bool {
-        self.io == other.io && self.fails == other.fails && self.tail == other.tail
+        self.io_untagged == other.io_untagged
+            && self.io_caps == other.io_caps
+            && self.fails == other.fails
+            && self.tail == other.tail
     }
 }
 
@@ -143,8 +148,10 @@ impl EffectRow {
 
     pub(crate) fn io(origin: Option<EffectOrigin>) -> Self {
         EffectRow {
-            io: true,
+            io_untagged: true,
+            io_caps: BTreeSet::new(),
             io_origin: origin,
+            io_cap_origins: BTreeMap::new(),
             fails: Vec::new(),
             tail: None,
             tail_origin: None,
@@ -153,8 +160,10 @@ impl EffectRow {
 
     pub(crate) fn fail(ty: Type, origin: Option<EffectOrigin>) -> Self {
         EffectRow {
-            io: false,
+            io_untagged: false,
+            io_caps: BTreeSet::new(),
             io_origin: None,
+            io_cap_origins: BTreeMap::new(),
             fails: vec![FailEffect { ty, origin }],
             tail: None,
             tail_origin: None,
@@ -163,16 +172,22 @@ impl EffectRow {
 
     pub(crate) fn open(tail: u32) -> Self {
         EffectRow {
-            io: false,
+            io_untagged: false,
+            io_caps: BTreeSet::new(),
             io_origin: None,
+            io_cap_origins: BTreeMap::new(),
             fails: Vec::new(),
             tail: Some(tail),
             tail_origin: None,
         }
     }
 
+    pub(crate) fn has_io(&self) -> bool {
+        self.io_untagged || !self.io_caps.is_empty()
+    }
+
     pub(crate) fn is_pure(&self) -> bool {
-        !self.io && self.fails.is_empty() && self.tail.is_none()
+        !self.has_io() && self.fails.is_empty() && self.tail.is_none()
     }
 
     pub(crate) fn into_fn_eff(self) -> Option<Box<EffectRow>> {
@@ -185,13 +200,24 @@ impl EffectRow {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn union_concrete_in_place(&mut self, other: &EffectRow) {
-        if other.io {
-            if !self.io {
-                self.io = true;
+        if other.io_untagged {
+            if !self.io_untagged {
+                self.io_untagged = true;
                 self.io_origin = other.io_origin.clone();
             } else if self.io_origin.is_none() {
                 self.io_origin = other.io_origin.clone();
             }
+        }
+        for cap in &other.io_caps {
+            self.io_caps.insert(cap.clone());
+            if let Some(orig) = other.io_cap_origins.get(cap).or(other.io_origin.as_ref()) {
+                self.io_cap_origins
+                    .entry(cap.clone())
+                    .or_insert_with(|| orig.clone());
+            }
+        }
+        if self.has_io() && self.io_origin.is_none() {
+            self.io_origin = other.io_origin.clone();
         }
         for f in &other.fails {
             if let Some(existing) = self.fails.iter_mut().find(|e| e.ty == f.ty) {
@@ -257,7 +283,7 @@ enum OwnedFmtTask<'a> {
     StartEffectFails,
     StartFailItem,
     FinishFailItem,
-    FinishEffectRow { io: bool, open: bool },
+    FinishEffectRow(&'a EffectRow),
 }
 
 #[cfg(test)]
@@ -286,20 +312,23 @@ fn format_owned_tasks(initial: OwnedFmtTask<'_>) -> String {
                     }
                 }
             }
-            OwnedFmtTask::FinishEffectRow { io, open } => {
+            OwnedFmtTask::FinishEffectRow(eff) => {
                 let set = fail_sets.pop().unwrap_or_default();
                 if let Some(buf) = bufs.last_mut() {
-                    write_effect_row_parts(buf, io, open, &set);
+                    write_effect_row_parts(
+                        buf,
+                        eff.io_untagged,
+                        &eff.io_caps,
+                        eff.tail.is_some(),
+                        &set,
+                    );
                 }
             }
             OwnedFmtTask::Effect(eff) => {
                 if eff.is_pure() {
                     continue;
                 }
-                stack.push(OwnedFmtTask::FinishEffectRow {
-                    io: eff.io,
-                    open: eff.tail.is_some(),
-                });
+                stack.push(OwnedFmtTask::FinishEffectRow(eff));
                 for fe in eff.fails.iter().rev() {
                     stack.push(OwnedFmtTask::FinishFailItem);
                     stack.push(OwnedFmtTask::Type(&fe.ty));
@@ -399,15 +428,28 @@ fn format_owned_tasks(initial: OwnedFmtTask<'_>) -> String {
     bufs.pop().unwrap_or_default()
 }
 
-fn write_effect_row_parts(buf: &mut String, io: bool, open: bool, fail_names: &BTreeSet<String>) {
-    if !io && fail_names.is_empty() {
+fn write_effect_row_parts(
+    buf: &mut String,
+    io_untagged: bool,
+    io_caps: &BTreeSet<String>,
+    open: bool,
+    fail_names: &BTreeSet<String>,
+) {
+    if !io_untagged && io_caps.is_empty() && fail_names.is_empty() {
         buf.push_str("! e");
         return;
     }
     buf.push_str("! {");
     let mut first = true;
-    if io {
+    if io_untagged {
         buf.push_str("io");
+        first = false;
+    }
+    for cap in io_caps {
+        if !first {
+            buf.push_str(", ");
+        }
+        buf.push_str(cap);
         first = false;
     }
     for name in fail_names {
@@ -520,8 +562,10 @@ pub(crate) struct ArenaFailEffect {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ArenaEffectRow {
-    pub(crate) io: bool,
+    pub(crate) io_untagged: bool,
+    pub(crate) io_caps: BTreeSet<String>,
     pub(crate) io_origin: Option<EffectOrigin>,
+    pub(crate) io_cap_origins: BTreeMap<String, EffectOrigin>,
     pub(crate) fails: Vec<ArenaFailEffect>,
     pub(crate) tail: Option<u32>,
     pub(crate) tail_origin: Option<EffectOrigin>,
@@ -534,8 +578,34 @@ impl ArenaEffectRow {
 
     pub(crate) fn io(origin: Option<EffectOrigin>) -> Self {
         ArenaEffectRow {
-            io: true,
+            io_untagged: true,
+            io_caps: BTreeSet::new(),
             io_origin: origin,
+            io_cap_origins: BTreeMap::new(),
+            fails: Vec::new(),
+            tail: None,
+            tail_origin: None,
+        }
+    }
+
+    pub(crate) fn from_command_io_caps(
+        caps: &BTreeSet<String>,
+        origin: Option<EffectOrigin>,
+    ) -> Self {
+        if caps.is_empty() {
+            return Self::io(origin);
+        }
+        let mut io_cap_origins = BTreeMap::new();
+        if let Some(ref orig) = origin {
+            for cap in caps {
+                io_cap_origins.insert(cap.clone(), orig.clone());
+            }
+        }
+        ArenaEffectRow {
+            io_untagged: false,
+            io_caps: caps.clone(),
+            io_origin: origin,
+            io_cap_origins,
             fails: Vec::new(),
             tail: None,
             tail_origin: None,
@@ -544,8 +614,10 @@ impl ArenaEffectRow {
 
     pub(crate) fn fail(ty: TypeId, origin: Option<EffectOrigin>) -> Self {
         ArenaEffectRow {
-            io: false,
+            io_untagged: false,
+            io_caps: BTreeSet::new(),
             io_origin: None,
+            io_cap_origins: BTreeMap::new(),
             fails: vec![ArenaFailEffect { ty, origin }],
             tail: None,
             tail_origin: None,
@@ -554,22 +626,36 @@ impl ArenaEffectRow {
 
     pub(crate) fn open(tail: u32) -> Self {
         ArenaEffectRow {
-            io: false,
+            io_untagged: false,
+            io_caps: BTreeSet::new(),
             io_origin: None,
+            io_cap_origins: BTreeMap::new(),
             fails: Vec::new(),
             tail: Some(tail),
             tail_origin: None,
         }
     }
 
+    pub(crate) fn has_io(&self) -> bool {
+        self.io_untagged || !self.io_caps.is_empty()
+    }
+
     pub(crate) fn is_pure(&self) -> bool {
-        !self.io && self.fails.is_empty() && self.tail.is_none()
+        !self.has_io() && self.fails.is_empty() && self.tail.is_none()
     }
 
     pub(crate) fn with_origin(mut self, call: Arc<str>, pos: Pos) -> Self {
         let origin = EffectOrigin { call, pos };
-        if self.io {
+        if self.io_untagged {
             self.io_origin = Some(origin.clone());
+        }
+        if !self.io_caps.is_empty() {
+            if self.io_origin.is_none() {
+                self.io_origin = Some(origin.clone());
+            }
+            for cap in &self.io_caps {
+                self.io_cap_origins.insert(cap.clone(), origin.clone());
+            }
         }
         for fe in &mut self.fails {
             fe.origin = Some(origin.clone());
@@ -581,13 +667,24 @@ impl ArenaEffectRow {
     }
 
     fn union_concrete_in_place(&mut self, other: &ArenaEffectRow, arena: &TypeArena) {
-        if other.io {
-            if !self.io {
-                self.io = true;
+        if other.io_untagged {
+            if !self.io_untagged {
+                self.io_untagged = true;
                 self.io_origin = other.io_origin.clone();
             } else if self.io_origin.is_none() {
                 self.io_origin = other.io_origin.clone();
             }
+        }
+        for cap in &other.io_caps {
+            self.io_caps.insert(cap.clone());
+            if let Some(orig) = other.io_cap_origins.get(cap).or(other.io_origin.as_ref()) {
+                self.io_cap_origins
+                    .entry(cap.clone())
+                    .or_insert_with(|| orig.clone());
+            }
+        }
+        if self.has_io() && self.io_origin.is_none() {
+            self.io_origin = other.io_origin.clone();
         }
         for f in &other.fails {
             if let Some(existing) = self
@@ -834,8 +931,17 @@ impl TypeArena {
     }
 
     fn hash_effect_row(row: &ArenaEffectRow) -> u64 {
-        let mut h = fx_mix(0x11, u64::from(row.io));
+        let mut h = fx_mix(0x11, u64::from(row.io_untagged));
+        h = fx_mix(h, row.io_caps.len() as u64);
+        for cap in &row.io_caps {
+            h = fx_bytes(h, cap.as_bytes());
+        }
         h = Self::hash_origin(h, &row.io_origin);
+        h = fx_mix(h, row.io_cap_origins.len() as u64);
+        for (cap, orig) in &row.io_cap_origins {
+            h = fx_bytes(h, cap.as_bytes());
+            h = Self::hash_origin(h, &Some(orig.clone()));
+        }
         h = fx_mix(h, row.fails.len() as u64);
         for fe in &row.fails {
             h = fx_mix(h, u64::from(fe.ty.0));
@@ -1285,7 +1391,11 @@ impl TypeArena {
                 (TypeNode::Pipe(a, ea), TypeNode::Pipe(b, eb)) => {
                     let ra = self.effect_row(ea);
                     let rb = self.effect_row(eb);
-                    if ra.io != rb.io || ra.tail != rb.tail || ra.fails.len() != rb.fails.len() {
+                    if ra.io_untagged != rb.io_untagged
+                        || ra.io_caps != rb.io_caps
+                        || ra.tail != rb.tail
+                        || ra.fails.len() != rb.fails.len()
+                    {
                         return false;
                     }
                     for (fa, fb) in ra.fails.iter().zip(&rb.fails) {
@@ -1310,7 +1420,11 @@ impl TypeArena {
                     }
                     let ra = self.effect_row(e1);
                     let rb = self.effect_row(e2);
-                    if ra.io != rb.io || ra.tail != rb.tail || ra.fails.len() != rb.fails.len() {
+                    if ra.io_untagged != rb.io_untagged
+                        || ra.io_caps != rb.io_caps
+                        || ra.tail != rb.tail
+                        || ra.fails.len() != rb.fails.len()
+                    {
                         return false;
                     }
                     for (fa, fb) in ra.fails.iter().zip(&rb.fails) {
@@ -1488,8 +1602,9 @@ impl TypeArena {
                     let ra = self.effect_row(eff1);
                     let rb = self.effect_row(eff2);
                     let o = ra
-                        .io
-                        .cmp(&rb.io)
+                        .io_untagged
+                        .cmp(&rb.io_untagged)
+                        .then_with(|| ra.io_caps.cmp(&rb.io_caps))
                         .then_with(|| ra.tail.cmp(&rb.tail))
                         .then_with(|| ra.fails.len().cmp(&rb.fails.len()));
                     if o != Ordering::Equal {
@@ -1516,7 +1631,8 @@ impl TypeArena {
                     let rb = self.effect_row(e2);
                     let o = l1
                         .cmp(&l2)
-                        .then_with(|| ra.io.cmp(&rb.io))
+                        .then_with(|| ra.io_untagged.cmp(&rb.io_untagged))
+                        .then_with(|| ra.io_caps.cmp(&rb.io_caps))
                         .then_with(|| ra.tail.cmp(&rb.tail))
                         .then_with(|| ra.fails.len().cmp(&rb.fails.len()));
                     if o != Ordering::Equal {
@@ -1764,8 +1880,10 @@ impl TypeArena {
             })
             .collect();
         self.intern_effect_row(ArenaEffectRow {
-            io: row.io,
+            io_untagged: row.io_untagged,
+            io_caps: row.io_caps.clone(),
             io_origin: row.io_origin.clone(),
+            io_cap_origins: row.io_cap_origins.clone(),
             fails,
             tail: row.tail,
             tail_origin: row.tail_origin.clone(),
@@ -2036,11 +2154,18 @@ impl TypeArena {
                         }
                     }
                 }
-                ArenaFmtTask::FinishEffectRow { io, open } => {
+                ArenaFmtTask::FinishEffectRow(eff_id) => {
                     let set = fail_sets.pop().unwrap_or_default();
+                    let eff = self.effect_row(eff_id);
                     if let Some(buf) = bufs.last_mut() {
                         let before = buf.len();
-                        write_effect_row_parts(buf, io, open, &set);
+                        write_effect_row_parts(
+                            buf,
+                            eff.io_untagged,
+                            &eff.io_caps,
+                            eff.tail.is_some(),
+                            &set,
+                        );
                         total_len += buf.len().saturating_sub(before);
                     }
                 }
@@ -2049,10 +2174,7 @@ impl TypeArena {
                     if eff.is_pure() {
                         continue;
                     }
-                    stack.push(ArenaFmtTask::FinishEffectRow {
-                        io: eff.io,
-                        open: eff.tail.is_some(),
-                    });
+                    stack.push(ArenaFmtTask::FinishEffectRow(eff_id));
                     for fe in eff.fails.iter().rev() {
                         stack.push(ArenaFmtTask::FinishFailItem);
                         stack.push(ArenaFmtTask::Type(fe.ty));
@@ -2928,12 +3050,14 @@ enum ArenaFmtTask {
     StartEffectFails,
     StartFailItem,
     FinishFailItem,
-    FinishEffectRow { io: bool, open: bool },
+    FinishEffectRow(EffectRowId),
 }
 
 struct OwnedEffectMeta {
-    io: bool,
+    io_untagged: bool,
+    io_caps: BTreeSet<String>,
     io_origin: Option<EffectOrigin>,
+    io_cap_origins: BTreeMap<String, EffectOrigin>,
     fail_origins: Vec<Option<EffectOrigin>>,
     tail: Option<u32>,
     tail_origin: Option<EffectOrigin>,
@@ -2943,8 +3067,10 @@ impl OwnedEffectMeta {
     #[cfg(test)]
     fn from_row(row: &EffectRow) -> Self {
         OwnedEffectMeta {
-            io: row.io,
+            io_untagged: row.io_untagged,
+            io_caps: row.io_caps.clone(),
             io_origin: row.io_origin.clone(),
+            io_cap_origins: row.io_cap_origins.clone(),
             fail_origins: row.fails.iter().map(|fe| fe.origin.clone()).collect(),
             tail: row.tail,
             tail_origin: row.tail_origin.clone(),
@@ -2953,8 +3079,10 @@ impl OwnedEffectMeta {
 
     fn from_arena_row(row: &ArenaEffectRow) -> Self {
         OwnedEffectMeta {
-            io: row.io,
+            io_untagged: row.io_untagged,
+            io_caps: row.io_caps.clone(),
             io_origin: row.io_origin.clone(),
+            io_cap_origins: row.io_cap_origins.clone(),
             fail_origins: row.fails.iter().map(|fe| fe.origin.clone()).collect(),
             tail: row.tail,
             tail_origin: row.tail_origin.clone(),
@@ -2963,8 +3091,10 @@ impl OwnedEffectMeta {
 
     fn into_arena_row(self, fail_tys: Vec<TypeId>) -> ArenaEffectRow {
         ArenaEffectRow {
-            io: self.io,
+            io_untagged: self.io_untagged,
+            io_caps: self.io_caps,
             io_origin: self.io_origin,
+            io_cap_origins: self.io_cap_origins,
             fails: fail_tys
                 .into_iter()
                 .zip(self.fail_origins)
@@ -2978,8 +3108,10 @@ impl OwnedEffectMeta {
     #[cfg(test)]
     fn into_owned_row(self, fail_tys: Vec<Type>) -> EffectRow {
         EffectRow {
-            io: self.io,
+            io_untagged: self.io_untagged,
+            io_caps: self.io_caps,
             io_origin: self.io_origin,
+            io_cap_origins: self.io_cap_origins,
             fails: fail_tys
                 .into_iter()
                 .zip(self.fail_origins)
@@ -3331,16 +3463,20 @@ enum ResolveSrc<'a> {
 
 #[cfg(test)]
 struct RawSrcEffect<'a> {
-    io: bool,
+    io_untagged: bool,
+    io_caps: BTreeSet<String>,
     io_origin: Option<EffectOrigin>,
+    io_cap_origins: BTreeMap<String, EffectOrigin>,
     fails: Vec<(ResolveSrc<'a>, Option<EffectOrigin>)>,
     tail: Option<u32>,
     tail_origin: Option<EffectOrigin>,
 }
 
 struct RawArenaEffect {
-    io: bool,
+    io_untagged: bool,
+    io_caps: BTreeSet<String>,
     io_origin: Option<EffectOrigin>,
+    io_cap_origins: BTreeMap<String, EffectOrigin>,
     fails: Vec<ArenaFailEffect>,
     tail: Option<u32>,
     tail_origin: Option<EffectOrigin>,
@@ -3362,8 +3498,8 @@ enum UnifyWork {
         a_tail_origin: Option<EffectOrigin>,
         b_tail: Option<u32>,
         b_tail_origin: Option<EffectOrigin>,
-        only_a: ArenaEffectRow,
-        only_b: ArenaEffectRow,
+        only_a: Box<ArenaEffectRow>,
+        only_b: Box<ArenaEffectRow>,
     },
 }
 
@@ -3579,16 +3715,20 @@ impl Infer {
         let row = self.arena.effect_row(row_id);
         if row.is_pure() {
             return RawArenaEffect {
-                io: false,
+                io_untagged: false,
+                io_caps: BTreeSet::new(),
                 io_origin: None,
+                io_cap_origins: BTreeMap::new(),
                 fails: Vec::new(),
                 tail: None,
                 tail_origin: None,
             };
         }
         let mut out = RawArenaEffect {
-            io: row.io,
+            io_untagged: row.io_untagged,
+            io_caps: row.io_caps.clone(),
             io_origin: row.io_origin.clone(),
+            io_cap_origins: row.io_cap_origins.clone(),
             fails: row.fails.clone(),
             tail: None,
             tail_origin: row.tail_origin.clone(),
@@ -3606,13 +3746,26 @@ impl Infer {
                 }
                 Some(bound_id) => {
                     let bound = self.arena.effect_row(bound_id);
-                    if bound.io {
-                        if !out.io {
-                            out.io = true;
+                    if bound.io_untagged {
+                        if !out.io_untagged {
+                            out.io_untagged = true;
                             out.io_origin = bound.io_origin.clone();
                         } else if out.io_origin.is_none() {
                             out.io_origin = bound.io_origin.clone();
                         }
+                    }
+                    for cap in &bound.io_caps {
+                        out.io_caps.insert(cap.clone());
+                        if let Some(orig) =
+                            bound.io_cap_origins.get(cap).or(bound.io_origin.as_ref())
+                        {
+                            out.io_cap_origins
+                                .entry(cap.clone())
+                                .or_insert_with(|| orig.clone());
+                        }
+                    }
+                    if (out.io_untagged || !out.io_caps.is_empty()) && out.io_origin.is_none() {
+                        out.io_origin = bound.io_origin.clone();
                     }
                     out.fails.extend(bound.fails.iter().cloned());
                     if out.tail_origin.is_none() {
@@ -3632,16 +3785,20 @@ impl Infer {
     fn collect_raw_effect_row_owned<'a>(&'a self, row: &'a EffectRow) -> RawSrcEffect<'a> {
         if row.is_pure() {
             return RawSrcEffect {
-                io: false,
+                io_untagged: false,
+                io_caps: BTreeSet::new(),
                 io_origin: None,
+                io_cap_origins: BTreeMap::new(),
                 fails: Vec::new(),
                 tail: None,
                 tail_origin: None,
             };
         }
         let mut out = RawSrcEffect {
-            io: row.io,
+            io_untagged: row.io_untagged,
+            io_caps: row.io_caps.clone(),
             io_origin: row.io_origin.clone(),
+            io_cap_origins: row.io_cap_origins.clone(),
             fails: row
                 .fails
                 .iter()
@@ -3658,8 +3815,10 @@ impl Infer {
     fn collect_raw_effect_row_arena_src<'a>(&'a self, row_id: EffectRowId) -> RawSrcEffect<'a> {
         let raw = self.collect_raw_effect_row_id(row_id);
         RawSrcEffect {
-            io: raw.io,
+            io_untagged: raw.io_untagged,
+            io_caps: raw.io_caps,
             io_origin: raw.io_origin,
+            io_cap_origins: raw.io_cap_origins,
             fails: raw
                 .fails
                 .into_iter()
@@ -3684,13 +3843,26 @@ impl Infer {
                 }
                 Some(bound_id) => {
                     let bound = self.arena.effect_row(bound_id);
-                    if bound.io {
-                        if !out.io {
-                            out.io = true;
+                    if bound.io_untagged {
+                        if !out.io_untagged {
+                            out.io_untagged = true;
                             out.io_origin = bound.io_origin.clone();
                         } else if out.io_origin.is_none() {
                             out.io_origin = bound.io_origin.clone();
                         }
+                    }
+                    for cap in &bound.io_caps {
+                        out.io_caps.insert(cap.clone());
+                        if let Some(orig) =
+                            bound.io_cap_origins.get(cap).or(bound.io_origin.as_ref())
+                        {
+                            out.io_cap_origins
+                                .entry(cap.clone())
+                                .or_insert_with(|| orig.clone());
+                        }
+                    }
+                    if (out.io_untagged || !out.io_caps.is_empty()) && out.io_origin.is_none() {
+                        out.io_origin = bound.io_origin.clone();
                     }
                     for fe in &bound.fails {
                         out.fails
@@ -4057,8 +4229,10 @@ impl Infer {
             ExitFn(usize),
             EnterEff(EffectRowId),
             ExitEff {
-                io: bool,
+                io_untagged: bool,
+                io_caps: BTreeSet<String>,
                 io_origin: Option<EffectOrigin>,
+                io_cap_origins: BTreeMap<String, EffectOrigin>,
                 fail_origins: Vec<Option<EffectOrigin>>,
                 tail: Option<u32>,
                 tail_origin: Option<EffectOrigin>,
@@ -4226,8 +4400,10 @@ impl Infer {
                         fail_tys.push(fe.ty);
                     }
                     stack.push(Work::ExitEff {
-                        io: raw.io,
+                        io_untagged: raw.io_untagged,
+                        io_caps: raw.io_caps,
                         io_origin: raw.io_origin,
+                        io_cap_origins: raw.io_cap_origins,
                         fail_origins,
                         tail,
                         tail_origin: raw.tail_origin,
@@ -4237,8 +4413,10 @@ impl Infer {
                     }
                 }
                 Work::ExitEff {
-                    io,
+                    io_untagged,
+                    io_caps,
                     io_origin,
+                    io_cap_origins,
                     fail_origins,
                     tail,
                     tail_origin,
@@ -4251,8 +4429,10 @@ impl Infer {
                         .map(|(ty, origin)| ArenaFailEffect { ty, origin })
                         .collect();
                     let row = ArenaEffectRow {
-                        io,
+                        io_untagged,
+                        io_caps,
                         io_origin,
+                        io_cap_origins,
                         fails,
                         tail,
                         tail_origin,
@@ -4287,8 +4467,10 @@ impl Infer {
             })
             .collect();
         let row = ArenaEffectRow {
-            io: raw.io,
+            io_untagged: raw.io_untagged,
+            io_caps: raw.io_caps,
             io_origin: raw.io_origin,
+            io_cap_origins: raw.io_cap_origins,
             fails,
             tail,
             tail_origin: raw.tail_origin,
@@ -4402,8 +4584,10 @@ impl Infer {
                     Type::Pipe(e, eff) => {
                         let raw = self.collect_raw_effect_row_owned(eff);
                         let meta = OwnedEffectMeta {
-                            io: raw.io,
+                            io_untagged: raw.io_untagged,
+                            io_caps: raw.io_caps,
                             io_origin: raw.io_origin,
+                            io_cap_origins: raw.io_cap_origins,
                             fail_origins: raw.fails.iter().map(|(_, o)| o.clone()).collect(),
                             tail: raw.tail,
                             tail_origin: raw.tail_origin,
@@ -4417,10 +4601,17 @@ impl Infer {
                     Type::Fn(args, ret, eff) => {
                         let raw = eff.as_deref().map(|e| self.collect_raw_effect_row_owned(e));
                         let (eff_meta, fail_srcs) = match raw {
-                            Some(raw) if raw.io || !raw.fails.is_empty() || raw.tail.is_some() => {
+                            Some(raw)
+                                if raw.io_untagged
+                                    || !raw.io_caps.is_empty()
+                                    || !raw.fails.is_empty()
+                                    || raw.tail.is_some() =>
+                            {
                                 let meta = OwnedEffectMeta {
-                                    io: raw.io,
+                                    io_untagged: raw.io_untagged,
+                                    io_caps: raw.io_caps,
                                     io_origin: raw.io_origin,
+                                    io_cap_origins: raw.io_cap_origins,
                                     fail_origins: raw
                                         .fails
                                         .iter()
@@ -4519,8 +4710,10 @@ impl Infer {
                         TypeNode::Pipe(e, eff_id) => {
                             let raw = self.collect_raw_effect_row_arena_src(eff_id);
                             let meta = OwnedEffectMeta {
-                                io: raw.io,
+                                io_untagged: raw.io_untagged,
+                                io_caps: raw.io_caps,
                                 io_origin: raw.io_origin,
+                                io_cap_origins: raw.io_cap_origins,
                                 fail_origins: raw.fails.iter().map(|(_, o)| o.clone()).collect(),
                                 tail: raw.tail,
                                 tail_origin: raw.tail_origin,
@@ -4537,23 +4730,28 @@ impl Infer {
                             eff: eff_id,
                         } => {
                             let raw = self.collect_raw_effect_row_arena_src(eff_id);
-                            let (eff_meta, fail_srcs) =
-                                if raw.io || !raw.fails.is_empty() || raw.tail.is_some() {
-                                    let meta = OwnedEffectMeta {
-                                        io: raw.io,
-                                        io_origin: raw.io_origin,
-                                        fail_origins: raw
-                                            .fails
-                                            .iter()
-                                            .map(|(_, o)| o.clone())
-                                            .collect(),
-                                        tail: raw.tail,
-                                        tail_origin: raw.tail_origin,
-                                    };
-                                    (Some(meta), raw.fails)
-                                } else {
-                                    (None, Vec::new())
+                            let (eff_meta, fail_srcs) = if raw.io_untagged
+                                || !raw.io_caps.is_empty()
+                                || !raw.fails.is_empty()
+                                || raw.tail.is_some()
+                            {
+                                let meta = OwnedEffectMeta {
+                                    io_untagged: raw.io_untagged,
+                                    io_caps: raw.io_caps,
+                                    io_origin: raw.io_origin,
+                                    io_cap_origins: raw.io_cap_origins,
+                                    fail_origins: raw
+                                        .fails
+                                        .iter()
+                                        .map(|(_, o)| o.clone())
+                                        .collect(),
+                                    tail: raw.tail,
+                                    tail_origin: raw.tail_origin,
                                 };
+                                (Some(meta), raw.fails)
+                            } else {
+                                (None, Vec::new())
+                            };
                             stack.push(Frame::BuildFn {
                                 args_len: args_len as usize,
                                 eff_meta,
@@ -4767,8 +4965,10 @@ impl Infer {
                         TypeNode::Pipe(e, eff_id) => {
                             let raw = self.collect_raw_effect_row_id(eff_id);
                             let meta = OwnedEffectMeta {
-                                io: raw.io,
+                                io_untagged: raw.io_untagged,
+                                io_caps: raw.io_caps,
                                 io_origin: raw.io_origin,
+                                io_cap_origins: raw.io_cap_origins,
                                 fail_origins: raw.fails.iter().map(|f| f.origin.clone()).collect(),
                                 tail: raw.tail,
                                 tail_origin: raw.tail_origin,
@@ -4789,23 +4989,28 @@ impl Infer {
                         } => {
                             let slice = self.arena.type_slice(start, args_len + 1).to_vec();
                             let raw = self.collect_raw_effect_row_id(eff_id);
-                            let (eff_meta, fail_tys) =
-                                if raw.io || !raw.fails.is_empty() || raw.tail.is_some() {
-                                    let meta = OwnedEffectMeta {
-                                        io: raw.io,
-                                        io_origin: raw.io_origin,
-                                        fail_origins: raw
-                                            .fails
-                                            .iter()
-                                            .map(|f| f.origin.clone())
-                                            .collect(),
-                                        tail: raw.tail,
-                                        tail_origin: raw.tail_origin,
-                                    };
-                                    (Some(meta), raw.fails)
-                                } else {
-                                    (None, Vec::new())
+                            let (eff_meta, fail_tys) = if raw.io_untagged
+                                || !raw.io_caps.is_empty()
+                                || !raw.fails.is_empty()
+                                || raw.tail.is_some()
+                            {
+                                let meta = OwnedEffectMeta {
+                                    io_untagged: raw.io_untagged,
+                                    io_caps: raw.io_caps,
+                                    io_origin: raw.io_origin,
+                                    io_cap_origins: raw.io_cap_origins,
+                                    fail_origins: raw
+                                        .fails
+                                        .iter()
+                                        .map(|f| f.origin.clone())
+                                        .collect(),
+                                    tail: raw.tail,
+                                    tail_origin: raw.tail_origin,
                                 };
+                                (Some(meta), raw.fails)
+                            } else {
+                                (None, Vec::new())
+                            };
                             stack.push(Frame::BuildFn {
                                 orig: cur,
                                 args_len: args_len as usize,
@@ -4940,8 +5145,10 @@ impl Infer {
         }
         let raw = self.collect_raw_effect_row_owned(row);
         let mut out = EffectRow {
-            io: raw.io,
+            io_untagged: raw.io_untagged,
+            io_caps: raw.io_caps,
             io_origin: raw.io_origin,
+            io_cap_origins: raw.io_cap_origins,
             fails: Vec::new(),
             tail: raw.tail,
             tail_origin: raw.tail_origin,
@@ -4968,8 +5175,10 @@ impl Infer {
         }
         let raw = self.collect_raw_effect_row_id(row_id);
         let mut out = ArenaEffectRow {
-            io: raw.io,
+            io_untagged: raw.io_untagged,
+            io_caps: raw.io_caps,
             io_origin: raw.io_origin,
+            io_cap_origins: raw.io_cap_origins,
             fails: Vec::new(),
             tail: raw.tail,
             tail_origin: raw.tail_origin,
@@ -5005,16 +5214,20 @@ impl Infer {
         let a = self.flatten_effect_row_id(a);
         let b = self.flatten_effect_row_id(b);
         let mut out = ArenaEffectRow {
-            io: a.io,
+            io_untagged: a.io_untagged,
+            io_caps: a.io_caps,
             io_origin: a.io_origin,
+            io_cap_origins: a.io_cap_origins,
             fails: a.fails,
             tail: None,
             tail_origin: None,
         };
         out.union_concrete_in_place(
             &ArenaEffectRow {
-                io: b.io,
+                io_untagged: b.io_untagged,
+                io_caps: b.io_caps,
                 io_origin: b.io_origin,
+                io_cap_origins: b.io_cap_origins,
                 fails: b.fails,
                 tail: None,
                 tail_origin: None,
@@ -5463,8 +5676,30 @@ impl Infer {
                     let a = self.flatten_effect_row_id(ea);
                     let b = self.flatten_effect_row_id(eb);
 
-                    let only_a_io = a.io && !b.io;
-                    let only_b_io = b.io && !a.io;
+                    let only_a_io_untagged = a.io_untagged && !b.io_untagged;
+                    let only_b_io_untagged = b.io_untagged && !a.io_untagged;
+                    let only_a_caps: BTreeSet<String> =
+                        a.io_caps.difference(&b.io_caps).cloned().collect();
+                    let only_b_caps: BTreeSet<String> =
+                        b.io_caps.difference(&a.io_caps).cloned().collect();
+                    let only_a_cap_origins: BTreeMap<String, EffectOrigin> = only_a_caps
+                        .iter()
+                        .filter_map(|cap| {
+                            a.io_cap_origins
+                                .get(cap)
+                                .or(a.io_origin.as_ref())
+                                .map(|o| (cap.clone(), o.clone()))
+                        })
+                        .collect();
+                    let only_b_cap_origins: BTreeMap<String, EffectOrigin> = only_b_caps
+                        .iter()
+                        .filter_map(|cap| {
+                            b.io_cap_origins
+                                .get(cap)
+                                .or(b.io_origin.as_ref())
+                                .map(|o| (cap.clone(), o.clone()))
+                        })
+                        .collect();
 
                     let mut matched_b = vec![false; b.fails.len()];
                     let mut only_a_fails = Vec::new();
@@ -5498,15 +5733,27 @@ impl Infer {
                     };
 
                     let only_a = ArenaEffectRow {
-                        io: only_a_io,
-                        io_origin: if only_a_io { a.io_origin } else { None },
+                        io_untagged: only_a_io_untagged,
+                        io_origin: if only_a_io_untagged || !only_a_caps.is_empty() {
+                            a.io_origin
+                        } else {
+                            None
+                        },
+                        io_caps: only_a_caps,
+                        io_cap_origins: only_a_cap_origins,
                         fails: only_a_fails,
                         tail: None,
                         tail_origin: None,
                     };
                     let only_b = ArenaEffectRow {
-                        io: only_b_io,
-                        io_origin: if only_b_io { b.io_origin } else { None },
+                        io_untagged: only_b_io_untagged,
+                        io_origin: if only_b_io_untagged || !only_b_caps.is_empty() {
+                            b.io_origin
+                        } else {
+                            None
+                        },
+                        io_caps: only_b_caps,
+                        io_cap_origins: only_b_cap_origins,
                         fails: only_b_fails,
                         tail: None,
                         tail_origin: None,
@@ -5518,8 +5765,8 @@ impl Infer {
                             a_tail_origin: a.tail_origin,
                             b_tail: b.tail,
                             b_tail_origin: b.tail_origin,
-                            only_a,
-                            only_b,
+                            only_a: Box::new(only_a),
+                            only_b: Box::new(only_b),
                         });
                         work.push(UnifyWork::Pair(fa, fb));
                     } else {
@@ -5546,8 +5793,8 @@ impl Infer {
                         a_tail_origin,
                         b_tail,
                         b_tail_origin,
-                        only_a,
-                        only_b,
+                        *only_a,
+                        *only_b,
                     )?;
                 }
             }
@@ -5556,8 +5803,16 @@ impl Infer {
     }
 
     fn first_effect_of_arena(&mut self, row: &ArenaEffectRow) -> (String, Option<EffectOrigin>) {
-        if row.io {
+        if row.io_untagged {
             ("io".to_string(), row.io_origin.clone())
+        } else if let Some(cap) = row.io_caps.iter().next() {
+            (
+                cap.clone(),
+                row.io_cap_origins
+                    .get(cap)
+                    .cloned()
+                    .or_else(|| row.io_origin.clone()),
+            )
         } else if let Some(fe) = row.fails.first() {
             let resolved = self.resolve_id(fe.ty);
             (
@@ -5721,11 +5976,25 @@ impl Infer {
         }
         let found = self.flatten_effect_row_id(found_id);
         let allowed = self.flatten_effect_row_id(allowed_id);
-        if found.io && !allowed.io {
-            return Err(UnifyError::EffectMismatch {
-                effect: "io".to_string(),
-                origin: found.io_origin,
-            });
+        if !allowed.io_untagged {
+            if found.io_untagged {
+                return Err(UnifyError::EffectMismatch {
+                    effect: "io".to_string(),
+                    origin: found.io_origin,
+                });
+            }
+            for cap in &found.io_caps {
+                if !allowed.io_caps.contains(cap) {
+                    return Err(UnifyError::EffectMismatch {
+                        effect: cap.clone(),
+                        origin: found
+                            .io_cap_origins
+                            .get(cap)
+                            .cloned()
+                            .or_else(|| found.io_origin.clone()),
+                    });
+                }
+            }
         }
         for ff in &found.fails {
             if allowed
@@ -5933,8 +6202,10 @@ fn dedup_and_sort_owned_effect(meta: OwnedEffectMeta, fail_tys: Vec<Type>) -> Ef
         fails = keyed.into_iter().map(|(_, fe)| fe).collect();
     }
     EffectRow {
-        io: meta.io,
+        io_untagged: meta.io_untagged,
+        io_caps: meta.io_caps,
         io_origin: meta.io_origin,
+        io_cap_origins: meta.io_cap_origins,
         fails,
         tail: meta.tail,
         tail_origin: meta.tail_origin,
@@ -5963,8 +6234,10 @@ fn dedup_and_sort_arena_effect(
         heapsort_by(&mut fails, |a, b| arena.cmp_types_id(a.ty, b.ty));
     }
     ArenaEffectRow {
-        io: meta.io,
+        io_untagged: meta.io_untagged,
+        io_caps: meta.io_caps,
         io_origin: meta.io_origin,
+        io_cap_origins: meta.io_cap_origins,
         fails,
         tail: meta.tail,
         tail_origin: meta.tail_origin,

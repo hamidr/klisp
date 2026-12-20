@@ -12,9 +12,7 @@ use crate::lower::TypeAliases;
 #[cfg(feature = "modules")]
 use crate::syntax::SymbolOrigin;
 use crate::types::{ArenaEffectRow, ArenaFailEffect, EffectRowId, Infer, TypeId};
-use std::collections::BTreeMap;
-#[cfg(feature = "modules")]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "modules")]
 use std::sync::Arc;
 
@@ -149,6 +147,7 @@ fn eval_sig_tasks(
     aliases: &TypeAliases,
     infer: &mut Infer,
     closed_memo: &mut BTreeMap<StrId, TypeId>,
+    known_io_caps: &BTreeSet<String>,
     mode: &mut SigMode<'_>,
     mut tasks: Vec<SigTask>,
     pos: Pos,
@@ -318,6 +317,17 @@ fn eval_sig_tasks(
             }
             SigTask::ExitEffect(eid) => {
                 let eff = ir.sig_effect(eid);
+                let mut io_caps = BTreeSet::new();
+                for &(cap_id, cap_pos) in ir.sig_io_cap_slice(eff.io_caps_start, eff.io_caps_len) {
+                    let cap_name = ir.str(cap_id);
+                    if !known_io_caps.contains(cap_name) {
+                        return Err(Diagnostic::new(
+                            format!("unknown IO capability `{cap_name}` in effect row"),
+                            cap_pos,
+                        ));
+                    }
+                    io_caps.insert(cap_name.to_string());
+                }
                 let n = eff.fails_len as usize;
                 let start = ty_vals.len() - n;
                 let fails: Vec<ArenaFailEffect> = ty_vals
@@ -326,8 +336,10 @@ fn eval_sig_tasks(
                     .collect();
                 let tail = eff.tail.map(|name| mode.resolve_eff_var(ir, infer, name));
                 let row = ArenaEffectRow {
-                    io: eff.io,
+                    io_untagged: eff.io_untagged,
+                    io_caps,
                     io_origin: None,
+                    io_cap_origins: BTreeMap::new(),
                     fails,
                     tail,
                     tail_origin: None,
@@ -386,6 +398,7 @@ pub(super) fn resolve_inline_hint_ir(
     infer: &mut Infer,
     hint: HintId,
     closed_memo: &mut BTreeMap<StrId, TypeId>,
+    known_io_caps: &BTreeSet<String>,
     skolems: &mut BTreeMap<StrId, (u32, TypeId)>,
     rigid_effs: &mut BTreeMap<StrId, u32>,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
@@ -399,6 +412,7 @@ pub(super) fn resolve_inline_hint_ir(
         aliases,
         infer,
         closed_memo,
+        known_io_caps,
         &mut mode,
         vec![SigTask::EnterType(hint)],
         ir.hint_pos(hint),
@@ -408,12 +422,14 @@ pub(super) fn resolve_inline_hint_ir(
 }
 
 #[cfg(feature = "modules")]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sig_to_scheme_ir(
     ir: &IrArena,
     aliases: &TypeAliases,
     infer: &mut Infer,
     sig: DefSigIr,
     closed_memo: &mut BTreeMap<StrId, TypeId>,
+    known_io_caps: &BTreeSet<String>,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Result<SigSchemeBuild, Diagnostic> {
     let mut var_map = BTreeMap::new();
@@ -439,6 +455,7 @@ pub(super) fn sig_to_scheme_ir(
         aliases,
         infer,
         closed_memo,
+        known_io_caps,
         &mut mode,
         tasks,
         sig.pos,
@@ -460,12 +477,14 @@ pub(super) fn sig_to_scheme_ir(
 }
 
 #[cfg(feature = "modules")]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sig_to_rigid_ir(
     ir: &IrArena,
     aliases: &TypeAliases,
     infer: &mut Infer,
     sig: DefSigIr,
     closed_memo: &mut BTreeMap<StrId, TypeId>,
+    known_io_caps: &BTreeSet<String>,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Result<SigRigidBuild, Diagnostic> {
     let mut skolems = BTreeMap::new();
@@ -487,6 +506,7 @@ pub(super) fn sig_to_rigid_ir(
         aliases,
         infer,
         closed_memo,
+        known_io_caps,
         &mut mode,
         tasks,
         sig.pos,

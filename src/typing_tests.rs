@@ -1001,7 +1001,7 @@ fn given_inline_fn_effect_row_hints_when_declared_then_enforces_io_fail_and_row_
             .inferred
             .arena
             .effect_row(with_io.inferred.effects)
-            .io,
+            .has_io(),
         "calling ^(fn [int] int ! #{{io}}) must propagate io effect"
     );
 
