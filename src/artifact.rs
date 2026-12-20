@@ -2756,6 +2756,8 @@ fn decode_signature(pairs: &[(Node, Node)]) -> Result<Signature, ArtifactError> 
             }
             Effects {
                 io,
+                io_untagged: io,
+                io_caps: std::collections::BTreeSet::new(),
                 fails: fail_by_name.into_values().collect(),
             }
         }

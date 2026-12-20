@@ -6,7 +6,7 @@ use crate::types::EffectRowId;
 use crate::types::{TypeArena, TypeId, TypeNode};
 use crate::value::{Key, Value};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
 
@@ -2151,17 +2151,26 @@ impl BoundaryType {
 /// Effect row carried by a [`Signature`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Effects {
-    /// Whether the function performs host IO commands.
+    /// Whether the function performs host IO commands (`io_untagged || !io_caps.is_empty()`).
     pub io: bool,
+    /// Whether the function performs untagged or unrestricted host IO.
+    pub io_untagged: bool,
+    /// Sorted set of host-defined IO capability labels required by the function.
+    pub io_caps: BTreeSet<String>,
     /// Distinct boundary failure types the function may raise via `fail`,
     /// ordered canonically by formatted type name.
     pub fails: Vec<BoundaryType>,
 }
 
 impl Effects {
+    /// Returns `true` when any IO effect (untagged or capability-tagged) is present.
+    pub fn has_io(&self) -> bool {
+        self.io || self.io_untagged || !self.io_caps.is_empty()
+    }
+
     /// Returns `true` when no effects are present (pure function).
     pub fn is_pure(&self) -> bool {
-        !self.io && self.fails.is_empty()
+        !self.has_io() && self.fails.is_empty()
     }
 }
 
@@ -2170,9 +2179,14 @@ impl fmt::Display for Effects {
         if self.is_pure() {
             return Ok(());
         }
-        let mut items: Vec<String> = Vec::with_capacity(usize::from(self.io) + self.fails.len());
-        if self.io {
+        let show_untagged = self.io_untagged || (self.io && self.io_caps.is_empty());
+        let mut items: Vec<String> =
+            Vec::with_capacity(usize::from(show_untagged) + self.io_caps.len() + self.fails.len());
+        if show_untagged {
             items.push("io".to_string());
+        }
+        for cap in &self.io_caps {
+            items.push(cap.clone());
         }
         for ty in &self.fails {
             items.push(format!("fail {ty}"));
@@ -2319,6 +2333,8 @@ pub(crate) fn from_inferred(
                     ret_optional: false,
                     effects: Effects {
                         io: eff_row.io,
+                        io_untagged: eff_row.io,
+                        io_caps: BTreeSet::new(),
                         fails: Vec::new(),
                     },
                 });
@@ -2424,6 +2440,8 @@ pub(crate) fn from_arena_sig_with_memo(
     let effects = if eff_row.fails.is_empty() {
         Effects {
             io: eff_row.io,
+            io_untagged: eff_row.io,
+            io_caps: BTreeSet::new(),
             fails: Vec::new(),
         }
     } else {
@@ -2458,6 +2476,8 @@ pub(crate) fn from_arena_sig_with_memo(
         }
         Effects {
             io: eff_row.io,
+            io_untagged: eff_row.io,
+            io_caps: BTreeSet::new(),
             fails: fail_by_name.into_values().collect(),
         }
     };

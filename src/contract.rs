@@ -1,5 +1,5 @@
-use crate::signature::BoundaryType;
-use std::collections::BTreeMap;
+use crate::signature::{BoundaryType, Effects};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Arity constraint enforced on a declared function by a [`SignatureContract`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub enum ReturnConstraint {
 }
 
 /// Policy for the `io` effect on a declared function.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum IoPolicy {
     /// Reject functions that perform `io`.
     Forbid,
@@ -53,6 +53,30 @@ pub enum IoPolicy {
     Allow,
     /// Require functions to perform `io`.
     Require,
+    /// Allow pure functions and IO functions whose capabilities are a subset of the
+    /// listed capability names (rejecting untagged IO and any unlisted capability).
+    AllowedCapabilities(BTreeSet<String>),
+}
+
+impl IoPolicy {
+    /// Creates an [`IoPolicy::AllowedCapabilities`] policy from an iterator of capability names.
+    pub fn allowed_capabilities(caps: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        IoPolicy::AllowedCapabilities(caps.into_iter().map(Into::into).collect())
+    }
+
+    /// Returns whether `effects` satisfies this IO policy.
+    pub fn allows_effects(&self, effects: &Effects) -> bool {
+        match self {
+            IoPolicy::Allow => true,
+            IoPolicy::Forbid => !effects.has_io(),
+            IoPolicy::Require => effects.has_io(),
+            IoPolicy::AllowedCapabilities(allowed) => {
+                !effects.io_untagged
+                    && !(effects.io && effects.io_caps.is_empty())
+                    && effects.io_caps.is_subset(allowed)
+            }
+        }
+    }
 }
 
 /// Policy for unhandled `fail` effects on a declared function.

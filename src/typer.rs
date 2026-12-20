@@ -599,7 +599,7 @@ fn check_contract_io(
     arena: &TypeArena,
     effects: EffectRowId,
     body_pos: Pos,
-    policy: crate::contract::IoPolicy,
+    policy: &crate::contract::IoPolicy,
     def_idx: Option<usize>,
 ) -> Result<(), TypeError> {
     let row = arena.effect_row(effects);
@@ -626,6 +626,40 @@ fn check_contract_io(
             def_idx,
             kind: crate::diag::DiagnosticKind::Type,
         }),
+        crate::contract::IoPolicy::AllowedCapabilities(allowed) => {
+            for cap in allowed {
+                if !crate::io::is_valid_io_capability_name(cap) {
+                    return Err(TypeError {
+                        msg: format!("contract has invalid IO capability `{cap}`"),
+                        pos: body_pos,
+                        def_idx,
+                        kind: crate::diag::DiagnosticKind::Type,
+                    });
+                }
+            }
+            if row.io {
+                let (msg, pos) = match &row.io_origin {
+                    Some(origin) => (
+                        format!(
+                            "contract forbids untagged `io` effect (via `{}`)",
+                            origin.call
+                        ),
+                        origin.pos,
+                    ),
+                    None => (
+                        "contract forbids untagged `io` effect".to_string(),
+                        body_pos,
+                    ),
+                };
+                return Err(TypeError {
+                    msg,
+                    pos,
+                    def_idx,
+                    kind: crate::diag::DiagnosticKind::Type,
+                });
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -748,7 +782,7 @@ fn check_contract_effects(
     def_idx: Option<usize>,
 ) -> Result<(), TypeError> {
     let body_pos = ir.expr_pos(ir.lambda(root).body);
-    check_contract_io(arena, effects, body_pos, policy.io, def_idx)
+    check_contract_io(arena, effects, body_pos, &policy.io, def_idx)
         .map_err(TypeError::into_contract)?;
     check_contract_fails(arena, effects, body_pos, &policy.fails, def_idx)
         .map_err(TypeError::into_contract)?;

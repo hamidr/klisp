@@ -1311,6 +1311,7 @@ fn compile_collected(
         ..
     } = state;
     dialect.validate_opaque_types()?;
+    dialect.validate_io_capabilities()?;
     let mut budget = crate::budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
     let reserved = &dialect.reserved_names;
     let type_aliases = lower::resolve_type_aliases_with_limit(

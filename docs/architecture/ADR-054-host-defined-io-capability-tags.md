@@ -193,7 +193,7 @@ backward compatible and introducing zero runtime or VM changes.
 
 ## Tasks
 
-- [ ] T1 Add `io_caps: BTreeSet<String>` and builder helpers to `CommandSig` (`src/io.rs`) and `io_untagged` + `io_caps` to `Effects` (`src/signature.rs`) and `IoPolicy::AllowedCapabilities` (`src/contract.rs`), with validation and unit tests
+- [x] T1 Add `io_caps: BTreeSet<String>` and builder helpers to `CommandSig` (`src/io.rs`) and `io_untagged` + `io_caps` to `Effects` (`src/signature.rs`) and `IoPolicy::AllowedCapabilities` (`src/contract.rs`), with validation and unit tests
 - [ ] T2 Wire `io_untagged` and `io_caps` through `ArenaEffectRow` (`src/types.rs`), `SigEffectRowNode` (`src/ir.rs`), `defsig` lowering (`! #{db/read db/write}`, `src/lower.rs`), and type inference / unification / `defsig` subsumption / unknown-effect diagnostics / contract checking (`src/typer.rs`), including ADR-045 specialized commands and rejecting non-empty `io_caps` on `pipe_source`/`pure_fn` (after: T1)
 - [ ] T3 Serialize and validate `:io-untagged` and `:io-caps` in artifact effects and command metadata (`src/artifact.rs`), preserving backward compatibility for legacy `:io true` artifacts (after: T2)
 - [ ] T4 Expose `klisp_dialect_builder_add_command_with_capabilities`, `klisp_signature_get_io_untagged`, `klisp_signature_get_io_capability_count`, and `klisp_signature_get_io_capability` in `klisp-capi`, regenerate `klisp.h`, add `klisp.hpp` wrappers, and add Rust/C++ tests (after: T3)

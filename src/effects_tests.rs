@@ -204,6 +204,8 @@ fn fail_raises_boundary_value_and_updates_signature_display() {
         f.signature().effects,
         Effects {
             io: false,
+            io_untagged: false,
+            io_caps: std::collections::BTreeSet::new(),
             fails: vec![BoundaryType::Text],
         }
     );

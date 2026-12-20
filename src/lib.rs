@@ -48,6 +48,8 @@ mod free_symbols_tests;
 #[cfg(test)]
 mod host_pure_tests;
 #[cfg(test)]
+mod io_capability_tests;
+#[cfg(test)]
 mod io_tests;
 #[cfg(test)]
 mod ir_tests;
@@ -254,6 +256,7 @@ pub struct Dialect {
     pub(crate) pure_fns: Arc<Vec<CommandSig>>,
     pub(crate) pure_fn_handlers: Arc<Vec<Arc<dyn HostPureFn>>>,
     pub(crate) opaque_types: Arc<Vec<OpaqueTypeSpec>>,
+    pub(crate) io_capabilities: std::collections::BTreeSet<String>,
     preludes: Vec<String>,
     compiled_preludes: macros::PreludeCache,
     expansion_limits: ExpansionLimits,
@@ -276,6 +279,7 @@ impl std::fmt::Debug for Dialect {
         s.field("pipe_sources", &self.pipe_sources);
         s.field("pure_fns", &self.pure_fns);
         s.field("opaque_types", &self.opaque_types);
+        s.field("io_capabilities", &self.io_capabilities);
         {
             s.field("preludes", &self.preludes);
             s.field("expansion_limits", &self.expansion_limits);
@@ -507,6 +511,34 @@ impl Dialect {
         Ok(())
     }
 
+    /// Registers a host-defined IO capability label on this dialect.
+    ///
+    /// Capability names must be valid klisp symbols (unqualified like `net` or
+    /// namespaced like `db/read`) and must not collide with reserved effect
+    /// tokens (`io`, `fail`, `|`). Invalid names are rejected by
+    /// [`Dialect::validate_io_capabilities`] and at compile/declare time.
+    pub fn io_capability(mut self, cap: impl Into<String>) -> Self {
+        self.io_capabilities.insert(cap.into());
+        self
+    }
+
+    /// Returns the host-defined IO capability labels registered directly on this dialect.
+    pub fn io_capabilities(&self) -> &std::collections::BTreeSet<String> {
+        &self.io_capabilities
+    }
+
+    /// Validates every host-defined IO capability label registered on this dialect.
+    pub fn validate_io_capabilities(&self) -> Result<(), Diagnostic> {
+        for cap in &self.io_capabilities {
+            if !io::is_valid_io_capability_name(cap) {
+                return Err(Diagnostic::unplaced(format!(
+                    "invalid IO capability `{cap}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Registers a macro prelude source containing `defsyntax` definitions.
     ///
     /// Mutating preludes resets the compiled prelude cache for this dialect.
@@ -560,6 +592,7 @@ impl Dialect {
             pure_fns: Arc::clone(&self.pure_fns),
             pure_fn_handlers: Arc::clone(&self.pure_fn_handlers),
             opaque_types: Arc::clone(&self.opaque_types),
+            io_capabilities: self.io_capabilities.clone(),
             preludes: Vec::new(),
             compiled_preludes: macros::PreludeCache::default(),
             expansion_limits: self.expansion_limits,
@@ -907,6 +940,7 @@ fn compile_core_with_budget(
     #[cfg(test)]
     lower::bump_reads();
     dialect.validate_opaque_types()?;
+    dialect.validate_io_capabilities()?;
     let reservation = lower::Reservation::new(&dialect.reserved_names, name);
     reservation.check(name, Pos { line: 1, col: 1 })?;
     let (expanded_node, aliases, type_defs_text) = expand_declaration(

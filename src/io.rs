@@ -8,7 +8,7 @@ use crate::types::Infer;
 use crate::value::Value;
 use crate::value::{Callable, Func, PipeHead, PipeNode, PipeTerminal, PipeVal, StageArg};
 use crate::CallError;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -1000,12 +1000,21 @@ fn is_any_command_value_compound(v: &Value) -> bool {
     true
 }
 
+pub(crate) fn is_valid_io_capability_name(name: &str) -> bool {
+    if matches!(name, "io" | "fail" | "|") {
+        return false;
+    }
+    crate::is_valid_opaque_type_name(name)
+}
+
 /// Typed signature of a host-registered IO command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSig {
     pub name: String,
     pub params: Vec<CommandType>,
     pub ret: CommandType,
+    /// Sorted set of host-defined IO capability labels (empty means untagged / fail-closed).
+    pub io_caps: BTreeSet<String>,
 }
 
 /// Compile-time literal argument inspected by a specialized command resolver.
@@ -1053,10 +1062,34 @@ impl CommandSig {
             name: name.into(),
             params,
             ret,
+            io_caps: BTreeSet::new(),
         }
     }
 
+    /// Attaches a single host-defined IO capability label to this command signature.
+    pub fn with_io_capability(mut self, cap: impl Into<String>) -> Self {
+        self.io_caps.insert(cap.into());
+        self
+    }
+
+    /// Attaches multiple host-defined IO capability labels to this command signature.
+    pub fn with_io_capabilities(
+        mut self,
+        caps: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.io_caps.extend(caps.into_iter().map(Into::into));
+        self
+    }
+
     pub(crate) fn validate(&self, kind: &str) -> Result<(), String> {
+        for cap in &self.io_caps {
+            if !is_valid_io_capability_name(cap) {
+                return Err(format!(
+                    "{kind} `{}` has invalid IO capability `{cap}`",
+                    self.name
+                ));
+            }
+        }
         for (i, param) in self.params.iter().enumerate() {
             if param.contains_pipe() {
                 return Err(format!(
