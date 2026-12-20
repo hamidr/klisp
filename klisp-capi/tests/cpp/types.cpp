@@ -68,6 +68,10 @@ static void given_command_only_types_when_built_then_kinds_and_text_match() {
   Type blob_set = OK(Type::set(KeyKind::Bytes));
   CHECK(blob_set.kind() == TypeKind::Set);
   CHECK(OK(blob_set.key_kind()) == KeyKind::Bytes);
+  Type empty_rec = OK(Type::record({}));
+  CHECK(empty_rec.kind() == TypeKind::Record);
+  CHECK(OK(empty_rec.size()) == 0);
+  CHECK(OK(empty_rec.to_text()) == "{}");
 }
 
 static void given_invalid_parts_when_building_types_then_each_is_refused() {
@@ -76,7 +80,7 @@ static void given_invalid_parts_when_building_types_then_each_is_refused() {
   CHECK(!repeated);
   CHECK(repeated.error().kind() == klisp::ErrorKind::InvalidArgument);
   CHECK(repeated.error().message() == "names[1] repeats the field name `a`");
-  CHECK(!Type::record({}));
+  CHECK(!Type::record({{"", unit}}));
   CHECK(!Type::tuple({unit}));
   CHECK(!Type::option(OK(Type::any())));
   CHECK(!Type::enumeration("", {{"A", std::nullopt}}));
