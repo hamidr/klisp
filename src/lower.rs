@@ -91,7 +91,7 @@ impl TypeAliases {
     pub(crate) fn opaque_key_flag(&self, name: &str) -> Option<bool> {
         let id = self.ir.lookup_str(name)?;
         match self.ir.type_defs.get(&id)? {
-            TypeDefEntry::Opaque { key, .. } => Some(*key),
+            TypeDefEntry::Opaque { key, .. } | TypeDefEntry::ScriptOpaque { key, .. } => Some(*key),
             _ => None,
         }
     }
@@ -104,7 +104,10 @@ impl TypeAliases {
         self.ir.lookup_str(name).is_some_and(|id| {
             matches!(
                 self.ir.type_defs.get(&id),
-                Some(TypeDefEntry::Opaque { ord: true, .. })
+                Some(
+                    TypeDefEntry::Opaque { ord: true, .. }
+                        | TypeDefEntry::ScriptOpaque { ord: true, .. }
+                )
             )
         })
     }
@@ -155,6 +158,9 @@ impl TypeAliases {
             name_id,
             TypeDefEntry::Enum {
                 enum_id,
+                private: false,
+                key: false,
+                ord: false,
                 pos,
                 source: String::new(),
             },
@@ -1098,16 +1104,179 @@ fn items_with_mode<'a>(
 }
 
 #[cfg(any(feature = "modules", feature = "include"))]
-fn parse_deftype_to_ir(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, Pos, HintId)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefMetaKind {
+    #[cfg(feature = "modules")]
+    Def,
+    Deftype,
+    Defdata,
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+impl DefMetaKind {
+    fn form_name(self) -> &'static str {
+        match self {
+            #[cfg(feature = "modules")]
+            Self::Def => "def",
+            Self::Deftype => "deftype",
+            Self::Defdata => "defdata",
+        }
+    }
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DefMetaFlags {
+    private: bool,
+    opaque: bool,
+    key: bool,
+    ord: bool,
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+fn apply_def_meta_tag(
+    flags: &mut DefMetaFlags,
+    tag: &str,
+    pos: Pos,
+    kind: DefMetaKind,
+    first_key_or_ord: &mut Option<(&'static str, Pos)>,
+    opaque_pos: &mut Option<Pos>,
+) -> Res<()> {
+    let form = kind.form_name();
+    let slot = match tag {
+        "private" => &mut flags.private,
+        "opaque" => match kind {
+            #[cfg(feature = "modules")]
+            DefMetaKind::Def => {
+                return Err(Diagnostic::new(
+                    "metadata tag `^:opaque` is not allowed on `def`/`defn`; only `^:private` is supported",
+                    pos,
+                ));
+            }
+            DefMetaKind::Defdata => {
+                return Err(Diagnostic::new(
+                    "metadata tag `^:opaque` is not allowed on `defdata`; wrap a `^:private` `defdata` in `(deftype ^:opaque ...)` instead",
+                    pos,
+                ));
+            }
+            DefMetaKind::Deftype => {
+                opaque_pos.get_or_insert(pos);
+                &mut flags.opaque
+            }
+        },
+        "key" => match kind {
+            #[cfg(feature = "modules")]
+            DefMetaKind::Def => {
+                return Err(Diagnostic::new(
+                    "metadata tag `^:key` is not allowed on `def`/`defn`; only `^:private` is supported",
+                    pos,
+                ));
+            }
+            DefMetaKind::Deftype | DefMetaKind::Defdata => {
+                first_key_or_ord.get_or_insert(("key", pos));
+                &mut flags.key
+            }
+        },
+        "ord" => match kind {
+            #[cfg(feature = "modules")]
+            DefMetaKind::Def => {
+                return Err(Diagnostic::new(
+                    "metadata tag `^:ord` is not allowed on `def`/`defn`; only `^:private` is supported",
+                    pos,
+                ));
+            }
+            DefMetaKind::Deftype | DefMetaKind::Defdata => {
+                first_key_or_ord.get_or_insert(("ord", pos));
+                &mut flags.ord
+            }
+        },
+        _ => {
+            return Err(Diagnostic::new(
+                format!("unknown metadata tag `^:{tag}` on `{form}`"),
+                pos,
+            ));
+        }
+    };
+    if *slot {
+        return Err(Diagnostic::new(
+            format!("duplicate metadata tag `^:{tag}` on `{form}`"),
+            pos,
+        ));
+    }
+    *slot = true;
+    Ok(())
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+fn parse_def_meta_tags(rest: &[Syntax], kind: DefMetaKind) -> Res<(DefMetaFlags, usize)> {
+    let mut flags = DefMetaFlags::default();
+    let mut first_key_or_ord: Option<(&'static str, Pos)> = None;
+    let mut opaque_pos: Option<Pos> = None;
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let node = &rest[idx];
+        let SyntaxKind::Symbol(s) = &node.kind else {
+            break;
+        };
+        let Some(after_caret) = s.strip_prefix('^') else {
+            break;
+        };
+        let Some(tag) = after_caret.strip_prefix(':') else {
+            return Err(Diagnostic::new(
+                format!(
+                    "misplaced type hint on `{}` name; expected a metadata tag like `^:private`",
+                    kind.form_name()
+                ),
+                node.pos,
+            ));
+        };
+        apply_def_meta_tag(
+            &mut flags,
+            tag,
+            node.pos,
+            kind,
+            &mut first_key_or_ord,
+            &mut opaque_pos,
+        )?;
+        idx += 1;
+    }
+    if kind == DefMetaKind::Deftype {
+        if flags.private && flags.opaque {
+            return Err(Diagnostic::new(
+                "cannot combine `^:private` and `^:opaque` on `deftype`",
+                opaque_pos.unwrap_or_default(),
+            ));
+        }
+        if !flags.opaque {
+            if let Some((tag, pos)) = first_key_or_ord {
+                return Err(Diagnostic::new(
+                    format!("metadata tag `^:{tag}` on `deftype` requires `^:opaque`"),
+                    pos,
+                ));
+            }
+        }
+    }
+    Ok((flags, idx))
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+fn parse_deftype_to_ir(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, Pos, DefMetaFlags, HintId)> {
     let SyntaxKind::List(children) = &node.kind else {
         return Err(Diagnostic::new(
             "expected a `(deftype Name TypeExpr)` form",
             node.pos,
         ));
     };
+    if children.is_empty() {
+        return Err(Diagnostic::new(
+            "deftype takes a name and a type expression: (deftype Name TypeExpr)",
+            node.pos,
+        ));
+    }
+    let (flags, consumed) = parse_def_meta_tags(&children[1..], DefMetaKind::Deftype)?;
     let empty = TypeAliases::new();
-    let parsed = items_with_mode(children, ir, &empty, false)?;
-    let [_, name_item, rhs_item] = parsed.as_slice() else {
+    let parsed = items_with_mode(&children[1 + consumed..], ir, &empty, false)?;
+    let [name_item, rhs_item] = parsed.as_slice() else {
         return Err(Diagnostic::new(
             "deftype takes a name and a type expression: (deftype Name TypeExpr)",
             node.pos,
@@ -1145,26 +1314,33 @@ fn parse_deftype_to_ir(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, Pos, Hint
         }
     };
     let rhs = lower_hint_with_mode(rhs_item.node, ir, HintMode::Unresolved)?;
-    Ok((name, name_item.node.pos, rhs))
+    Ok((name, name_item.node.pos, flags, rhs))
 }
 
 #[cfg(any(feature = "modules", feature = "include"))]
-fn parse_defdata_to_ir(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, Pos, EnumId)> {
+fn parse_defdata_to_ir(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, Pos, DefMetaFlags, EnumId)> {
     let SyntaxKind::List(children) = &node.kind else {
         return Err(Diagnostic::new(
             "expected a `(defdata Name Variant...)` form",
             node.pos,
         ));
     };
-    let empty = TypeAliases::new();
-    let parsed = items_with_mode(children, ir, &empty, false)?;
-    if parsed.len() < 2 {
+    if children.is_empty() {
         return Err(Diagnostic::new(
             "defdata takes a name and at least one variant: (defdata Name Variant...)",
             node.pos,
         ));
     }
-    let name_item = &parsed[1];
+    let (flags, consumed) = parse_def_meta_tags(&children[1..], DefMetaKind::Defdata)?;
+    let empty = TypeAliases::new();
+    let parsed = items_with_mode(&children[1 + consumed..], ir, &empty, false)?;
+    if parsed.is_empty() {
+        return Err(Diagnostic::new(
+            "defdata takes a name and at least one variant: (defdata Name Variant...)",
+            node.pos,
+        ));
+    }
+    let name_item = &parsed[0];
     forbid_hint(name_item)?;
     if name_item.quoted {
         return Err(Diagnostic::new(
@@ -1201,7 +1377,7 @@ fn parse_defdata_to_ir(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, Pos, Enum
             ));
         }
     };
-    let variant_items = &parsed[2..];
+    let variant_items = &parsed[1..];
     if variant_items.is_empty() {
         return Err(Diagnostic::new(
             format!("defdata `{name_arc}` must declare at least one variant"),
@@ -1286,7 +1462,7 @@ fn parse_defdata_to_ir(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, Pos, Enum
     }
     let name_id = ir.intern_arc_str(name_arc);
     let enum_id = ir.push_enum(name_id, &variants);
-    Ok((name_id, name_item.node.pos, enum_id))
+    Ok((name_id, name_item.node.pos, flags, enum_id))
 }
 
 #[cfg(all(test, any(feature = "modules", feature = "include")))]
@@ -1342,7 +1518,7 @@ fn resolve_type_aliases_in(
     for (src_name, form) in defs {
         let reservation = Reservation::new(reserved, src_name);
         let (name_id, name_pos, entry) = if form.is_defdata() {
-            let (name_id, name_pos, enum_id) =
+            let (name_id, name_pos, flags, enum_id) =
                 parse_defdata_to_ir(form, &mut ir).map_err(|d| d.with_source_if_none(src_name))?;
             let enum_name = ir.str_arc(name_id);
             let tags: Vec<Arc<str>> = ir
@@ -1360,22 +1536,33 @@ fn resolve_type_aliases_in(
                 name_pos,
                 TypeDefEntry::Enum {
                     enum_id,
+                    private: flags.private,
+                    key: flags.key,
+                    ord: flags.ord,
                     pos: name_pos,
                     source: src_name.clone(),
                 },
             )
         } else {
-            let (name_id, name_pos, rhs) =
+            let (name_id, name_pos, flags, rhs) =
                 parse_deftype_to_ir(form, &mut ir).map_err(|d| d.with_source_if_none(src_name))?;
-            (
-                name_id,
-                name_pos,
-                TypeDefEntry::Alias {
-                    rhs,
+            let entry = if flags.opaque {
+                TypeDefEntry::ScriptOpaque {
+                    underlying: rhs,
+                    key: flags.key,
+                    ord: flags.ord,
                     pos: name_pos,
                     source: src_name.clone(),
-                },
-            )
+                }
+            } else {
+                TypeDefEntry::Alias {
+                    rhs,
+                    private: flags.private,
+                    pos: name_pos,
+                    source: src_name.clone(),
+                }
+            };
+            (name_id, name_pos, entry)
         };
         let name_str = ir.str_arc(name_id);
         reservation
@@ -2313,23 +2500,20 @@ pub(crate) fn lower_pattern_to_ir(
 }
 
 #[cfg(feature = "modules")]
-pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, Syntax)> {
+pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, bool, Syntax)> {
     let SyntaxKind::List(children) = &node.kind else {
         return Err(Diagnostic::new(
             "expected a `(def name (fn [params] body))` form",
             node.pos,
         ));
     };
-    let empty = TypeAliases::new();
-    let mut ir = IrArena::new();
-    let items = items_with_mode(children, &mut ir, &empty, false)?;
-    let Some(first) = items.first() else {
+    let Some(first) = children.first() else {
         return Err(Diagnostic::new("the form is empty", node.pos));
     };
-    let SyntaxKind::Symbol(head) = &first.node.kind else {
+    let SyntaxKind::Symbol(head) = &first.kind else {
         return Err(Diagnostic::new(
             "expected `(def name (fn [params] body))`",
-            first.node.pos,
+            first.pos,
         ));
     };
     if head.as_ref() != "def" {
@@ -2337,10 +2521,14 @@ pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, Syntax)> {
             format!(
                 "unknown module form `{head}`; expected `def`, `defsig`, `deftype`, `defdata`, `defsyntax` or `include`"
             ),
-            first.node.pos,
+            first.pos,
         ));
     }
-    let [_, name_item, body_item] = items.as_slice() else {
+    let (flags, consumed) = parse_def_meta_tags(&children[1..], DefMetaKind::Def)?;
+    let empty = TypeAliases::new();
+    let mut ir = IrArena::new();
+    let items = items_with_mode(&children[1 + consumed..], &mut ir, &empty, false)?;
+    let [name_item, body_item] = items.as_slice() else {
         return Err(Diagnostic::new(
             "def takes a name and a function form: (def name (fn [params] body))",
             node.pos,
@@ -2357,7 +2545,7 @@ pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, Syntax)> {
             name_item.node.pos,
         ));
     };
-    Ok((Arc::clone(def_name), body_item.node.clone()))
+    Ok((Arc::clone(def_name), flags.private, body_item.node.clone()))
 }
 
 #[cfg(feature = "modules")]

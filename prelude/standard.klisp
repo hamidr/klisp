@@ -83,9 +83,17 @@
    (recover (some ?expr) _ nil)))
 
 (defsyntax defn
+  ([^:private ?name [?params ...] ?body ?more ...]
+   (def ^:private ?name (fn [?params ...] ?body ?more ...)))
+  ([^:private ?name ?hint [?params ...] ?body ?more ...]
+   (def ^:private ?name (fn ?hint [?params ...] ?body ?more ...)))
+  ([^:private ?name ^ ?hint [?params ...] ?body ?more ...]
+   (def ^:private ?name (fn ^ ?hint [?params ...] ?body ?more ...)))
   ([?name [?params ...] ?body ?more ...]
    (def ?name (fn [?params ...] ?body ?more ...)))
   ([?name ?hint [?params ...] ?body ?more ...]
    (def ?name (fn ?hint [?params ...] ?body ?more ...)))
   ([?name ^ ?hint [?params ...] ?body ?more ...]
-   (def ?name (fn ^ ?hint [?params ...] ?body ?more ...))))
+   (def ?name (fn ^ ?hint [?params ...] ?body ?more ...)))
+  ([?a ?b ?c ?d ?rest ...]
+   (def ?a ?b ?c ?d ?rest ...)))

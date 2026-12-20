@@ -316,12 +316,30 @@ pub(crate) struct ParamNode {
 pub(crate) enum TypeDefEntry {
     Alias {
         rhs: HintId,
+        #[allow(dead_code)]
+        private: bool,
         #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
         pos: Pos,
         source: String,
     },
+    ScriptOpaque {
+        #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
+        underlying: HintId,
+        key: bool,
+        ord: bool,
+        #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
+        pos: Pos,
+        #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
+        source: String,
+    },
     Enum {
         enum_id: EnumId,
+        #[allow(dead_code)]
+        private: bool,
+        #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
+        key: bool,
+        #[allow(dead_code)]
+        ord: bool,
         #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
         pos: Pos,
         #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
@@ -803,6 +821,15 @@ impl IrArena {
         &self.enum_variants[s..s + def.variants_len as usize]
     }
 
+    #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
+    #[allow(dead_code)]
+    pub(crate) fn enum_variant_ordinal(&self, id: EnumId, tag: &str) -> Option<u32> {
+        self.enum_variants(id)
+            .iter()
+            .position(|&(v_tag, _, _)| self.str(v_tag) == tag)
+            .map(|idx| u32::try_from(idx).expect("enum variant ordinal overflow"))
+    }
+
     pub(crate) fn push_sig_effect(&mut self, node: SigEffectRowNode) -> SigEffectRowId {
         let id = u32::try_from(self.sig_effects.len()).expect("sig effect pool overflow");
         self.sig_effects.push(node);
@@ -1212,6 +1239,10 @@ enum DefResolveFrame {
         name: StrId,
         rhs: HintId,
     },
+    ExitScriptOpaque {
+        name: StrId,
+        key: bool,
+    },
     EnterHint {
         hint: HintId,
         owner: String,
@@ -1223,6 +1254,7 @@ enum DefResolveFrame {
     ExitEnum {
         enum_id: EnumId,
         name: StrId,
+        key: bool,
     },
     CheckVariantPayload {
         enum_name: StrId,
@@ -1256,9 +1288,9 @@ pub(crate) fn resolve_type_defs_on_arena(
             continue;
         }
         let (use_pos, entry_src) = match entry {
-            TypeDefEntry::Alias { pos, source, .. } | TypeDefEntry::Enum { pos, source, .. } => {
-                (*pos, source.as_str())
-            }
+            TypeDefEntry::Alias { pos, source, .. }
+            | TypeDefEntry::ScriptOpaque { pos, source, .. }
+            | TypeDefEntry::Enum { pos, source, .. } => (*pos, source.as_str()),
             TypeDefEntry::Opaque { .. } => (Pos::default(), ""),
         };
         frames.push(DefResolveFrame::EnterAlias {
@@ -1336,12 +1368,31 @@ pub(crate) fn resolve_type_defs_on_arena(
                                 owner: source.clone(),
                             });
                         }
+                        TypeDefEntry::ScriptOpaque {
+                            underlying,
+                            key,
+                            source,
+                            ..
+                        } => {
+                            frames.push(DefResolveFrame::ExitScriptOpaque { name, key: *key });
+                            frames.push(DefResolveFrame::EnterHint {
+                                hint: *underlying,
+                                owner: source.clone(),
+                            });
+                        }
                         TypeDefEntry::Enum {
-                            enum_id, source, ..
+                            enum_id,
+                            key,
+                            source,
+                            ..
                         } => {
                             let enum_id = *enum_id;
                             let variants = ir.enum_variants(enum_id);
-                            frames.push(DefResolveFrame::ExitEnum { enum_id, name });
+                            frames.push(DefResolveFrame::ExitEnum {
+                                enum_id,
+                                name,
+                                key: *key,
+                            });
                             for &(tag, payload, payload_pos) in variants.iter().rev() {
                                 if let Some(p_hint) = payload {
                                     frames.push(DefResolveFrame::CheckVariantPayload {
@@ -1389,6 +1440,21 @@ pub(crate) fn resolve_type_defs_on_arena(
                     states.insert(name, VisitState::Done(meta));
                     vals.push(ev);
                 }
+                DefResolveFrame::ExitScriptOpaque { name, key } => {
+                    let ev = vals.pop().expect("script opaque eval");
+                    let opaque_name = arena.intern_arc_name(ir.str_arc(name));
+                    let ty = arena.intern_opaque(opaque_name);
+                    let is_concrete_boundary = ev.is_concrete_boundary && !ev.has_open;
+                    let meta = AliasMeta {
+                        resolved: ResolvedAlias::Closed(ty),
+                        has_open: false,
+                        first_forbidden: None,
+                        is_concrete_boundary,
+                        is_key_type: key,
+                    };
+                    states.insert(name, VisitState::Done(meta));
+                    vals.push(HintEval::scalar(ty, is_concrete_boundary, key));
+                }
                 DefResolveFrame::CheckVariantPayload {
                     enum_name,
                     tag,
@@ -1408,7 +1474,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                         .with_source(owner.as_str()));
                     }
                 }
-                DefResolveFrame::ExitEnum { enum_id, name } => {
+                DefResolveFrame::ExitEnum { enum_id, name, key } => {
                     let variants = ir.enum_variants(enum_id);
                     let payload_count = variants.iter().filter(|(_, p, _)| p.is_some()).count();
                     let start = vals.len() - payload_count;
@@ -1438,10 +1504,10 @@ pub(crate) fn resolve_type_defs_on_arena(
                         has_open: false,
                         first_forbidden: None,
                         is_concrete_boundary: all_concrete,
-                        is_key_type: false,
+                        is_key_type: key,
                     };
                     states.insert(name, VisitState::Done(meta));
-                    vals.push(HintEval::scalar(ty, all_concrete, false));
+                    vals.push(HintEval::scalar(ty, all_concrete, key));
                 }
                 DefResolveFrame::EnterHint { hint, owner } => match ir.hint(hint) {
                     HintNode::Int => vals.push(HintEval::scalar(TypeId::INT, true, true)),
@@ -1916,7 +1982,7 @@ pub(crate) fn resolve_hint_into_arena(
                                     }
                                 }
                             }
-                            TypeDefEntry::Opaque { .. } => {
+                            TypeDefEntry::Opaque { .. } | TypeDefEntry::ScriptOpaque { .. } => {
                                 let opaque_name = arena.intern_name(name_str);
                                 let ty = arena.intern_opaque(opaque_name);
                                 closed_memo.insert(alias_name_id, ty);
@@ -2179,7 +2245,11 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
                                 Some(TypeDefEntry::Alias { rhs, .. }) => {
                                     tasks.push(Task::Hint(HintSource::Alias, *rhs));
                                 }
-                                Some(TypeDefEntry::Enum { .. } | TypeDefEntry::Opaque { .. })
+                                Some(
+                                    TypeDefEntry::Enum { .. }
+                                    | TypeDefEntry::Opaque { .. }
+                                    | TypeDefEntry::ScriptOpaque { .. },
+                                )
                                 | None => out.push_str(name_str),
                             }
                         } else {

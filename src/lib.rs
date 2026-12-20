@@ -87,6 +87,8 @@ mod value_drop_tests;
 mod value_eq_tests;
 #[cfg(test)]
 mod value_text_tests;
+#[cfg(all(test, any(feature = "modules", feature = "include")))]
+mod visibility_tests;
 
 pub use artifact::{
     artifact_expanded_text, artifact_expanded_text_with, artifact_fallback_info,

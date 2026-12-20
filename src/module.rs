@@ -1229,10 +1229,10 @@ fn expand_top_level_def(
     dialect: &Dialect,
     local_macros: &[(String, Syntax)],
     form: Syntax,
-) -> Result<(Arc<str>, Syntax), Diagnostic> {
+) -> Result<(Arc<str>, bool, Syntax), Diagnostic> {
     {
         if is_def_form(&form) {
-            let (def_name, body) = lower::parse_def_header(&form)?;
+            let (def_name, private, body) = lower::parse_def_header(&form)?;
             let expanded_body = crate::macros::expand_reserving(
                 dialect.prelude_macros()?,
                 local_macros
@@ -1242,7 +1242,7 @@ fn expand_top_level_def(
                 body,
                 dialect.expansion_limits,
             )?;
-            Ok((def_name, expanded_body))
+            Ok((def_name, private, expanded_body))
         } else {
             let expanded_form = crate::macros::expand_reserving(
                 dialect.prelude_macros()?,
@@ -1333,31 +1333,39 @@ fn compile_collected(
 
     let mut lowered_defs = Vec::with_capacity(raw_forms.len());
     let mut def_sources = Vec::with_capacity(raw_forms.len());
+    let mut def_privates = Vec::with_capacity(raw_forms.len());
     let mut expanded_texts = BTreeMap::new();
     let mut def_metas = BTreeMap::new();
     for raw in raw_forms {
         let written_at = raw.form.pos;
-        let (def_name, expanded_body, reserve_pos) = if let Some(def_name) = raw.pre_named {
-            let expanded_body = if raw.pre_expanded {
-                raw.form
-            } else {
-                crate::macros::expand_reserving(
-                    dialect.prelude_macros()?,
-                    local_macros
-                        .iter()
-                        .map(|(s, d)| (s.as_str(), Some(s.as_str()), d)),
-                    &dialect.reserved_names,
-                    raw.form,
-                    dialect.expansion_limits,
+        let (def_name, def_private, expanded_body, reserve_pos) =
+            if let Some(def_name) = raw.pre_named {
+                let expanded_body = if raw.pre_expanded {
+                    raw.form
+                } else {
+                    crate::macros::expand_reserving(
+                        dialect.prelude_macros()?,
+                        local_macros
+                            .iter()
+                            .map(|(s, d)| (s.as_str(), Some(s.as_str()), d)),
+                        &dialect.reserved_names,
+                        raw.form,
+                        dialect.expansion_limits,
+                    )
+                    .map_err(|d| d.with_source_if_none(&raw.source_name))?
+                };
+                (
+                    def_name,
+                    false,
+                    expanded_body,
+                    crate::ast::Pos { line: 1, col: 1 },
                 )
-                .map_err(|d| d.with_source_if_none(&raw.source_name))?
+            } else {
+                let (def_name, def_private, expanded_body) =
+                    expand_top_level_def(dialect, &local_macros, raw.form)
+                        .map_err(|d| d.with_source_if_none(&raw.source_name))?;
+                (def_name, def_private, expanded_body, written_at)
             };
-            (def_name, expanded_body, crate::ast::Pos { line: 1, col: 1 })
-        } else {
-            let (def_name, expanded_body) = expand_top_level_def(dialect, &local_macros, raw.form)
-                .map_err(|d| d.with_source_if_none(&raw.source_name))?;
-            (def_name, expanded_body, written_at)
-        };
         let reservation = lower::Reservation::new(reserved, &raw.source_name);
         reservation
             .check(&def_name, reserve_pos)
@@ -1414,6 +1422,7 @@ fn compile_collected(
         def_metas.insert(Arc::clone(&def_name), meta);
         lowered_defs.push((def_name, lam_id));
         def_sources.push(Some(Arc::from(raw.source_name.as_str())));
+        def_privates.push(def_private);
     }
 
     for (sig_name, sig) in &sig_map {
