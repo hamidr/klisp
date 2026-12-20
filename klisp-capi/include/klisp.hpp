@@ -1250,6 +1250,29 @@ class Signature
         [&](bool *out, klisp_error **error) { return klisp_signature_get_io(raw(), out, error); });
   }
 
+  /// Whether the effects row carries untagged `io` (an untagged IO command,
+  /// pipe terminal, or unrestricted `! #{io}` annotation).
+  result<bool> io_untagged() const {
+    return detail::read<bool>([&](bool *out, klisp_error **error) {
+      return klisp_signature_get_io_untagged(raw(), out, error);
+    });
+  }
+
+  /// Number of host-defined IO capability labels in the effects row.
+  result<std::size_t> io_capability_count() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_signature_get_io_capability_count(raw(), out, error);
+    });
+  }
+
+  /// Host-defined IO capability label `index` (sorted), borrowed from this
+  /// `Signature` while it lives.
+  result<std::string_view> io_capability(std::size_t index) const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_signature_get_io_capability(raw(), index, text, len, error);
+    });
+  }
+
   /// The types the function may `fail` with, ordered by their text form.
   result<std::vector<Type>> fails() const {
     return types(klisp_signature_get_fail_count, klisp_signature_get_fail);
@@ -1782,6 +1805,20 @@ class DialectBuilder
     return detail::to_result(
         klisp_dialect_builder_add_command(raw(), name.data(), name.size(), handles.data(),
                                           handles.size(), ret.raw(), &error),
+        error);
+  }
+
+  /// Registers the host io command `name` with its parameter types, return
+  /// type, and host-defined IO capability labels.
+  result<void> command(std::string_view name, const std::vector<Type> &params, const Type &ret,
+                       const std::vector<std::string_view> &capabilities) {
+    auto handles = detail::raws(params);
+    detail::text_arrays cap_arrays(capabilities);
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_add_command_with_capabilities(
+            raw(), name.data(), name.size(), handles.data(), handles.size(), ret.raw(),
+            cap_arrays.data.data(), cap_arrays.lens.data(), capabilities.size(), &error),
         error);
   }
 

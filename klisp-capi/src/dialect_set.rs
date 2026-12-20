@@ -390,6 +390,68 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_command(
     }
 }
 
+/// Registers a host io command (`Dialect::command`, `io` feature) tagged with
+/// `caps_len` host-defined IO capability labels: capability `i` is the
+/// `cap_lens[i]` UTF-8 bytes at `caps[i]`, copied. `params` may be null when
+/// `len` is 0; `caps` and `cap_lens` may be null when `caps_len` is 0 (which
+/// registers an untagged, fail-closed command, matching
+/// `klisp_dialect_builder_add_command`).
+///
+/// Capability names must be valid klisp symbols (such as `db/read` or `net`)
+/// and must not collide with reserved effect tokens (`io`, `fail`, `|`). An
+/// empty, invalid UTF-8, or invalid capability name, or any invalid command
+/// argument, returns `KLISP_STATUS_INVALID_ARGUMENT` and registers nothing.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `name` is null or valid for reading `name_len` bytes. `params` is null
+/// or valid for reading `len` pointers, each null or a live type handle.
+/// `ret` is null or a live type handle. `caps` and `cap_lens` are null or
+/// valid for reading `caps_len` items; each `caps[i]` is null or valid for
+/// reading `cap_lens[i]` bytes. `out_error` is null or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_add_command_with_capabilities(
+    builder: *mut klisp_dialect_builder,
+    name: *const c_char,
+    name_len: usize,
+    params: *const *const klisp_type,
+    len: usize,
+    ret: *const klisp_type,
+    caps: *const *const c_char,
+    cap_lens: *const usize,
+    caps_len: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            let name = non_empty(text_arg(name, name_len, "name")?, "name")?.to_string();
+            let params = types_arg(params, len, "params")?
+                .iter()
+                .enumerate()
+                .map(|(index, param)| command_type(param, &format!("params[{index}]")))
+                .collect::<Result<Vec<_>, klisp_error>>()?;
+            let ret = command_type(&type_arg(ret, "ret")?, "ret")?;
+            let caps = names_arg(caps, cap_lens, caps_len, "cap")?
+                .map(|cap| {
+                    let (what, cap) = cap?;
+                    let cap = non_empty(cap, &what)?;
+                    klisp::Dialect::new()
+                        .io_capability(cap)
+                        .validate_io_capabilities()
+                        .map_err(|diag| {
+                            klisp_error::invalid_argument(format!("{what}: {}", diag.message))
+                        })?;
+                    Ok(cap.to_string())
+                })
+                .collect::<Result<Vec<_>, klisp_error>>()?;
+            let sig = CommandSig::new(name, params, ret).with_io_capabilities(caps);
+            builder.update(|dialect| dialect.command(sig));
+            Ok(())
+        })
+    }
+}
+
 /// Registers a host pipe stream source (`Dialect::pipe_source`, `pipe`
 /// feature): its name is the `name_len` bytes of UTF-8 at `name`, its
 /// parameter types the `len` types in `params`, and its stream element type

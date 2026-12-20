@@ -1,28 +1,38 @@
+use std::ffi::c_char;
 use std::ptr;
 
 use klisp::{BoundaryType, Signature};
 
 use crate::error::klisp_error;
 use crate::guard::value_guard;
-use crate::handle::{at, read};
+use crate::handle::{at, read, read_text};
 use crate::status::klisp_status;
-use crate::string::klisp_string;
+use crate::string::{NulText, klisp_string};
 use crate::type_node::TypeNode;
 use crate::types::klisp_type;
 
 /// The inferred signature of a compiled function: parameter types, return
-/// type and effects row (`io` and the types it may `fail` with). Opaque and
-/// read-only. The caller owns it and frees it with `klisp_signature_free`;
-/// the types read from it are new handles that outlive it. Threads may read
-/// one handle concurrently; freeing it must not race with a read.
+/// type and effects row (`io`, host-defined IO capability labels, and the
+/// types it may `fail` with). Opaque and read-only. The caller owns it and
+/// frees it with `klisp_signature_free`; the types read from it are new
+/// handles that outlive it. Threads may read one handle concurrently; freeing
+/// it must not race with a read.
 #[allow(non_camel_case_types)]
 pub struct klisp_signature {
     signature: Signature,
+    io_caps: Vec<NulText>,
 }
 
 impl klisp_signature {
     pub(crate) fn into_raw(signature: Signature) -> *mut klisp_signature {
-        Box::into_raw(Box::new(klisp_signature { signature }))
+        let io_caps = signature
+            .effects
+            .io_caps
+            .iter()
+            .cloned()
+            .map(NulText::new)
+            .collect();
+        Box::into_raw(Box::new(klisp_signature { signature, io_caps }))
     }
 }
 
@@ -155,6 +165,76 @@ pub unsafe extern "C" fn klisp_signature_get_io(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe { read_signature(signature, out, false, out_error, |sig| Ok(sig.effects.io)) }
+}
+
+/// Writes whether the effects row carries untagged `io` (an untagged IO
+/// command, a pipe terminal, or an unrestricted `! #{io}` annotation) to
+/// `*out`.
+///
+/// # Safety
+///
+/// `signature` is null or a live signature handle. `out` and `out_error`
+/// are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_signature_get_io_untagged(
+    signature: *const klisp_signature,
+    out: *mut bool,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_signature(signature, out, false, out_error, |sig| {
+            Ok(sig.effects.io_untagged)
+        })
+    }
+}
+
+/// Writes the number of host-defined IO capability labels in the effects row
+/// to `*out`.
+///
+/// # Safety
+///
+/// `signature` is null or a live signature handle. `out` and `out_error`
+/// are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_signature_get_io_capability_count(
+    signature: *const klisp_signature,
+    out: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(signature, "signature", out, 0, out_error, |sig| {
+            Ok(sig.io_caps.len())
+        })
+    }
+}
+
+/// Writes host-defined IO capability label `index` (sorted bytewise) to
+/// `*out_name` and its byte length to `*out_len`: UTF-8, borrowed from
+/// `signature` until `klisp_signature_free(signature)`. A NUL byte follows
+/// the name, so it also reads as a C string, but the length is authoritative.
+///
+/// # Safety
+///
+/// `signature` is null or a live signature handle. `out_name`, `out_len` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_signature_get_io_capability(
+    signature: *const klisp_signature,
+    index: usize,
+    out_name: *mut *const c_char,
+    out_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_text(
+            signature,
+            "signature",
+            out_name,
+            out_len,
+            out_error,
+            |sig| at(sig.io_caps.get(index), index, sig.io_caps.len()).map(NulText::as_str),
+        )
+    }
 }
 
 /// Writes the number of failure types in the effects row, the distinct

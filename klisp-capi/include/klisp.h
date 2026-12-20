@@ -309,10 +309,11 @@ typedef struct klisp_pure_call_ctx klisp_pure_call_ctx;
 
 /**
  * The inferred signature of a compiled function: parameter types, return
- * type and effects row (`io` and the types it may `fail` with). Opaque and
- * read-only. The caller owns it and frees it with `klisp_signature_free`;
- * the types read from it are new handles that outlive it. Threads may read
- * one handle concurrently; freeing it must not race with a read.
+ * type and effects row (`io`, host-defined IO capability labels, and the
+ * types it may `fail` with). Opaque and read-only. The caller owns it and
+ * frees it with `klisp_signature_free`; the types read from it are new
+ * handles that outlive it. Threads may read one handle concurrently; freeing
+ * it must not race with a read.
  */
 typedef struct klisp_signature klisp_signature;
 
@@ -1841,6 +1842,39 @@ klisp_status klisp_dialect_builder_add_command(klisp_dialect_builder *builder,
                                                klisp_error **out_error);
 
 /**
+ * Registers a host io command (`Dialect::command`, `io` feature) tagged with
+ * `caps_len` host-defined IO capability labels: capability `i` is the
+ * `cap_lens[i]` UTF-8 bytes at `caps[i]`, copied. `params` may be null when
+ * `len` is 0; `caps` and `cap_lens` may be null when `caps_len` is 0 (which
+ * registers an untagged, fail-closed command, matching
+ * `klisp_dialect_builder_add_command`).
+ *
+ * Capability names must be valid klisp symbols (such as `db/read` or `net`)
+ * and must not collide with reserved effect tokens (`io`, `fail`, `|`). An
+ * empty, invalid UTF-8, or invalid capability name, or any invalid command
+ * argument, returns `KLISP_STATUS_INVALID_ARGUMENT` and registers nothing.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `name` is null or valid for reading `name_len` bytes. `params` is null
+ * or valid for reading `len` pointers, each null or a live type handle.
+ * `ret` is null or a live type handle. `caps` and `cap_lens` are null or
+ * valid for reading `caps_len` items; each `caps[i]` is null or valid for
+ * reading `cap_lens[i]` bytes. `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dialect_builder_add_command_with_capabilities(klisp_dialect_builder *builder,
+                                                                 const char *name,
+                                                                 size_t name_len,
+                                                                 const klisp_type *const *params,
+                                                                 size_t len,
+                                                                 const klisp_type *ret,
+                                                                 const char *const *caps,
+                                                                 const size_t *cap_lens,
+                                                                 size_t caps_len,
+                                                                 klisp_error **out_error);
+
+/**
  * Registers a host pipe stream source (`Dialect::pipe_source`, `pipe`
  * feature): its name is the `name_len` bytes of UTF-8 at `name`, its
  * parameter types the `len` types in `params`, and its stream element type
@@ -3361,6 +3395,50 @@ klisp_status klisp_signature_get_return_optional(const klisp_signature *signatur
 klisp_status klisp_signature_get_io(const klisp_signature *signature,
                                     bool *out,
                                     klisp_error **out_error);
+
+/**
+ * Writes whether the effects row carries untagged `io` (an untagged IO
+ * command, a pipe terminal, or an unrestricted `! #{io}` annotation) to
+ * `*out`.
+ *
+ * # Safety
+ *
+ * `signature` is null or a live signature handle. `out` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_signature_get_io_untagged(const klisp_signature *signature,
+                                             bool *out,
+                                             klisp_error **out_error);
+
+/**
+ * Writes the number of host-defined IO capability labels in the effects row
+ * to `*out`.
+ *
+ * # Safety
+ *
+ * `signature` is null or a live signature handle. `out` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_signature_get_io_capability_count(const klisp_signature *signature,
+                                                     size_t *out,
+                                                     klisp_error **out_error);
+
+/**
+ * Writes host-defined IO capability label `index` (sorted bytewise) to
+ * `*out_name` and its byte length to `*out_len`: UTF-8, borrowed from
+ * `signature` until `klisp_signature_free(signature)`. A NUL byte follows
+ * the name, so it also reads as a C string, but the length is authoritative.
+ *
+ * # Safety
+ *
+ * `signature` is null or a live signature handle. `out_name`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_signature_get_io_capability(const klisp_signature *signature,
+                                               size_t index,
+                                               const char **out_name,
+                                               size_t *out_len,
+                                               klisp_error **out_error);
 
 /**
  * Writes the number of failure types in the effects row, the distinct

@@ -87,6 +87,8 @@ fn given_a_pure_function_then_params_return_and_an_empty_effects_row_read_back()
     assert_eq!(sig.ret().text(), "(tuple (list int) text)");
     assert!(!sig.flag(klisp_signature_get_return_optional));
     assert!(!sig.flag(klisp_signature_get_io));
+    assert!(!sig.flag(klisp_signature_get_io_untagged));
+    assert_eq!(sig.count(klisp_signature_get_io_capability_count), 0);
     assert_eq!(sig.count(klisp_signature_get_fail_count), 0);
     assert_eq!(sig.text(), signature.to_string());
 }
@@ -134,10 +136,64 @@ fn given_an_io_function_then_the_io_flag_and_return_type_read_back() {
         declare_with(&dialect, "fetch", "(fn [id] (db/fetch id))").expect("io function declares");
     let sig = Sig::of(f.signature());
     assert!(sig.flag(klisp_signature_get_io));
+    assert!(sig.flag(klisp_signature_get_io_untagged));
+    assert_eq!(sig.count(klisp_signature_get_io_capability_count), 0);
     assert_eq!(sig.count(klisp_signature_get_fail_count), 0);
     assert_eq!(sig.param(0).kind(), KLISP_TYPE_KIND_INT);
     assert_eq!(sig.ret().kind(), KLISP_TYPE_KIND_TEXT);
     assert_eq!(sig.text(), "(int) -> text ! {io}");
+}
+
+#[test]
+fn given_a_tagged_io_function_then_io_untagged_and_capabilities_read_back() {
+    use std::ffi::c_char;
+    use std::slice;
+
+    use klisp::{BoundaryType, CommandSig, CommandType, Dialect, declare_with};
+
+    let dialect = Dialect::new()
+        .command(
+            CommandSig::new(
+                "db/fetch",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Text),
+            )
+            .with_io_capabilities(["db/read", "audit"]),
+        )
+        .command(CommandSig::new("legacy/ping", vec![], CommandType::unit()));
+
+    let tagged = declare_with(&dialect, "fetch", "(fn [id] (db/fetch id))").expect("declares");
+    let sig = Sig::of(tagged.signature());
+    assert!(sig.flag(klisp_signature_get_io));
+    assert!(!sig.flag(klisp_signature_get_io_untagged));
+    assert_eq!(sig.count(klisp_signature_get_io_capability_count), 2);
+    for (index, expected) in [(0, "audit"), (1, "db/read")] {
+        let (mut name, mut len) = (ptr::null::<c_char>(), 0);
+        let status = unsafe {
+            klisp_signature_get_io_capability(
+                sig.ptr(),
+                index,
+                &mut name,
+                &mut len,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, KLISP_STATUS_OK);
+        let bytes = unsafe { slice::from_raw_parts(name.cast::<u8>(), len) };
+        assert_eq!(bytes, expected.as_bytes());
+        assert_eq!(unsafe { *name.add(len) }, 0);
+    }
+
+    let mixed = declare_with(
+        &dialect,
+        "mixed",
+        "(fn [id] (let [_ (legacy/ping)] (db/fetch id)))",
+    )
+    .expect("declares");
+    let mixed_sig = Sig::of(mixed.signature());
+    assert!(mixed_sig.flag(klisp_signature_get_io));
+    assert!(mixed_sig.flag(klisp_signature_get_io_untagged));
+    assert_eq!(mixed_sig.count(klisp_signature_get_io_capability_count), 2);
 }
 
 #[cfg(feature = "modules")]
@@ -224,6 +280,16 @@ fn given_an_index_past_the_end_when_a_param_or_fail_is_read_then_it_is_refused()
         })),
         "index 0 is out of range for length 0"
     );
+    let (mut name, mut len, mut err) = (ptr::dangling(), 9, ptr::null_mut());
+    let status =
+        unsafe { klisp_signature_get_io_capability(sig.ptr(), 0, &mut name, &mut len, &mut err) };
+    assert_eq!(status, KLISP_STATUS_INVALID_ARGUMENT);
+    assert!(name.is_null() && len == 0);
+    assert_eq!(
+        unsafe { &*err }.message_text(),
+        "index 0 is out of range for length 0"
+    );
+    unsafe { crate::error::klisp_error_free(err) };
 }
 
 #[test]
@@ -232,6 +298,7 @@ fn given_a_null_signature_then_every_accessor_returns_invalid_argument_and_clear
     let mut ty = ptr::dangling_mut();
     let (mut count, mut flag) = (9, true);
     let mut string = ptr::dangling_mut();
+    let (mut cap_name, mut cap_len) = (ptr::dangling(), 9);
     let e = ptr::null_mut();
     let statuses = unsafe {
         [
@@ -240,14 +307,17 @@ fn given_a_null_signature_then_every_accessor_returns_invalid_argument_and_clear
             klisp_signature_get_return(null, &mut ty, e),
             klisp_signature_get_return_optional(null, &mut flag, e),
             klisp_signature_get_io(null, &mut flag, e),
+            klisp_signature_get_io_untagged(null, &mut flag, e),
+            klisp_signature_get_io_capability_count(null, &mut count, e),
+            klisp_signature_get_io_capability(null, 0, &mut cap_name, &mut cap_len, e),
             klisp_signature_get_fail_count(null, &mut count, e),
             klisp_signature_get_fail(null, 0, &mut ty, e),
             klisp_signature_to_text(null, &mut string, e),
         ]
     };
     assert!(statuses.iter().all(|s| *s == KLISP_STATUS_INVALID_ARGUMENT));
-    assert!(ty.is_null() && string.is_null());
-    assert_eq!((count, flag), (0, false));
+    assert!(ty.is_null() && string.is_null() && cap_name.is_null());
+    assert_eq!((count, flag, cap_len), (0, false, 0));
     let mut error = ptr::null_mut();
     unsafe { klisp_signature_get_io(null, &mut flag, &mut error) };
     assert_eq!(unsafe { &*error }.message_text(), "signature is null");
@@ -257,6 +327,7 @@ fn given_a_null_signature_then_every_accessor_returns_invalid_argument_and_clear
 #[test]
 fn given_a_null_output_then_every_accessor_returns_invalid_argument() {
     let sig = Sig::of(&declared("(fn [x] (+ x 1))"));
+    let (mut cap_name, mut cap_len) = (ptr::dangling(), 9);
     let e = ptr::null_mut();
     let statuses = unsafe {
         [
@@ -265,12 +336,17 @@ fn given_a_null_output_then_every_accessor_returns_invalid_argument() {
             klisp_signature_get_return(sig.ptr(), ptr::null_mut(), e),
             klisp_signature_get_return_optional(sig.ptr(), ptr::null_mut(), e),
             klisp_signature_get_io(sig.ptr(), ptr::null_mut(), e),
+            klisp_signature_get_io_untagged(sig.ptr(), ptr::null_mut(), e),
+            klisp_signature_get_io_capability_count(sig.ptr(), ptr::null_mut(), e),
+            klisp_signature_get_io_capability(sig.ptr(), 0, ptr::null_mut(), &mut cap_len, e),
+            klisp_signature_get_io_capability(sig.ptr(), 0, &mut cap_name, ptr::null_mut(), e),
             klisp_signature_get_fail_count(sig.ptr(), ptr::null_mut(), e),
             klisp_signature_get_fail(sig.ptr(), 0, ptr::null_mut(), e),
             klisp_signature_to_text(sig.ptr(), ptr::null_mut(), e),
         ]
     };
     assert!(statuses.iter().all(|s| *s == KLISP_STATUS_INVALID_ARGUMENT));
+    assert!(cap_name.is_null() && cap_len == 0);
 }
 
 #[test]

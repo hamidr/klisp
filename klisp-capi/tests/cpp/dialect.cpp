@@ -144,10 +144,68 @@ static void given_an_fs_loader_when_source_includes_a_parent_path_then_it_is_ref
 }
 #endif
 
+static void given_commands_with_io_capabilities_when_declared_then_signature_reports_them() {
+  DialectBuilder builder = OK(DialectBuilder::create());
+  klisp::Type int_t = OK(klisp::Type::integer());
+  klisp::Type text_t = OK(klisp::Type::text());
+  klisp::Type unit_t = OK(klisp::Type::unit());
+
+  OK(builder.command("db/query", {int_t}, text_t, {"db/read"}));
+  OK(builder.command("db/exec", {text_t}, unit_t, {"db/write", "audit"}));
+  OK(builder.command("legacy/ping", {}, unit_t));
+
+  auto empty_cap = builder.command("bad/empty", {}, unit_t, {""});
+  CHECK(!empty_cap && empty_cap.error().kind() == ErrorKind::InvalidArgument);
+  auto reserved_cap = builder.command("bad/io", {}, unit_t, {"io"});
+  CHECK(!reserved_cap && reserved_cap.error().kind() == ErrorKind::InvalidArgument);
+  auto bad_utf8 = builder.command("bad/utf8", {}, unit_t, {std::string_view("\xff", 1)});
+  CHECK(!bad_utf8 && bad_utf8.error().kind() == ErrorKind::InvalidArgument);
+
+  Dialect dialect = OK(builder.build());
+
+  klisp::Signature pure_sig =
+      OK(OK(klisp::declare_with(dialect, "pure_fn", "(fn [^int x] (+ x 1))")).signature());
+  CHECK(!OK(pure_sig.io()));
+  CHECK(!OK(pure_sig.io_untagged()));
+  CHECK(OK(pure_sig.io_capability_count()) == 0);
+  auto pure_oob = pure_sig.io_capability(0);
+  CHECK(!pure_oob && pure_oob.error().kind() == ErrorKind::InvalidArgument);
+
+  klisp::Signature read_sig =
+      OK(OK(klisp::declare_with(dialect, "read_fn", "(fn [^int id] (db/query id))")).signature());
+  CHECK(OK(read_sig.io()));
+  CHECK(!OK(read_sig.io_untagged()));
+  CHECK(OK(read_sig.io_capability_count()) == 1);
+  CHECK(OK(read_sig.io_capability(0)) == "db/read");
+  auto read_oob = read_sig.io_capability(1);
+  CHECK(!read_oob && read_oob.error().kind() == ErrorKind::InvalidArgument);
+
+  klisp::Signature rw_sig =
+      OK(OK(klisp::declare_with(dialect, "rw_fn",
+                                "(fn [^int id] (let [t (db/query id)] (db/exec t)))"))
+             .signature());
+  CHECK(OK(rw_sig.io()));
+  CHECK(!OK(rw_sig.io_untagged()));
+  CHECK(OK(rw_sig.io_capability_count()) == 3);
+  CHECK(OK(rw_sig.io_capability(0)) == "audit");
+  CHECK(OK(rw_sig.io_capability(1)) == "db/read");
+  CHECK(OK(rw_sig.io_capability(2)) == "db/write");
+
+  klisp::Signature mixed_sig =
+      OK(OK(klisp::declare_with(dialect, "mixed_fn",
+                                "(fn [^int id] (let [_ (legacy/ping)] (db/query id)))"))
+             .signature());
+  CHECK(OK(mixed_sig.io()));
+  CHECK(OK(mixed_sig.io_untagged()));
+  CHECK(OK(mixed_sig.io_capability_count()) == 1);
+  CHECK(OK(mixed_sig.io_capability(0)) == "db/read");
+}
+
 int main() {
   RUN(given_builder_settings_when_built_then_the_dialect_reports_them);
   RUN(given_preludes_when_added_then_declarations_may_use_their_macros);
   RUN(given_reserved_names_when_user_source_binds_one_then_it_is_refused);
+  RUN(given_commands_with_io_capabilities_when_declared_then_signature_reports_them);
 #if defined(KLISP_FEATURE_INCLUDE)
   RUN(given_a_function_loader_when_source_includes_a_file_then_the_loader_answers);
   RUN(given_a_loader_that_refuses_when_source_includes_then_the_diagnostic_carries_its_message);

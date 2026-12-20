@@ -87,7 +87,10 @@ pub use dialect_set::{
     KLISP_DEFAULT_MAX_TYPE_NODES, klisp_dialect_builder_reserve_names,
     klisp_dialect_builder_set_source_limits, klisp_dialect_builder_set_type_limits,
 };
-pub use dialect_set::{klisp_dialect_builder_add_command, klisp_dialect_builder_add_opaque_type};
+pub use dialect_set::{
+    klisp_dialect_builder_add_command, klisp_dialect_builder_add_command_with_capabilities,
+    klisp_dialect_builder_add_opaque_type,
+};
 pub use error::{
     KLISP_CALL_ERROR_ARG_TYPE, KLISP_CALL_ERROR_ARITY, KLISP_CALL_ERROR_BODY,
     KLISP_CALL_ERROR_CANCELLED, KLISP_CALL_ERROR_FAILED, KLISP_CALL_ERROR_FUEL,
@@ -171,8 +174,9 @@ pub use pure_fn::{
 };
 pub use signature::{
     klisp_signature, klisp_signature_free, klisp_signature_get_fail,
-    klisp_signature_get_fail_count, klisp_signature_get_io, klisp_signature_get_param,
-    klisp_signature_get_param_count, klisp_signature_get_return,
+    klisp_signature_get_fail_count, klisp_signature_get_io, klisp_signature_get_io_capability,
+    klisp_signature_get_io_capability_count, klisp_signature_get_io_untagged,
+    klisp_signature_get_param, klisp_signature_get_param_count, klisp_signature_get_return,
     klisp_signature_get_return_optional, klisp_signature_to_text,
 };
 pub use status::{

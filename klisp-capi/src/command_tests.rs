@@ -328,3 +328,198 @@ fn given_a_built_dialect_when_the_builder_adds_a_command_later_then_the_dialect_
     assert!(before.dialect().commands().is_empty());
     assert_eq!(builder.build().dialect().commands().len(), 1);
 }
+
+fn add_with_caps(
+    builder: &Builder,
+    name: &str,
+    params: &[&Ty],
+    ret: &Ty,
+    caps: &[&str],
+    error: *mut *mut klisp_error,
+) -> klisp_status {
+    let pointers: Vec<*const klisp_type> = params.iter().map(|param| param.ptr()).collect();
+    let cap_ptrs: Vec<*const c_char> = caps.iter().map(|cap| cap.as_ptr().cast()).collect();
+    let cap_lens: Vec<usize> = caps.iter().map(|cap| cap.len()).collect();
+    unsafe {
+        klisp_dialect_builder_add_command_with_capabilities(
+            builder.ptr(),
+            name.as_ptr().cast(),
+            name.len(),
+            pointers.as_ptr(),
+            pointers.len(),
+            ret.ptr(),
+            cap_ptrs.as_ptr(),
+            cap_lens.as_ptr(),
+            caps.len(),
+            error,
+        )
+    }
+}
+
+#[test]
+fn given_commands_with_capabilities_when_registered_then_dialect_and_signatures_carry_them() {
+    let builder = Builder::new();
+    let (int, text, unit) = (ty(TypeNode::Int), ty(TypeNode::Text), ty(TypeNode::Unit));
+    succeeds(|error| add_with_caps(&builder, "db/query", &[&int], &text, &["db/read"], error));
+    succeeds(|error| {
+        add_with_caps(
+            &builder,
+            "db/exec",
+            &[&text],
+            &unit,
+            &["db/write", "audit"],
+            error,
+        )
+    });
+    succeeds(|error| add_with_caps(&builder, "legacy/empty", &[], &unit, &[], error));
+    succeeds(|error| add(&builder, "legacy/plain", &[], &unit, error));
+
+    let built = builder.build();
+    let expected = vec![
+        CommandSig::new(
+            "db/query",
+            vec![scalar(BoundaryType::Int)],
+            scalar(BoundaryType::Text),
+        )
+        .with_io_capability("db/read"),
+        CommandSig::new(
+            "db/exec",
+            vec![scalar(BoundaryType::Text)],
+            CommandType::unit(),
+        )
+        .with_io_capabilities(["audit", "db/write"]),
+        CommandSig::new("legacy/empty", vec![], CommandType::unit()),
+        CommandSig::new("legacy/plain", vec![], CommandType::unit()),
+    ];
+    assert_eq!(built.dialect().commands(), expected.as_slice());
+
+    assert_eq!(
+        declared_signature(&built, "(fn [^int id] (db/query id))"),
+        Ok("(int) -> text ! {db/read}".to_string())
+    );
+    assert_eq!(
+        declared_signature(&built, "(fn [^int id] (let [t (db/query id)] (db/exec t)))"),
+        Ok("(int) -> unit ! {audit, db/read, db/write}".to_string())
+    );
+    assert_eq!(
+        declared_signature(
+            &built,
+            "(fn [^int id] (let [_ (legacy/plain)] (db/query id)))"
+        ),
+        Ok("(int) -> text ! {io, db/read}".to_string())
+    );
+    assert_eq!(
+        declared_signature(&built, "(fn [] (legacy/empty))"),
+        Ok("() -> unit ! {io}".to_string())
+    );
+}
+
+#[test]
+fn given_invalid_capabilities_when_adding_a_command_then_it_is_refused_and_nothing_is_added() {
+    let builder = Builder::new();
+    let unit = ty(TypeNode::Unit);
+    let name = b"db/op";
+    let b = builder.ptr();
+
+    let bad_utf8: [*const c_char; 1] = [b"\xff".as_ptr().cast()];
+    let bad_utf8_len: [usize; 1] = [1];
+    let null_item: [*const c_char; 1] = [ptr::null()];
+    let one_len: [usize; 1] = [3];
+
+    assert_eq!(
+        refused(|error| unsafe {
+            klisp_dialect_builder_add_command_with_capabilities(
+                b,
+                name.as_ptr().cast(),
+                name.len(),
+                ptr::null(),
+                0,
+                unit.ptr(),
+                ptr::null(),
+                one_len.as_ptr(),
+                1,
+                error,
+            )
+        }),
+        "caps is null but its length is 1"
+    );
+    assert_eq!(
+        refused(|error| unsafe {
+            klisp_dialect_builder_add_command_with_capabilities(
+                b,
+                name.as_ptr().cast(),
+                name.len(),
+                ptr::null(),
+                0,
+                unit.ptr(),
+                null_item.as_ptr(),
+                ptr::null(),
+                1,
+                error,
+            )
+        }),
+        "cap_lens is null but its length is 1"
+    );
+    assert_eq!(
+        refused(|error| unsafe {
+            klisp_dialect_builder_add_command_with_capabilities(
+                b,
+                name.as_ptr().cast(),
+                name.len(),
+                ptr::null(),
+                0,
+                unit.ptr(),
+                null_item.as_ptr(),
+                one_len.as_ptr(),
+                1,
+                error,
+            )
+        }),
+        "caps[0] is null but its length is 3"
+    );
+    assert_eq!(
+        refused(|error| unsafe {
+            klisp_dialect_builder_add_command_with_capabilities(
+                b,
+                name.as_ptr().cast(),
+                name.len(),
+                ptr::null(),
+                0,
+                unit.ptr(),
+                bad_utf8.as_ptr(),
+                bad_utf8_len.as_ptr(),
+                1,
+                error,
+            )
+        }),
+        "caps[0] is not valid UTF-8"
+    );
+    assert_eq!(
+        refused(|error| add_with_caps(&builder, "db/op", &[], &unit, &[""], error)),
+        "caps[0] is empty"
+    );
+    for invalid in ["io", "fail", "|", "db/read/extra", " db/read"] {
+        let msg = refused(|error| add_with_caps(&builder, "db/op", &[], &unit, &[invalid], error));
+        assert!(
+            msg.contains("invalid IO capability"),
+            "expected invalid IO capability error for `{invalid}`, got: {msg}"
+        );
+    }
+    assert!(builder.build().dialect().commands().is_empty());
+
+    succeeds(|error| unsafe {
+        klisp_dialect_builder_add_command_with_capabilities(
+            b,
+            name.as_ptr().cast(),
+            name.len(),
+            ptr::null(),
+            0,
+            unit.ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            error,
+        )
+    });
+    assert_eq!(builder.build().dialect().commands().len(), 1);
+}
