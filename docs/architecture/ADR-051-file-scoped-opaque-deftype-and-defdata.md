@@ -106,13 +106,18 @@ completes `PRD-004-opaque-types` (`2/2`).
      opcodes. Wrapping a non-boundary type (function, `pipe`) is allowed inside
      modules (without `:key`/`:ord`), keeping exposing functions module-private.
    - Opting into `:key` requires the underlying type (for opaque `deftype`) or
-     every variant payload (for `defdata`) to be a valid `Key` type, checked at
-     compile time. Opting into `:ord` requires every wrapped/payload type to
-     satisfy `Want::Ord`, checked at compile time. Extend `Key` with a
-     stack-safe variant key (`Key::Variant { enum_name, tag, payload:
-     Option<Box<Key>> }`, bounded by non-recursive v1 `deftype` / non-recursive
-     keyable `defdata`) and forward `Value::compare` on matching `enum_name`
-     (comparing tag order then payload) when `Want::Ord` holds.
+     every variant payload (for `defdata`) to be a valid non-recursive `Key`
+     type, checked at compile time. Opting into `:ord` requires every
+     wrapped/payload type to satisfy `Want::Ord`, checked at compile time.
+     Extend `Key` with `Key::Variant { enum_name, tag, ordinal, payload:
+     Option<Box<Key>> }` where `ordinal: u32` records the variant's declaration
+     order (`0` for opaque `deftype`; declaration index for `defdata`, so
+     `(defdata Priority #{:key :ord} Low Medium High)` orders `Low < Medium <
+     High`). Forward `Value::compare` on matching `enum_name` by declaration
+     `ordinal` then payload when `Want::Ord` holds. Implement `Drop`, `Clone`,
+     `PartialEq`, and `Ord` iteratively (explicit stacks / `DropDrain`) on both
+     `Key` and `KeyType` so `scripts/callgraph-gate.sh` (ADR-032) gains zero
+     new recursive drop-glue or comparison cycles.
 4. **Trusted nominal host boundary.**
    - Opaque `deftype` exposes a separate `BoundaryType::ScriptOpaque { name:
      String, inner: Box<BoundaryType> }` (and `KeyType::ScriptOpaque { name:
@@ -120,8 +125,15 @@ completes `PRD-004-opaque-types` (`2/2`).
      `KLISP_KEY_KIND_SCRIPT_OPAQUE` in `klisp-capi`), leaving `ADR-050`'s
      `BoundaryType::Opaque(String)` and `KLISP_TYPE_KIND_OPAQUE` unchanged.
    - `defdata` (public or opaque) continues using `BoundaryType::Enum` /
-     `Value::Variant` / `KLISP_TYPE_KIND_ENUM` (plus `KeyType::Enum` when
-     `:key` is opted in).
+     `Value::Variant` / `KLISP_TYPE_KIND_ENUM` (plus `KeyType::Enum` and
+     `KLISP_KEY_KIND_ENUM` when `:key` is opted in).
+   - In `klisp-capi`, add one general key-type triple --
+     `klisp_type_new_map_with_key(const klisp_type *key, const klisp_type
+     *value, ...)`, `klisp_type_new_set_with_key(const klisp_type *key, ...)`,
+     and `klisp_type_get_key_type(const klisp_type *ty, klisp_type **out_key,
+     ...)` -- covering every key type (`int`, `bool`, `text`, `Opaque`,
+     `ScriptOpaque`, `Enum`) uniformly alongside existing `klisp_key_kind`
+     functions.
    - Hosts are trusted to construct and read nominal `Value::Variant` wrappers
      at the boundary; `BoundaryType::matches_value` rejects raw unwrapped
      values and mismatched names.
@@ -152,6 +164,13 @@ completes `PRD-004-opaque-types` (`2/2`).
 - **Emitting synthetic source-origin markers in `:expanded`:** Adds non-standard
   syntax and parser complexity to a post-compilation fallback path already
   guarded by `Signature` equality (`src/artifact.rs:2090`).
+- **Alphabetical tag ordering for `defdata` `:ord`:** Orders `(defdata Priority
+  #{:key :ord} Low Medium High)` as `High < Low < Medium`, surprising authors;
+  declaration-order ordinals match source order naturally.
+- **Per-kind C API map/set constructors (`*_script_opaque`, `*_enum`):**
+  Multiplies C API surface for every new key kind; `klisp_type_new_map_with_key`
+  / `klisp_type_new_set_with_key` / `klisp_type_get_key_type` handles all key
+  types uniformly.
 - **Full module `(export ...)` visibility system:** Out of scope for `PRD-004`
   when `RawForm::source_name` already provides a clean file boundary.
 
@@ -174,9 +193,11 @@ completes `PRD-004-opaque-types` (`2/2`).
   construction or `match`.
 - **G2 Tag-set validation, `:key`/`:ord`, and non-boundary wrapping:** Tests
   verify empty `#{}` / unknown tags / `deftype` without `:opaque` / recursive
-  opaque `deftype` / invalid `:key` or `:ord` on non-key/non-ord payloads /
-  name collisions all fail at compile time; valid `:key` (`map`/`set`) and
-  `:ord` (`<`/`<=`/`>`/`>=`) work for both opaque `deftype` and `defdata`;
+  opaque `deftype` or recursive `:key`/`:ord` `defdata` / invalid `:key` or
+  `:ord` on non-key/non-ord payloads / name collisions all fail at compile
+  time; valid `:key` (`map`/`set`) and declaration-order `:ord`
+  (`<`/`<=`/`>`/`>=`) work for both opaque `deftype` and `defdata`; deep nested
+  `Key`/`KeyType` drops and comparisons pass on a 256 KiB thread (ADR-032);
   wrapping a non-boundary type keeps exposing functions module-private.
 - **G3 Trusted host boundary and C API:** Rust and `klisp-capi` tests verify
   `Signature` reports `ScriptOpaque` (name + inner `BoundaryType`) and keyed
