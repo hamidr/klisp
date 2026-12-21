@@ -61,30 +61,30 @@ pure `klisp` UDF 10,000+ times). Today:
 ## Decision
 
 1. **Direct pure fast path in `eval.rs` and `CompiledFn::call` (`src/eval.rs`, `src/lib.rs`):**
-   - If `self.signature.effects.io` is `true`, `CompiledFn::call` immediately
-     returns `CallError::Body { reason: "IO function must be run with step", ... }`
-     with `fuel_used: 0` (preserving exact existing behavior after `check_args`).
-   - Otherwise, `CompiledFn::call` checks `check_args(args)` and calls a new
-     `eval::eval_pure(&self.program, args, limits)` directly:
-     - Avoids `Journal::new()`, `ChainLimits`, `io::drive_step`, and `args.to_vec()`
-       (pushes `args` directly into the root frame's `locals` slice).
-     - Enforces `ret_optional` / return-type conformance, `Limits` (fuel, depth,
-       pipe operators, memory budget, cancellation), and `m.release_all()` on
-       every exit path (identical semantics to `step` on pure functions).
-   - Add `Machine::reset_for_next_row(&mut self)` (clears `frames`, `stack`,
-     `locals`, resets `used = 0`, releases any charged memory via `release_all()`,
-     preserving allocated `Vec` capacities) so a single `Machine` + `ScratchGuard`
-     runs an entire batch without TLS round-trips per row.
+   - When `self.signature.effects.io` is `true`, `CompiledFn::call` keeps the
+     existing `self.step(...)` fallback (preserving 100% identical `fuel_used`
+     and conditional-branch behavior for IO functions).
+   - When `!self.signature.effects.io` (all pure functions), `CompiledFn::call`
+     checks `check_args(args)` and calls `eval::eval_pure(&self.program, args, self.signature.ret_optional, limits)`
+     directly:
+     - Bypasses `Journal::new()`, `IoCache::new()`, `ChainLimits`,
+       `io::drive_step`, and `args.to_vec()` (writes `args` directly into the
+       root frame's `locals` slice).
+     - Applies `wrap_optional(val, ret_optional)` (matching `src/io.rs:1690-1696`),
+       enforces `Limits` (fuel, depth, pipe operators, memory budget,
+       cancellation), and calls `m.release_all()` on every exit path.
+   - Add `Machine::reset_for_next_row(&mut self)` (calls `release_all()`,
+     clears `frames`, `stack`, `locals`, resets `used = 0`, preserving
+     allocated `Vec` capacities) so a single `Machine` + `ScratchGuard` runs an
+     entire batch without per-row TLS round-trips and returns `CallBudget` /
+     `ByteCap` (`klisp-capi/src/limits.rs:116`) to 0 live bytes before row
+     `k + 1`.
 
 2. **Rust batch API (`src/lib.rs`, `src/eval.rs`):**
-   - `pub struct BatchOutcome`:
-     - `pub results: Vec<Value>` (empty on fail-fast error; `row_count` items on success)
-     - `pub failed_row: Option<usize>` (index `k` of the first failing row on error)
-     - `pub error: Option<CallError>` (error from row `k` on fail-fast failure)
-     - `pub total_fuel_used: u64`
-     (Or `pub struct BatchCallOutcome { pub result: Result<Vec<Value>, BatchRowError>, pub total_fuel_used: u64 }` with `pub struct BatchRowError { pub row: usize, pub error: CallError }` — clean `Result` ergonomics!)
+   - `pub struct BatchRowError { pub row: usize, pub error: CallError }`
+   - `pub struct BatchCallOutcome { pub result: Result<Vec<Value>, BatchRowError>, pub total_fuel_used: u64 }`
    - `CompiledFn::call_batch<R: AsRef<[Value]>>(&self, rows: &[R], limits: &Limits<'_>) -> BatchCallOutcome`:
-     - Fail-fast: rejects IO functions immediately (`row: 0`, `CallError::Body("IO function must be run with step")`, `fuel_used: 0`).
+     - Fail-fast: rejects IO functions immediately (`row: 0`, `CallError::Body("IO function must be run with step")`, `total_fuel_used: 0`).
      - Reuses one `Machine` across all rows; each row gets a fresh fuel budget
        (`limits.fuel`) and releases its temporary VM memory before row `k + 1`;
        the `limits.cancel` callback applies across the whole batch (checked
