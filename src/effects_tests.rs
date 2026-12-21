@@ -882,7 +882,7 @@ fn journal_v2_round_trips_typed_variant_failures_and_reads_v1_string_errors() {
     let mut j = Journal::new();
     let err_val = Value::variant("Err", "NotFound", Some(Value::text("user-1")));
     j.push_failed("get_user", vec![Value::Int(1)], err_val.clone());
-    j.push_error("legacy_cmd", vec![Value::Int(2)], "timeout");
+    j.push_failed("legacy_cmd", vec![Value::Int(2)], Value::text("timeout"));
 
     let text = j.to_text();
     assert!(text.starts_with("{:version 2 "), "{text}");
@@ -890,12 +890,12 @@ fn journal_v2_round_trips_typed_variant_failures_and_reads_v1_string_errors() {
     assert_eq!(decoded, j);
     assert_eq!(decoded.entries()[0].failed, Some(err_val));
     assert_eq!(decoded.entries()[1].failed, Some(Value::text("timeout")));
-    assert_eq!(decoded.entries()[1].error, Some("timeout".to_string()));
 
     let v1 = r#"{:version 1 :entries [{:command "legacy_cmd" :args [2] :error "v1-boom"}]}"#;
-    let decoded_v1 = Journal::from_text(v1).expect("v1 journal decodes");
-    assert_eq!(decoded_v1.entries()[0].failed, Some(Value::text("v1-boom")));
-    assert_eq!(decoded_v1.entries()[0].error, Some("v1-boom".to_string()));
+    assert_eq!(
+        Journal::from_text(v1),
+        Err(crate::JournalError::UnsupportedVersion(1))
+    );
 }
 
 #[test]
@@ -1419,7 +1419,7 @@ fn given_io_only_command_in_recover_when_var_pattern_is_used_then_type_checked_a
     )
     .expect("concrete int recover var on io-only command declares with runtime type guard");
     let mut journal = Journal::new();
-    journal.push_error("cmd", vec![], "boom");
+    journal.push_failed("cmd", vec![], Value::text("boom"));
     let step = int_rec.step(&[], &journal, &ChainLimits::unbounded(DEFAULT_FUEL));
     assert_eq!(
         step.result,

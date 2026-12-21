@@ -236,7 +236,7 @@ typedef struct klisp_io_cache klisp_io_cache;
  * resume (`klisp::Journal`, `io` feature). Opaque and mutable. Create one
  * with `klisp_journal_new` or `klisp_journal_from_text`, append an entry
  * per executed command with `klisp_journal_push`,
- * `klisp_journal_push_failed` or `klisp_journal_push_error`, and free it
+ * `klisp_journal_push_failed`, and free it
  * with `klisp_journal_free`. A journal is not thread-safe: the host
  * serializes every call on one journal, reads included, while any call
  * pushes to it. Text views borrowed from a journal stay valid until the
@@ -2373,27 +2373,6 @@ klisp_status klisp_journal_push_failed(klisp_journal *journal,
                                        klisp_error **out_error);
 
 /**
- * Appends a command that failed with a text message
- * (`Journal::push_error`): `message_len` bytes of UTF-8 at `message`,
- * copied, which replaying the entry fails with as a text failure value.
- * Arguments and failures are as for `klisp_journal_push`; `message` may be
- * null when `message_len` is 0.
- *
- * # Safety
- *
- * As for `klisp_journal_push`, with `message` null or valid for reading
- * `message_len` bytes in place of `result`.
- */
-klisp_status klisp_journal_push_error(klisp_journal *journal,
-                                      const char *command,
-                                      size_t command_len,
-                                      const klisp_value *const *args,
-                                      size_t len,
-                                      const char *message,
-                                      size_t message_len,
-                                      klisp_error **out_error);
-
-/**
  * Appends a completed pipe terminal and its result value to `journal`
  * (`PipeTerminal::to_journal_command` + `Journal::push`, `pipe` feature).
  *
@@ -2423,23 +2402,6 @@ klisp_status klisp_journal_push_pipe_failed(klisp_journal *journal,
                                             const klisp_pipe_terminal *terminal,
                                             const klisp_value *failed,
                                             klisp_error **out_error);
-
-/**
- * Appends a pipe terminal that failed with a text message to `journal`
- * (`PipeTerminal::to_journal_command` + `Journal::push_error`, `pipe`
- * feature).
- *
- * # Safety
- *
- * `journal` is null or a live journal handle no other call uses meanwhile.
- * `terminal` is null or a live handle. `message` is null or valid for reading
- * `message_len` bytes. `out_error` is null or valid for one write.
- */
-klisp_status klisp_journal_push_pipe_error(klisp_journal *journal,
-                                           const klisp_pipe_terminal *terminal,
-                                           const char *message,
-                                           size_t message_len,
-                                           klisp_error **out_error);
 
 /**
  * Writes the number of entries in the journal to `*out_len` (0 on
@@ -2523,7 +2485,7 @@ klisp_status klisp_journal_get_entry_result(const klisp_journal *journal,
 
 /**
  * Writes whether entry `index` records a failure, from
- * `klisp_journal_push_failed` or `klisp_journal_push_error`, to `*out`
+ * `klisp_journal_push_failed`, to `*out`
  * (`false` on failure).
  *
  * # Safety
@@ -2538,8 +2500,8 @@ klisp_status klisp_journal_get_entry_has_failed(const klisp_journal *journal,
 
 /**
  * Writes a new handle to the failure value of entry `index` to
- * `*out_value`: the value given to `klisp_journal_push_failed`, or the
- * message of `klisp_journal_push_error` as text. The caller frees it with
+ * `*out_value`: the value given to `klisp_journal_push_failed`.
+ * The caller frees it with
  * `klisp_value_free`. An entry that did not fail returns
  * `KLISP_STATUS_INVALID_ARGUMENT`: test it first with
  * `klisp_journal_get_entry_has_failed`. Other failures are as for
@@ -3734,7 +3696,7 @@ void klisp_signature_free(klisp_signature *signature);
  * The host drives a chain of steps: it runs each command a
  * `KLISP_STEP_KIND_COMMAND` outcome names, appends the result with
  * `klisp_journal_push` (or the failure with `klisp_journal_push_failed`
- * or `klisp_journal_push_error`), and steps again with the same function
+ * `klisp_journal_push_failed`), and steps again with the same function
  * and arguments until the outcome is `KLISP_STEP_KIND_DONE`. A pure
  * function steps as Rust does: done at once with an empty journal, a
  * `JOURNAL` call error with a non-empty one.

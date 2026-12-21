@@ -51,9 +51,6 @@ pub(crate) fn to_text(journal: &Journal) -> String {
         if let Some(failed) = &entry.failed {
             out.push_str("] :failed ");
             write_value(&mut out, failed);
-        } else if let Some(err) = &entry.error {
-            out.push_str("] :failed ");
-            write_str(&mut out, err);
         } else {
             out.push_str("] :result ");
             write_value(&mut out, &entry.result);
@@ -101,7 +98,7 @@ fn decode_root(node: Option<&Node>, limits: SourceLimits) -> Result<Journal, Jou
             ":version must be an int".to_string(),
         ));
     };
-    if ver != 1 && ver != JOURNAL_VERSION {
+    if ver != JOURNAL_VERSION {
         return Err(JournalError::UnsupportedVersion(ver));
     }
     let Some(entries_node) = find_field(pairs, "entries") else {
@@ -116,7 +113,7 @@ fn decode_root(node: Option<&Node>, limits: SourceLimits) -> Result<Journal, Jou
     };
     let mut journal = Journal::new();
     for entry_node in entry_nodes {
-        match decode_entry(entry_node, ver, limits)? {
+        match decode_entry(entry_node, limits)? {
             DecodedEntry::Ok(cmd, args, result) => journal.push(cmd, args, result),
             DecodedEntry::Failed(cmd, args, val) => journal.push_failed(cmd, args, val),
         }
@@ -129,11 +126,7 @@ enum DecodedEntry {
     Failed(String, Vec<Value>, Value),
 }
 
-fn decode_entry(
-    node: &Node,
-    version: i64,
-    limits: SourceLimits,
-) -> Result<DecodedEntry, JournalError> {
+fn decode_entry(node: &Node, limits: SourceLimits) -> Result<DecodedEntry, JournalError> {
     let NodeKind::Map(pairs, _) = &node.kind else {
         return Err(JournalError::InvalidFormat(
             "entry must be a map".to_string(),
@@ -162,18 +155,7 @@ fn decode_entry(
         args.push(decode_value(a, limits)?);
     }
     let cmd = unescape_str(cmd).map_err(|e| JournalError::InvalidFormat(e.to_string()))?;
-    if version == 1 {
-        if let Some(err_node) = find_field(pairs, "error") {
-            let NodeKind::Str(err_str) = &err_node.kind else {
-                return Err(JournalError::InvalidFormat(
-                    "entry :error must be a string".to_string(),
-                ));
-            };
-            let msg =
-                unescape_str(err_str).map_err(|e| JournalError::InvalidFormat(e.to_string()))?;
-            return Ok(DecodedEntry::Failed(cmd, args, Value::text(&msg)));
-        }
-    } else if let Some(failed_node) = find_field(pairs, "failed") {
+    if let Some(failed_node) = find_field(pairs, "failed") {
         let val = decode_value(failed_node, limits)?;
         return Ok(DecodedEntry::Failed(cmd, args, val));
     }
@@ -220,13 +202,13 @@ mod record_journal_tests {
 
     #[test]
     fn given_journal_with_mixed_record_and_map_keys_or_duplicate_keys_when_decoded_then_rejected() {
-        let mixed = r#"{:version 1 :entries [{:command "c" :args [] :result {:a 1 "b" 2}}]}"#;
+        let mixed = r#"{:version 2 :entries [{:command "c" :args [] :result {:a 1 "b" 2}}]}"#;
         assert!(matches!(
             from_text(mixed),
             Err(JournalError::InvalidFormat(_))
         ));
 
-        let dup = r#"{:version 1 :entries [{:command "c" :args [] :result {:a 1 :a 2}}]}"#;
+        let dup = r#"{:version 2 :entries [{:command "c" :args [] :result {:a 1 :a 2}}]}"#;
         assert!(matches!(
             from_text(dup),
             Err(JournalError::InvalidFormat(_))
@@ -290,13 +272,13 @@ mod record_journal_tests {
         assert_eq!(decoded.entries()[0].result, nested);
 
         let bad_empty =
-            r#"{:version 1 :entries [{:command "c" :args [] :result (variant "" "Tag")}]}"#;
+            r#"{:version 2 :entries [{:command "c" :args [] :result (variant "" "Tag")}]}"#;
         assert!(matches!(
             from_text(bad_empty),
             Err(JournalError::InvalidFormat(_))
         ));
         let bad_arity =
-            r#"{:version 1 :entries [{:command "c" :args [] :result (variant "Event")}]}"#;
+            r#"{:version 2 :entries [{:command "c" :args [] :result (variant "Event")}]}"#;
         assert!(matches!(
             from_text(bad_arity),
             Err(JournalError::InvalidFormat(_))

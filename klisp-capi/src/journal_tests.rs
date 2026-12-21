@@ -119,27 +119,6 @@ fn push_failed(
     })
 }
 
-fn push_error(
-    journal: &Owned,
-    command: &str,
-    args: &[Value],
-    message: &[u8],
-) -> Result<(), Failure> {
-    let args = Handles::of(args);
-    done(|error| unsafe {
-        klisp_journal_push_error(
-            journal.0,
-            command.as_ptr().cast(),
-            command.len(),
-            args.ptr(),
-            args.len(),
-            message.as_ptr().cast(),
-            message.len(),
-            error,
-        )
-    })
-}
-
 fn from_text(text: &[u8]) -> Result<Owned, Failure> {
     produced(|out, error| unsafe {
         klisp_journal_from_text(text.as_ptr().cast(), text.len(), out, error)
@@ -184,12 +163,12 @@ fn sample() -> (Owned, Journal) {
     )
     .unwrap();
     push_failed(&journal, "pay", &[row()], &declined()).unwrap();
-    push_error(&journal, "mail", &[], b"smtp down").unwrap();
+    push_failed(&journal, "mail", &[], &Value::text("smtp down")).unwrap();
     push(&journal, "log", &[Value::text("ok")], &Value::Unit).unwrap();
     let mut rust = Journal::new();
     rust.push("db/get", vec![Value::Int(1), Value::text("users")], row());
     rust.push_failed("pay", vec![row()], declined());
-    rust.push_error("mail", vec![], "smtp down");
+    rust.push_failed("mail", vec![], Value::text("smtp down"));
     rust.push("log", vec![Value::text("ok")], Value::Unit);
     (journal, rust)
 }
@@ -428,29 +407,13 @@ fn given_null_or_invalid_arguments_when_pushing_then_the_push_is_refused_and_add
     );
     assert_eq!(
         refused_push(|journal, error| unsafe {
-            klisp_journal_push_error(
-                journal,
-                cmd.as_ptr().cast(),
-                3,
-                values.ptr(),
-                1,
-                bad.as_ptr().cast(),
-                1,
-                error,
-            )
-        }),
-        "message is not valid UTF-8"
-    );
-    assert_eq!(
-        refused_push(|journal, error| unsafe {
-            klisp_journal_push_error(
+            klisp_journal_push_failed(
                 journal,
                 cmd.as_ptr().cast(),
                 3,
                 null_arg.as_ptr(),
                 1,
-                cmd.as_ptr().cast(),
-                3,
+                one,
                 error,
             )
         }),
@@ -474,27 +437,11 @@ fn given_null_or_invalid_arguments_when_pushing_then_the_push_is_refused_and_add
         }),
         "journal is null"
     );
-    assert_eq!(
-        journal_null(&|error| unsafe {
-            klisp_journal_push_error(
-                null,
-                cmd.as_ptr().cast(),
-                3,
-                ptr::null(),
-                0,
-                cmd.as_ptr().cast(),
-                3,
-                error,
-            )
-        }),
-        "journal is null"
-    );
 }
 
 #[test]
 fn given_an_empty_command_and_no_args_when_pushing_then_it_is_recorded_as_rust_records_it() {
     let journal = Owned::new();
-    let empty: [u8; 0] = [];
     done(|error| unsafe {
         klisp_journal_push(
             journal.0,
@@ -507,10 +454,10 @@ fn given_an_empty_command_and_no_args_when_pushing_then_it_is_recorded_as_rust_r
         )
     })
     .unwrap();
-    push_error(&journal, "x", &[], &empty).unwrap();
+    push_failed(&journal, "x", &[], &Value::text("")).unwrap();
     let mut rust = Journal::new();
     rust.push("", vec![], Value::Unit);
-    rust.push_error("x", vec![], "");
+    rust.push_failed("x", vec![], Value::text(""));
     assert_eq!(journal.journal(), &rust);
 }
 

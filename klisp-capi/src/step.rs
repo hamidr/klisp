@@ -66,7 +66,7 @@ unsafe fn chained<R>(
 /// The host drives a chain of steps: it runs each command a
 /// `KLISP_STEP_KIND_COMMAND` outcome names, appends the result with
 /// `klisp_journal_push` (or the failure with `klisp_journal_push_failed`
-/// or `klisp_journal_push_error`), and steps again with the same function
+/// `klisp_journal_push_failed`), and steps again with the same function
 /// and arguments until the outcome is `KLISP_STEP_KIND_DONE`. A pure
 /// function steps as Rust does: done at once with an empty journal, a
 /// `JOURNAL` call error with a non-empty one.

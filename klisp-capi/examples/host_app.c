@@ -508,9 +508,11 @@ static void push_charge(klisp_journal *journal, const klisp_value *const *args,
               &error, "klisp_journal_push charge_card");
     klisp_value_free(tx_id);
   } else {
-    expect_ok(klisp_journal_push_error(journal, command, sizeof command - 1, args, 2,
-                                       charge.reason, strlen(charge.reason), &error),
-              &error, "klisp_journal_push_error charge_card");
+    klisp_value *reason = text_value(charge.reason);
+    expect_ok(
+        klisp_journal_push_failed(journal, command, sizeof command - 1, args, 2, reason, &error),
+        &error, "klisp_journal_push_failed charge_card");
+    klisp_value_free(reason);
   }
 }
 

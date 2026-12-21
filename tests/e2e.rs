@@ -423,7 +423,11 @@ fn given_io_module_with_batch_catch_and_update_callbacks_when_restarted_on_every
                         journal.push(command.name, command.args, Value::Int(delta));
                     }
                     "fetch_bonus" => {
-                        journal.push_error(command.name, command.args, "service unavailable");
+                        journal.push_failed(
+                            command.name,
+                            command.args,
+                            Value::text("service unavailable"),
+                        );
                     }
                     other => panic!("unexpected command: {other}"),
                 }

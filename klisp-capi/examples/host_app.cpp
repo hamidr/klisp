@@ -226,7 +226,7 @@ std::string resume_checkout_from_outbox(const DurableOutbox &outbox, std::int64_
   if (charge_response) {
     expect(journal.push("charge_card", args, integer(*charge_response)), "push charge_card");
   } else {
-    expect(journal.push_error("charge_card", args, charge_response.error()), "push_error");
+    expect(journal.push_failed("charge_card", args, text(charge_response.error())), "push_failed");
   }
   std::uint64_t spent = outbox.fuel_spent;
   advance_to_audit(restored, args, journal, cache, spent, audit_ack);

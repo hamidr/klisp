@@ -234,7 +234,7 @@ pub mod app {
         let charge_args = vec![Value::Int(order_id), Value::Int(amount)];
         match charge_response {
             Ok(tx_id) => journal.push("charge_card", charge_args, Value::Int(tx_id)),
-            Err(reason) => journal.push_error("charge_card", charge_args, reason),
+            Err(reason) => journal.push_failed("charge_card", charge_args, Value::text(reason)),
         }
 
         let mut spent = outbox.fuel_spent;

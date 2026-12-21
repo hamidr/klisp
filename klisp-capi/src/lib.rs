@@ -120,12 +120,9 @@ pub use journal::{
     klisp_journal_get_entry_arg, klisp_journal_get_entry_arg_count,
     klisp_journal_get_entry_command, klisp_journal_get_entry_failed,
     klisp_journal_get_entry_has_failed, klisp_journal_get_entry_result, klisp_journal_get_length,
-    klisp_journal_new, klisp_journal_push, klisp_journal_push_error, klisp_journal_push_failed,
-    klisp_journal_to_text,
+    klisp_journal_new, klisp_journal_push, klisp_journal_push_failed, klisp_journal_to_text,
 };
-pub use journal::{
-    klisp_journal_push_pipe, klisp_journal_push_pipe_error, klisp_journal_push_pipe_failed,
-};
+pub use journal::{klisp_journal_push_pipe, klisp_journal_push_pipe_failed};
 pub use limits::{
     KLISP_DEFAULT_FUEL, KLISP_DEFAULT_MAX_DEPTH, KLISP_DEFAULT_MAX_PIPE_OPERATORS,
     klisp_budget_charge_fn, klisp_budget_release_fn, klisp_cancel_fn, klisp_limits,

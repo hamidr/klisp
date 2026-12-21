@@ -1224,7 +1224,6 @@ pub struct JournalEntry {
     pub command: String,
     pub args: Vec<Value>,
     pub result: Value,
-    pub error: Option<String>,
     pub failed: Option<Value>,
 }
 
@@ -1279,39 +1278,16 @@ impl Journal {
             command: command.into(),
             args,
             result,
-            error: None,
             failed: None,
-        });
-    }
-
-    /// Appends a failed command and its error message to the journal.
-    pub fn push_error(
-        &mut self,
-        command: impl Into<String>,
-        args: Vec<Value>,
-        error: impl Into<String>,
-    ) {
-        let msg = error.into();
-        self.entries.push(JournalEntry {
-            command: command.into(),
-            args,
-            result: Value::nil(),
-            failed: Some(Value::text(msg.as_str())),
-            error: Some(msg),
         });
     }
 
     /// Appends a failed command and its typed failure [`Value`] to the journal.
     pub fn push_failed(&mut self, command: impl Into<String>, args: Vec<Value>, value: Value) {
-        let error = match &value {
-            Value::Text(s) => Some(s.to_string()),
-            _ => None,
-        };
         self.entries.push(JournalEntry {
             command: command.into(),
             args,
             result: Value::nil(),
-            error,
             failed: Some(value),
         });
     }
@@ -1794,10 +1770,6 @@ fn replay_entry(
         m.alloc(fail_val.heap_bytes()).map_err(map_stop)?;
         return Ok(Err(fail_val.clone()));
     }
-    if let Some(err_msg) = &entry.error {
-        m.alloc(err_msg.len()).map_err(map_stop)?;
-        return Ok(Err(Value::Text(Arc::from(err_msg.as_str()))));
-    }
     if let Some(sig) = sig {
         if !sig.ret.matches_value(&entry.result) {
             return Err(CallError::ResultType {
@@ -1835,10 +1807,6 @@ fn replay_pipe_entry(
     if let Some(fail_val) = &entry.failed {
         m.alloc(fail_val.heap_bytes()).map_err(map_stop)?;
         return Ok(Err(fail_val.clone()));
-    }
-    if let Some(err_msg) = &entry.error {
-        m.alloc(err_msg.len()).map_err(map_stop)?;
-        return Ok(Err(Value::Text(Arc::from(err_msg.as_str()))));
     }
     if !terminal.matches_result(&entry.result) {
         return Err(CallError::ResultType {

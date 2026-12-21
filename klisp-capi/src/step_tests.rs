@@ -16,7 +16,7 @@ use crate::error::{
 use crate::io_cache::klisp_io_cache_from_text;
 use crate::io_cache::tests::Owned as Cache;
 use crate::journal::tests::{Handles, Owned as JournalHandle, done};
-use crate::journal::{klisp_journal_from_text, klisp_journal_push, klisp_journal_push_error};
+use crate::journal::{klisp_journal_from_text, klisp_journal_push, klisp_journal_push_failed};
 use crate::limits::tests::OwnedLimits;
 use crate::status::{KLISP_STATUS_CALL_ERROR, KLISP_STATUS_INVALID_ARGUMENT};
 use crate::step_outcome::tests::{Issued, Step, read_step};
@@ -218,17 +218,16 @@ fn push(journal: &JournalHandle, name: &str, args: &[Value], result: Value) {
     .expect("the entry is pushed");
 }
 
-fn push_error(journal: &JournalHandle, name: &str, args: &[Value], message: &str) {
-    let args = Handles::of(args);
+fn push_failed_text(journal: &JournalHandle, name: &str, args: &[Value], message: &str) {
+    let (args, failed) = (Handles::of(args), Handles::of(&[Value::text(message)]));
     done(|error| unsafe {
-        klisp_journal_push_error(
+        klisp_journal_push_failed(
             journal.0,
             name.as_ptr().cast(),
             name.len(),
             args.ptr(),
             args.len(),
-            message.as_ptr().cast(),
-            message.len(),
+            *failed.ptr(),
             error,
         )
     })
@@ -316,7 +315,7 @@ fn resume_checkout(outbox: &Outbox, charge: Result<i64, &str>) -> Resumed {
     );
     match charge {
         Ok(tx_id) => push(&journal, "charge_card", &checkout_args(), Value::Int(tx_id)),
-        Err(reason) => push_error(&journal, "charge_card", &checkout_args(), reason),
+        Err(reason) => push_failed_text(&journal, "charge_card", &checkout_args(), reason),
     }
     let audit = step_cached(
         &function,
@@ -342,7 +341,7 @@ fn rust_resume_checkout(outbox: &Outbox, charge: Result<i64, &str>) -> Resumed {
     let args = checkout_args();
     match charge {
         Ok(tx_id) => journal.push("charge_card", args.to_vec(), Value::Int(tx_id)),
-        Err(reason) => journal.push_error("charge_card", args.to_vec(), reason),
+        Err(reason) => journal.push_failed("charge_card", args.to_vec(), Value::text(reason)),
     }
     let mut cached_step = |journal: &Journal, spent: u64| {
         let outcome = function.step_cached(&args, journal, &mut cache, &unbounded(spent));
@@ -518,13 +517,17 @@ fn given_max_steps_below_the_commands_needed_when_stepped_then_it_fails_with_ste
 fn given_a_command_error_with_no_recover_when_stepped_then_the_fail_escapes_with_its_value() {
     let enrich = host_fn("enrich_order", ENRICH_ORDER);
     let (journal, mut rust_journal) = (JournalHandle::new(), Journal::new());
-    push_error(
+    push_failed_text(
         &journal,
         "fetch_profile",
         &[Value::text("usr-42")],
         "profile down",
     );
-    rust_journal.push_error("fetch_profile", vec![Value::text("usr-42")], "profile down");
+    rust_journal.push_failed(
+        "fetch_profile",
+        vec![Value::text("usr-42")],
+        Value::text("profile down"),
+    );
     let failed = step(&enrich, &enrich_args(), &journal, ptr::null(), 0);
     assert_eq!(
         failed,

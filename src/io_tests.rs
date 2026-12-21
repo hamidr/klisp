@@ -178,10 +178,10 @@ fn io_error_channel_recovers_with_recover_and_round_trips_journal_errors() {
     );
 
     let mut j_cmd_err = Journal::new();
-    j_cmd_err.push_error(
+    j_cmd_err.push_failed(
         "post",
         vec![Value::text("https://example.test"), Value::text("hi")],
-        "timeout",
+        Value::text("timeout"),
     );
     let text = j_cmd_err.to_text();
     assert_eq!(
@@ -191,9 +191,10 @@ fn io_error_channel_recovers_with_recover_and_round_trips_journal_errors() {
     let decoded = Journal::from_text(&text).expect("v2 journal with :failed parses");
     assert_eq!(decoded, j_cmd_err);
     let v1_text = r#"{:version 1 :entries [{:command "post" :args ["https://example.test" "hi"] :error "timeout"}]}"#;
-    let decoded_v1 = Journal::from_text(v1_text).expect("v1 journal with :error parses");
-    assert_eq!(decoded_v1, j_cmd_err);
-    assert_eq!(decoded_v1.entries()[0].failed, Some(Value::text("timeout")));
+    assert_eq!(
+        Journal::from_text(v1_text),
+        Err(JournalError::UnsupportedVersion(1))
+    );
 
     let out_cmd_err = f.step(&args, &decoded, &limits);
     assert_eq!(
@@ -747,15 +748,20 @@ fn tuple_codec_and_io_accepts_heterogeneous_tuples_and_round_trips_journal_and_c
 
     // Also verify 0-arg or 1-arg (tuple ...) in journal text is rejected
     assert!(matches!(
-        Journal::from_text(r#"{:version 1 :entries [{:command "c" :args [] :result (tuple 1)}]}"#),
+        Journal::from_text(r#"{:version 2 :entries [{:command "c" :args [] :result (tuple 1)}]}"#),
         Err(JournalError::InvalidFormat(_))
     ));
 }
 
 #[test]
-fn journal_corpus_v1_resumes_and_checks_version() {
+fn journal_corpus_v2_resumes_and_rejects_v1_and_future_versions() {
     let text = include_str!("../tests/corpus/journals/v1/post_and_containers.klisp");
-    let journal = Journal::from_text(text).expect("v1 corpus journal parses");
+    assert_eq!(
+        Journal::from_text(text),
+        Err(JournalError::UnsupportedVersion(1))
+    );
+    let v2_text = text.replacen(":version 1", ":version 2", 1);
+    let journal = Journal::from_text(&v2_text).expect("v2 corpus journal parses");
     assert_eq!(journal.len(), 2);
 
     let dialect = Dialect::new()
@@ -797,12 +803,12 @@ fn journal_corpus_v1_resumes_and_checks_version() {
 }
 
 fn journal_with_arg(arg: &str) -> String {
-    format!(r#"{{:version 1 :entries [{{:command "c" :args [{arg}] :result 1}}]}}"#)
+    format!(r#"{{:version 2 :entries [{{:command "c" :args [{arg}] :result 1}}]}}"#)
 }
 
 #[test]
 fn given_stacked_tags_or_discards_in_a_journal_when_loaded_then_it_is_a_parse_error() {
-    let empty = "{:version 1 :entries []}";
+    let empty = "{:version 2 :entries []}";
     let tagged = format!("{}{empty}", "#a ".repeat(101));
     let discarded = format!("{}{}{empty}", "#_ ".repeat(101), "1 ".repeat(101));
     let tagged_arg = journal_with_arg(&format!("{}1", "#a ".repeat(101)));
@@ -828,7 +834,7 @@ fn given_nested_vectors_past_the_source_nesting_limit_in_a_journal_when_loaded_t
 fn given_brackets_inside_journal_strings_when_loaded_then_they_do_not_count_toward_depth() {
     let opens = "([{".repeat(50);
     let text = format!(
-        r#"{{:version 1 :entries [{{:command "{opens}" :args ["{opens}"] :result "{opens}"}}]}}"#
+        r#"{{:version 2 :entries [{{:command "{opens}" :args ["{opens}"] :result "{opens}"}}]}}"#
     );
     let journal = Journal::from_text(&text).expect("brackets in strings are not nesting");
     let entry = &journal.entries()[0];
@@ -1029,7 +1035,7 @@ fn io_await_eval_and_higher_order_supports_direct_style_let_if_match_loops_batch
     )
     .unwrap();
     let mut catch_journal = Journal::new();
-    catch_journal.push_error("get_bal", vec![Value::Int(1)], "db timeout");
+    catch_journal.push_failed("get_bal", vec![Value::Int(1)], Value::text("db timeout"));
     let c_done = f_catch.step(&[Value::Int(1)], &catch_journal, &limits);
     assert_eq!(c_done.result.unwrap(), StepResult::Done(Value::Int(100)));
 
@@ -1219,7 +1225,7 @@ fn io_await_cache_snapshot_round_trips_vm_frames_across_fold_map_filter_helpers_
         let saved = c_cache.to_text();
         c_cache = IoCache::from_text(&saved).expect("valid complex IoCache snapshot");
         if cmd_name == "get_bal" && cmd_args == vec![Value::Int(999)] {
-            c_journal.push_error(cmd_name, cmd_args, "simulated failure");
+            c_journal.push_failed(cmd_name, cmd_args, Value::text("simulated failure"));
         } else {
             c_journal.push(cmd_name, cmd_args, reply);
         }
@@ -3684,7 +3690,7 @@ fn given_loop_with_await_io_catch_when_command_fails_mid_loop_then_catch_recover
         }
     );
     cache = IoCache::from_text(&cache.to_text()).expect("snapshot after step 1 parses");
-    journal.push_error("fetch", vec![Value::Int(2)], "boom");
+    journal.push_failed("fetch", vec![Value::Int(2)], Value::text("boom"));
 
     let s2 = f.step_cached(&args, &journal, &mut cache, &limits);
     assert_eq!(

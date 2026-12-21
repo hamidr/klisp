@@ -274,10 +274,9 @@ assert_eq!(type_err.pos.map(|p| p.line), Some(2));
   fuel and memory per row while checking `limits.cancel` across the batch.
 - `step`, `step_cached` (`io`): drive `io`-effect workflows under
   `ChainLimits` with `Journal` and `IoCache`. Hosts record successful command
-  results with `Journal::push(command, args, value)`, typed failures (such as
-  `defdata` `Value::Variant` values or pipe-stage failures) with
-  `Journal::push_failed(command, args, value)`, and `text` failures with
-  `Journal::push_error(command, args, message)`.
+  results with `Journal::push(command, args, value)` and typed failures (such as
+  `defdata` `Value::Variant` values, `text` messages, or pipe-stage failures) with
+  `Journal::push_failed(command, args, value)`.
 - `apply_func` and `step_func`: invoke first-class `Func` callbacks
   captured inside `(pipe T)` blueprints under explicit limits.
 

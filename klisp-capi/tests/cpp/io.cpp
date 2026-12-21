@@ -105,7 +105,7 @@ static Journal filled_journal() {
   Journal journal = OK(Journal::create());
   OK(journal.push("fetch_profile", {text("usr-42")}, text("gold")));
   OK(journal.push_failed("charge_card", checkout_args(), integer(7)));
-  OK(journal.push_error("record_audit", {integer(1001), text("paid")}, "audit down"));
+  OK(journal.push_failed("record_audit", {integer(1001), text("paid")}, text("audit down")));
   return journal;
 }
 
@@ -199,7 +199,7 @@ static Resumed resume_checkout(const Outbox &outbox, std::optional<std::int64_t>
   if (tx_id) {
     OK(journal.push("charge_card", checkout_args(), integer(*tx_id)));
   } else {
-    OK(journal.push_error("charge_card", checkout_args(), decline));
+    OK(journal.push_failed("charge_card", checkout_args(), text(decline)));
   }
   std::uint64_t spent = outbox.fuel_spent;
   StepOutcome audit = restored.step_cached(checkout_args(), journal, cache, Limits(), spent);
@@ -331,7 +331,7 @@ static void given_max_steps_below_the_commands_needed_when_stepped_then_it_fails
 
 static void given_a_command_error_with_no_recover_when_stepped_then_the_fail_escapes_with_its_value() {
   Journal journal = OK(Journal::create());
-  OK(journal.push_error("fetch_profile", {text("usr-42")}, "profile down"));
+  OK(journal.push_failed("fetch_profile", {text("usr-42")}, text("profile down")));
   StepOutcome failed = enrich_order().step(enrich_args(), journal);
   CHECK(failed.result.error().call_error() == CallError::Failed);
   CHECK(is_text(failed.result.error().failed_value(), "profile down"));
@@ -365,7 +365,6 @@ static void given_moved_from_handles_when_used_then_each_call_is_refused_without
         ErrorKind::InvalidArgument);
   CHECK(journal.push_failed("fetch_profile", {}, text("b")).error().kind() ==
         ErrorKind::InvalidArgument);
-  CHECK(journal.push_error("fetch_profile", {}, "x").error().kind() == ErrorKind::InvalidArgument);
   CHECK(journal.size().error().kind() == ErrorKind::InvalidArgument);
   CHECK(journal.entry_command(0).error().kind() == ErrorKind::InvalidArgument);
   CHECK(journal.to_text().error().kind() == ErrorKind::InvalidArgument);

@@ -14,7 +14,7 @@ use crate::dialect_set::{
 use crate::error::{klisp_error, klisp_error_free};
 use crate::journal::{
     klisp_journal, klisp_journal_free, klisp_journal_new, klisp_journal_push,
-    klisp_journal_push_pipe, klisp_journal_push_pipe_error, klisp_journal_push_pipe_failed,
+    klisp_journal_push_pipe, klisp_journal_push_pipe_failed,
 };
 use crate::pipe::{
     KLISP_PIPE_HEAD_KIND_EMPTY, KLISP_PIPE_HEAD_KIND_FROM_LIST, KLISP_PIPE_HEAD_KIND_INVALID,
@@ -600,17 +600,12 @@ fn given_an_effectful_stage_callback_when_stepped_with_step_func_and_recovered_t
         );
         assert_eq!(as_int(sub_val), 11);
 
-        let err_msg = "boom";
+        let err_val = crate::value::klisp_value::into_raw(klisp::Value::text("boom"));
         assert_eq!(
-            klisp_journal_push_pipe_error(
-                outer_journal,
-                term,
-                err_msg.as_ptr().cast(),
-                err_msg.len(),
-                ptr::null_mut(),
-            ),
+            klisp_journal_push_pipe_failed(outer_journal, term, err_val, ptr::null_mut()),
             KLISP_STATUS_OK
         );
+        klisp_value_free(err_val);
         let mut resumed = ptr::null_mut();
         assert_eq!(
             klisp_compiled_fn_step(

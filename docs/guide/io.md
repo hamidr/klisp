@@ -77,7 +77,7 @@ assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Bool(true)));
 - **Failures and cleanup**: `(fail expr)` raises any boundary-typed failure
   value (`defdata` tagged unions or `text`); `(recover expr pat body ...)`
   handles matching failures (including failed host commands recorded in the
-  `Journal` via `Journal::push_failed` or `Journal::push_error`) and removes
+  `Journal` via `Journal::push_failed`) and removes
   exhaustively handled failure types from the effect row; `(finally expr
   cleanup)` runs `cleanup` on normal return, `fail`, and `(? nil)` (never on
   runtime errors), discards `cleanup`'s result, and preserves `expr`'s value or

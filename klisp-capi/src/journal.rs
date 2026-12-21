@@ -17,7 +17,7 @@ use crate::value_edn::KLISP_DEFAULT_MAX_SOURCE_BYTES;
 /// resume (`klisp::Journal`, `io` feature). Opaque and mutable. Create one
 /// with `klisp_journal_new` or `klisp_journal_from_text`, append an entry
 /// per executed command with `klisp_journal_push`,
-/// `klisp_journal_push_failed` or `klisp_journal_push_error`, and free it
+/// `klisp_journal_push_failed`, and free it
 /// with `klisp_journal_free`. A journal is not thread-safe: the host
 /// serializes every call on one journal, reads included, while any call
 /// pushes to it. Text views borrowed from a journal stay valid until the
@@ -198,44 +198,6 @@ pub unsafe extern "C" fn klisp_journal_push_failed(
     }
 }
 
-/// Appends a command that failed with a text message
-/// (`Journal::push_error`): `message_len` bytes of UTF-8 at `message`,
-/// copied, which replaying the entry fails with as a text failure value.
-/// Arguments and failures are as for `klisp_journal_push`; `message` may be
-/// null when `message_len` is 0.
-///
-/// # Safety
-///
-/// As for `klisp_journal_push`, with `message` null or valid for reading
-/// `message_len` bytes in place of `result`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_journal_push_error(
-    journal: *mut klisp_journal,
-    command: *const c_char,
-    command_len: usize,
-    args: *const *const klisp_value,
-    len: usize,
-    message: *const c_char,
-    message_len: usize,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        push_entry(
-            journal,
-            command,
-            command_len,
-            args,
-            len,
-            out_error,
-            |journal, command, args| {
-                let message = text_arg(message, message_len, "message")?;
-                journal.push_error(command, args, message);
-                Ok(())
-            },
-        )
-    }
-}
-
 /// Appends a completed pipe terminal and its result value to `journal`
 /// (`PipeTerminal::to_journal_command` + `Journal::push`, `pipe` feature).
 ///
@@ -286,35 +248,6 @@ pub unsafe extern "C" fn klisp_journal_push_pipe_failed(
             let failed = value_arg(failed, "failed")?.value().clone();
             let cmd = terminal.to_journal_command();
             journal.journal.push_failed(cmd.name, cmd.args, failed);
-            Ok(())
-        })
-    }
-}
-
-/// Appends a pipe terminal that failed with a text message to `journal`
-/// (`PipeTerminal::to_journal_command` + `Journal::push_error`, `pipe`
-/// feature).
-///
-/// # Safety
-///
-/// `journal` is null or a live journal handle no other call uses meanwhile.
-/// `terminal` is null or a live handle. `message` is null or valid for reading
-/// `message_len` bytes. `out_error` is null or valid for one write.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_journal_push_pipe_error(
-    journal: *mut klisp_journal,
-    terminal: *const crate::pipe::klisp_pipe_terminal,
-    message: *const c_char,
-    message_len: usize,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        status_guard(out_error, || {
-            let journal = handle_arg_mut(journal, "journal")?;
-            let terminal = crate::handle::handle_arg(terminal, "terminal")?.terminal();
-            let message = text_arg(message, message_len, "message")?;
-            let cmd = terminal.to_journal_command();
-            journal.journal.push_error(cmd.name, cmd.args, message);
             Ok(())
         })
     }
@@ -436,7 +369,7 @@ pub unsafe extern "C" fn klisp_journal_get_entry_result(
 }
 
 /// Writes whether entry `index` records a failure, from
-/// `klisp_journal_push_failed` or `klisp_journal_push_error`, to `*out`
+/// `klisp_journal_push_failed`, to `*out`
 /// (`false` on failure).
 ///
 /// # Safety
@@ -458,8 +391,8 @@ pub unsafe extern "C" fn klisp_journal_get_entry_has_failed(
 }
 
 /// Writes a new handle to the failure value of entry `index` to
-/// `*out_value`: the value given to `klisp_journal_push_failed`, or the
-/// message of `klisp_journal_push_error` as text. The caller frees it with
+/// `*out_value`: the value given to `klisp_journal_push_failed`.
+/// The caller frees it with
 /// `klisp_value_free`. An entry that did not fail returns
 /// `KLISP_STATUS_INVALID_ARGUMENT`: test it first with
 /// `klisp_journal_get_entry_has_failed`. Other failures are as for

@@ -2451,25 +2451,11 @@ class Journal
                              error);
   }
 
-  /// Appends a command that failed with a text message.
-  result<void> push_error(std::string_view command, const std::vector<Value> &args,
-                          std::string_view message) {
-    auto handles = detail::raws(args);
-    klisp_error *error = nullptr;
-    return detail::to_result(klisp_journal_push_error(raw(), command.data(), command.size(),
-                                                      handles.data(), handles.size(),
-                                                      message.data(), message.size(), &error),
-                             error);
-  }
-
   /// Appends a completed pipe terminal and its result value.
   result<void> push_pipe(const PipeTerminal &terminal, const Value &value);
 
   /// Appends a failed pipe terminal and its typed failure value.
   result<void> push_pipe_failed(const PipeTerminal &terminal, const Value &failed);
-
-  /// Appends a pipe terminal that failed with a text message.
-  result<void> push_pipe_error(const PipeTerminal &terminal, std::string_view message);
 
   /// The number of entries.
   result<std::size_t> size() const {
@@ -2522,8 +2508,8 @@ class Journal
     });
   }
 
-  /// The failure of entry `index`: the value given to `push_failed`, the
-  /// message of `push_error` as text, or nothing for an entry that succeeded.
+  /// The failure of entry `index`: the value given to `push_failed`, or
+  /// nothing for an entry that succeeded.
   result<std::optional<Value>> entry_failed(std::size_t index) const {
     result<bool> failed = entry_has_failed(index);
     if (!failed) {
@@ -3020,13 +3006,6 @@ inline result<void> Journal::push_pipe_failed(const PipeTerminal &terminal, cons
   klisp_error *error = nullptr;
   return detail::to_result(
       klisp_journal_push_pipe_failed(raw(), terminal.raw(), failed.raw(), &error), error);
-}
-
-inline result<void> Journal::push_pipe_error(const PipeTerminal &terminal, std::string_view message) {
-  klisp_error *error = nullptr;
-  return detail::to_result(klisp_journal_push_pipe_error(raw(), terminal.raw(), message.data(),
-                                                         message.size(), &error),
-                           error);
 }
 
 }
