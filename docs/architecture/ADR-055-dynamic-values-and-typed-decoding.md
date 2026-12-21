@@ -1,7 +1,7 @@
 ---
 id: ADR-055
 title: First-class dyn values, Result, typed decode/encode, and opaque dyn codecs
-status: implementing
+status: implemented
 date: 2026-12-21
 status_date: 2026-12-21
 summary: Add JSON-like dyn type, first-class (result T E), symmetric decode/encode, dyn/* navigation, opaque codecs, and C ABI
@@ -238,5 +238,5 @@ All tree traversals (JSON parse/render, drop, `ValueFolder`, `decode`, and
 - [x] G1 `DynVal`, JSON codec, EDN, `dyn/*`, and stack safety: `cargo test` passes JSON/EDN round-trips, `dyn/*`, `SourceLimits` rejections, and 256 KiB deep drop/parse (after: T2)
 - [x] G2 `(result T E)`, `(decode T expr)`, and `(encode expr)`: `cargo test` and `klisp-spec` pass all codec targets, extra-key/optional/number rules, `Result` exhaustiveness, and structured error paths (after: T3)
 - [x] G3 Opaque dyn codecs and artifacts: `cargo test` passes host opaque decode/encode, artifact round-trips, and missing-codec reload rejection (after: T3)
-- [ ] G4 C API and C++ parity: `cargo test --manifest-path klisp-capi/Cargo.toml` and C++ `ctest` pass `dyn`, `result`, JSON, and opaque-codec APIs (after: T4)
-- [ ] G5 Full gates: `scripts/gates.sh` passes with updated callgraph baselines (after: T4)
+- [x] G4 C API and C++ parity: `cargo test --manifest-path klisp-capi/Cargo.toml` and C++ `ctest` pass `dyn`, `result`, JSON, and opaque-codec APIs (after: T4)
+- [x] G5 Full gates: `scripts/gates.sh` passes with updated callgraph baselines (after: T4)

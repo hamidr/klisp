@@ -31,6 +31,14 @@ for embedding `klisp` in non-Rust hosts (ADR-031).
   and `klisp_signature_get_io_capability` (with `DialectBuilder::command`
   capabilities overload and `Signature::io_untagged` / `io_capability_*` in
   `klisp.hpp`); `klisp_signature_get_io` stays `true` for any IO.
+- **Dynamic values, `result`, and opaque dyn codecs (ADR-055):**
+  `KLISP_TYPE_KIND_DYN`, `KLISP_TYPE_KIND_RESULT`, `KLISP_VALUE_KIND_DYN`,
+  `KLISP_VALUE_KIND_RESULT`, `klisp_type_new_dyn`, `klisp_type_new_result`,
+  `klisp_type_get_result_ok`/`err`, `klisp_value_new_dyn_from_json*`,
+  `klisp_value_dyn_to_json`, `klisp_value_new_ok`/`err`,
+  `klisp_value_get_is_ok`/`result_payload`, and
+  `klisp_dialect_builder_add_opaque_dyn_codec` (with matching `Type`, `Value`,
+  and `DialectBuilder` wrappers in `klisp.hpp`).
 
 ## Thread stack size
 

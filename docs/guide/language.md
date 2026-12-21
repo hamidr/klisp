@@ -15,6 +15,7 @@ boundary types:
 - `bool`: boolean (`true` / `false`)
 - `text`: UTF-8 string
 - `bytes`: immutable raw byte buffer (`^bytes`, `Key`/`Ord`, `#<bytes len=N>` display)
+- `dyn`: immutable JSON-like dynamic value (`^dyn`, `Null | Bool | Int | Float | Text | Array | Object`)
 - `unit`: zero-payload unit value (`unit` literal, `^unit` hint)
 - Homogeneous lists (`(list T)`), fixed-arity tuples (`(tuple T1 T2 ...)`),
   typed maps (`(map K V)`), typed sets (`(set K)`), closed structural records
@@ -24,6 +25,8 @@ boundary types:
   (`BoundaryType::Enum`, formatted by enum name such as `Event`)
 - Optional values (`(option T)` and top-level optional returns `T?` via `nil`
   and `(some x)`)
+- Result values (`(result T E)` via `(ok x)` and `(err e)`, exhaustively matched
+  in `match`)
 - Effect rows (`! {io}`, `! {db/read}`, `! {fail E}`) on function signatures
 - `(pipe T)` stream blueprints
 
@@ -532,6 +535,27 @@ Core `bytes/*` builtins:
 - `(bytes/to-list b)` -> `(list int)`
 - `(bytes/from-utf8 s)` -> `bytes`
 - `(bytes/to-utf8 b)` -> `(option text)` (`nil` on invalid UTF-8)
+
+## Dynamic values (`dyn`), `result`, and `decode`/`encode`
+
+`dyn` is an immutable JSON-like tree (`Null`, `Bool`, `Int`, `Float`, `Text`,
+`Array`, `Object`) with `#klisp/dyn "<json>"` EDN serialization and iterative
+RFC 8259 JSON parsing/rendering under `SourceLimits`.
+
+Navigation builtins:
+- `(dyn/kind d)` -> `"null" | "bool" | "int" | "float" | "text" | "array" | "object"`
+- `(dyn/get d key)` -> `(option dyn)` (object key lookup)
+- `(dyn/at d idx)` -> `(option dyn)` (0-based array lookup)
+
+Typed decoding and encoding (pure, monomorphic target types):
+- `(decode TypeExpr expr)` -> `(result T DecodeError)` where `DecodeError` is
+  the built-in alias `{:path (list text) :expected text :found text}`. Closed
+  records ignore extra keys by default; missing keys on `(option _)` fields
+  decode as `nil`; `int` widens to `float`, and `float` never truncates to
+  `int`. Host opaque fields decode via `Dialect::opaque_dyn_codec`.
+- `(encode expr)` -> `dyn` (symmetric dual of `decode`).
+- `(ok x)` / `(err e)` construct `(result T E)` values and match exhaustively
+  via `(match res (ok v) ... (err e) ...)`.
 
 ## Maps and sets
 

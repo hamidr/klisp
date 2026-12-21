@@ -2,6 +2,7 @@ address	<&alloc::boxed::Box<klisp::io::CommandSig> as core::fmt::Debug>::fmt
 address	<&alloc::boxed::Box<klisp::signature::Signature> as core::fmt::Display>::fmt
 address	<&alloc::collections::btree::map::BTreeMap<alloc::string::String, klisp::signature::BoundaryType> as core::fmt::Debug>::fmt
 address	<&alloc::sync::Arc<klisp::contract::SignatureContract> as core::fmt::Debug>::fmt
+address	<&alloc::sync::Arc<klisp::dyn_val::DynVal> as core::fmt::Display>::fmt
 address	<&alloc::vec::Vec<klisp::signature::BoundaryType> as core::fmt::Debug>::fmt
 address	<&klisp::OpaqueTypeSpec as core::fmt::Debug>::fmt
 address	<&klisp::artifact::ArtifactError as core::fmt::Display>::fmt
@@ -15,6 +16,7 @@ address	<&klisp::contract::EffectPolicy as core::fmt::Debug>::fmt
 address	<&klisp::contract::ParamConstraint as core::fmt::Debug>::fmt
 address	<&klisp::contract::PipePolicy as core::fmt::Debug>::fmt
 address	<&klisp::contract::ReturnConstraint as core::fmt::Debug>::fmt
+address	<&klisp::decode::DynSchema as core::fmt::Debug>::fmt
 address	<&klisp::io::CommandSig as core::fmt::Debug>::fmt
 address	<&klisp::io::CommandType as core::fmt::Debug>::fmt
 address	<&klisp::io::SpecializedCommand as core::fmt::Debug>::fmt
@@ -93,6 +95,7 @@ address	<<std::sync::once::Once>::call_once_force<<std::sync::once_lock::OnceLoc
 address	<<std::sync::once::Once>::call_once_force<<std::sync::once_lock::OnceLock<core::result::Result<klisp::macros::PreludeMacros, klisp::diag::Diagnostic>>>::initialize<<std::sync::once_lock::OnceLock<core::result::Result<klisp::macros::PreludeMacros, klisp::diag::Diagnostic>>>::get_or_init<<klisp::macros::PreludeCache>::get_or_compile::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(&std::sync::once::OnceState,)>>::call_once::{shim:vtable#0}
 address	<alloc::collections::btree::map::BTreeMap<usize, klisp::contract::ParamConstraint> as core::fmt::Debug>::fmt
 address	<alloc::sync::Arc<alloc::vec::Vec<klisp::OpaqueTypeSpec>> as core::fmt::Debug>::fmt
+address	<alloc::sync::Arc<alloc::vec::Vec<klisp::decode::DynSchema>> as core::fmt::Debug>::fmt
 address	<alloc::sync::Arc<alloc::vec::Vec<klisp::io::CommandSig>> as core::fmt::Debug>::fmt
 address	<alloc::sync::Arc<alloc::vec::Vec<klisp::io::SpecializedCommand>> as core::fmt::Debug>::fmt
 address	<alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, (), archery::shared_pointer::kind::arc::ArcK>>>::as_ptr
@@ -174,6 +177,8 @@ address	<klisp::builtins::Builtin as core::fmt::Debug>::fmt
 address	<klisp::bytecode::PatRule as core::fmt::Debug>::fmt
 address	<klisp::contract::FailPolicy as core::fmt::Debug>::fmt
 address	<klisp::contract::IoPolicy as core::fmt::Debug>::fmt
+address	<klisp::decode::DYN_SCHEMA_DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::decode::DynSchemaOrphans>>>,)>>::call_once
+address	<klisp::dyn_val::DYN_DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::dyn_val::DynOrphans>>>,)>>::call_once
 address	<klisp::eval::VM_SCRATCH::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::RefCell<klisp::eval::VmScratch>>>,)>>::call_once
 address	<klisp::io::CommandType as core::fmt::Debug>::fmt
 address	<klisp::io::CommandType as core::fmt::Display>::fmt
@@ -190,6 +195,10 @@ address	<klisp::syntax::SourceLimits as core::fmt::Debug>::fmt
 address	<klisp::types::TypeLimits as core::fmt::Debug>::fmt
 address	<klisp::value::DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::value::Orphans>>>,)>>::call_once
 address	<klisp::value::KEY_DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::value::Key>>>,)>>::call_once
+address	<klisp_capi::dyn_codec::HostDynCodecAdapter as klisp::decode::HostDynCodec>::decode
+address	<klisp_capi::dyn_codec::HostDynCodecAdapter as klisp::decode::HostDynCodec>::encode
+address	<klisp_capi::dyn_codec::ValidationCodec as klisp::decode::HostDynCodec>::decode
+address	<klisp_capi::dyn_codec::ValidationCodec as klisp::decode::HostDynCodec>::encode
 address	<klisp_capi::error::klisp_error_get_message::{closure#0}::{closure#0} as core::ops::function::FnOnce<(&klisp_capi::error::klisp_error,)>>::call_once
 address	<klisp_capi::error::klisp_error_get_source::{closure#0}::{closure#0} as core::ops::function::FnOnce<(&klisp_capi::error::klisp_error,)>>::call_once
 address	<klisp_capi::guard::GUARD_DEPTH::{K#0}::{closure#1} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::Cell<u32>>>,)>>::call_once
@@ -215,6 +224,7 @@ address	<std::sync::poison::PoisonError<std::sync::poison::mutex::MutexGuard<kli
 address	core::ptr::drop_glue::<<klisp::Dialect>::with_fs_loader<alloc::string::String>::{closure#0}>
 address	core::ptr::drop_glue::<alloc::collections::btree::map::BTreeMap<usize, klisp::contract::ParamConstraint>>
 address	core::ptr::drop_glue::<alloc::sync::Arc<alloc::vec::Vec<klisp::OpaqueTypeSpec>>>
+address	core::ptr::drop_glue::<alloc::sync::Arc<alloc::vec::Vec<klisp::decode::DynSchema>>>
 address	core::ptr::drop_glue::<alloc::sync::Arc<alloc::vec::Vec<klisp::io::CommandSig>>>
 address	core::ptr::drop_glue::<alloc::sync::Arc<alloc::vec::Vec<klisp::io::SpecializedCommand>>>
 address	core::ptr::drop_glue::<alloc::sync::Arc<klisp::bytecode::ChunkSet>>
@@ -232,12 +242,15 @@ address	core::ptr::drop_glue::<klisp::contract::FailPolicy>
 address	core::ptr::drop_glue::<klisp::contract::IoPolicy>
 address	core::ptr::drop_glue::<klisp::io::CommandType>
 address	core::ptr::drop_glue::<klisp::signature::BoundaryType>
+address	core::ptr::drop_glue::<klisp_capi::dyn_codec::HostDynCodecAdapter>
 address	core::ptr::drop_glue::<klisp_capi::guard::chain_quiet_hook::{closure#0}>
 address	core::ptr::drop_glue::<klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}>
 address	core::ptr::drop_glue::<klisp_capi::pure_fn::HostPureAdapter>
 address	core::ptr::drop_glue::<std::sync::poison::PoisonError<std::sync::poison::mutex::MutexGuard<klisp::value::LazyState>>>
 address	klisp_capi::guard::chain_quiet_hook::{closure#0}
 address	klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}
+address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::decode::DynSchemaOrphans>>
+address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::dyn_val::DynOrphans>>
 address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::io::CommandOrphans>>
 address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::signature::BoundaryOrphans>>
 address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::signature::KeyTypeOrphans>>
@@ -247,6 +260,12 @@ address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDr
 address	std::sys::thread_local::native::lazy::destroy::<core::cell::RefCell<klisp::eval::VmScratch>>
 dyn-impl	<klisp::budget::Unlimited as klisp::budget::Budget>::charge
 dyn-impl	<klisp::budget::Unlimited as klisp::budget::Budget>::release
+dyn-impl	<klisp_capi::dyn_codec::HostDynCodecAdapter as klisp::decode::HostDynCodec>::decode
+dyn-impl	<klisp_capi::dyn_codec::HostDynCodecAdapter as klisp::decode::HostDynCodec>::decode::{closure#0}
+dyn-impl	<klisp_capi::dyn_codec::HostDynCodecAdapter as klisp::decode::HostDynCodec>::encode
+dyn-impl	<klisp_capi::dyn_codec::HostDynCodecAdapter as klisp::decode::HostDynCodec>::encode::{closure#0}
+dyn-impl	<klisp_capi::dyn_codec::ValidationCodec as klisp::decode::HostDynCodec>::decode
+dyn-impl	<klisp_capi::dyn_codec::ValidationCodec as klisp::decode::HostDynCodec>::encode
 dyn-impl	<klisp_capi::limits::ByteCap as klisp::budget::Budget>::charge
 dyn-impl	<klisp_capi::limits::ByteCap as klisp::budget::Budget>::release
 dyn-impl	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::charge

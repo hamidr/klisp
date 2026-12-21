@@ -300,9 +300,11 @@ parsing in `clojure-reader` and voids this bound.
 
 ## Values and types
 
-- `Value`: runtime values (`Int`, `Float`, `Bool`, `Text`, `Bytes`, `Unit`,
-  `Nil`, `Some`, `List`, `Tuple`, `Record`, `Variant` via `Value::variant`,
-  `Opaque`, `Map`, `Set`, `Func`, `Pipe`, etc.).
+- `Value`: runtime values (`Int`, `Float`, `Bool`, `Text`, `Bytes`, `Dyn`,
+  `Unit`, `Nil`, `Some`, `Result` via `Value::ok`/`Value::err`, `List`,
+  `Tuple`, `Record`, `Variant` via `Value::variant`, `Opaque`, `Map`, `Set`,
+  `Func`, `Pipe`, etc.). `DynVal::from_json` / `from_json_with` / `to_json`
+  provide iterative RFC 8259 JSON parsing and serialization under `SourceLimits`.
 - `Value::to_edn_text() -> String`,
   `Value::from_edn_text(text) -> Result<Value, ValueTextError>` and
   `Value::from_edn_text_with(text, limits)`: the EDN text form of a value,
@@ -320,9 +322,14 @@ parsing in `clojure-reader` and voids this bound.
   `65,535` (`u16::MAX`) simultaneous local slots; sequential scopes reuse slots,
   and exceeding the limit returns a compile-time `Diagnostic`.
 - `BoundaryType`: boundary types for `Signature` (`Int`, `Float`, `Bool`,
-  `Text`, `Bytes`, `Unit`, `Option`, `List`, `Tuple`, `Map`, `Set`, closed
-  `Record`, parameter-position `OpenRecord`, nominal tagged union `Enum` via
-  `BoundaryType::enum_type`, host `Opaque`, script `ScriptOpaque`, and `Pipe`).
+  `Text`, `Bytes`, `Dyn`, `Unit`, `Option`, `Result`, `List`, `Tuple`, `Map`,
+  `Set`, closed `Record`, parameter-position `OpenRecord`, nominal tagged union
+  `Enum` via `BoundaryType::enum_type`, host `Opaque`, script `ScriptOpaque`,
+  and `Pipe`).
+- `Dialect::opaque_dyn_codec` / `opaque_dyn_codec_arc`: registers a
+  `HostDynCodec` (`decode(&DynVal)` + `encode(&[u8])`) for a registered host
+  opaque type so `(decode ...)` and `(encode ...)` handle records with opaque
+  fields and rebind cleanly in `from_artifact_text_with_dialect*`.
 - `KeyType`: scalar and nominal key types (`Int`, `Bool`, `Text`, `Bytes`,
   `Opaque`, `ScriptOpaque`, `Enum`) for `BoundaryType::Map`,
   `BoundaryType::Set`, and `CommandType::Map`.
