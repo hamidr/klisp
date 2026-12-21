@@ -1106,3 +1106,68 @@ fn given_an_open_record_inside_an_option_then_the_command_conversion_refuses_wha
         );
     }
 }
+
+#[test]
+fn given_dyn_and_result_types_when_built_and_inspected_then_kinds_text_and_parts_match() {
+    let dyn_ty = built(Box::new(|out, err| unsafe { klisp_type_new_dyn(out, err) }));
+    assert_eq!(dyn_ty.kind(), KLISP_TYPE_KIND_DYN);
+    assert_eq!(dyn_ty.text(), "dyn");
+    assert_eq!(dyn_ty.boundary(), Ok(BoundaryType::Dyn));
+    assert_eq!(
+        dyn_ty.node().to_command(),
+        Ok(CommandType::Scalar(BoundaryType::Dyn))
+    );
+
+    let err_ty = text();
+    let res_ty = built(Box::new(|out, err| unsafe {
+        klisp_type_new_result(dyn_ty.ptr(), err_ty.ptr(), out, err)
+    }));
+    assert_eq!(res_ty.kind(), KLISP_TYPE_KIND_RESULT);
+    assert_eq!(res_ty.text(), "(result dyn text)");
+    assert_eq!(
+        res_ty.boundary(),
+        Ok(BoundaryType::result(BoundaryType::Dyn, BoundaryType::Text))
+    );
+    assert_eq!(
+        res_ty.node().to_command(),
+        Ok(CommandType::result(
+            CommandType::Scalar(BoundaryType::Dyn),
+            CommandType::Scalar(BoundaryType::Text),
+        ))
+    );
+
+    let ok_part = built(Box::new(|out, err| unsafe {
+        klisp_type_get_result_ok(res_ty.ptr(), out, err)
+    }));
+    assert_eq!(ok_part.kind(), KLISP_TYPE_KIND_DYN);
+
+    let err_part = built(Box::new(|out, err| unsafe {
+        klisp_type_get_result_err(res_ty.ptr(), out, err)
+    }));
+    assert_eq!(err_part.kind(), KLISP_TYPE_KIND_TEXT);
+
+    assert!(
+        refused(Box::new(|out, err| unsafe {
+            klisp_type_new_result(ptr::null(), err_ty.ptr(), out, err)
+        }))
+        .contains("ok")
+    );
+    assert!(
+        refused(Box::new(|out, err| unsafe {
+            klisp_type_new_result(dyn_ty.ptr(), ptr::null(), out, err)
+        }))
+        .contains("err")
+    );
+    assert!(
+        refused(Box::new(|out, err| unsafe {
+            klisp_type_get_result_ok(dyn_ty.ptr(), out, err)
+        }))
+        .contains("result")
+    );
+    assert!(
+        refused(Box::new(|out, err| unsafe {
+            klisp_type_get_result_err(dyn_ty.ptr(), out, err)
+        }))
+        .contains("result")
+    );
+}

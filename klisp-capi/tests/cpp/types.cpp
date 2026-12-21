@@ -118,11 +118,29 @@ static void given_script_opaque_and_unified_key_types_when_inspected_then_parts_
   CHECK(!Type::set_with_key(OK(Type::list(integer))));
 }
 
+static void given_dyn_and_result_types_when_built_and_inspected_then_kinds_and_parts_match() {
+  Type d = OK(Type::dyn());
+  CHECK(d.kind() == TypeKind::Dyn);
+  CHECK(OK(d.to_text()) == "dyn");
+
+  Type res = OK(Type::result(d, OK(Type::text())));
+  CHECK(res.kind() == TypeKind::Result);
+  CHECK(OK(res.to_text()) == "(result dyn text)");
+  CHECK(OK(res.result_ok()).kind() == TypeKind::Dyn);
+  CHECK(OK(res.result_err()).kind() == TypeKind::Text);
+
+  CHECK(!d.result_ok());
+  CHECK(!d.result_err());
+  CHECK(!Type::result(Type(), d));
+  CHECK(!Type::result(d, Type()));
+}
+
 int main() {
   RUN(given_a_nested_type_when_rendered_then_the_text_is_klisp_syntax);
   RUN(given_a_nested_type_when_inspected_then_every_part_reads_back);
   RUN(given_command_only_types_when_built_then_kinds_and_text_match);
   RUN(given_invalid_parts_when_building_types_then_each_is_refused);
   RUN(given_script_opaque_and_unified_key_types_when_inspected_then_parts_round_trip);
+  RUN(given_dyn_and_result_types_when_built_and_inspected_then_kinds_and_parts_match);
   return check::finish("types");
 }

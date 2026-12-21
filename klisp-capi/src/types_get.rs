@@ -115,6 +115,48 @@ pub unsafe extern "C" fn klisp_type_get_inner(
     }
 }
 
+/// Writes a new handle to the `ok` type of a `(result ok err)` type to
+/// `*out_type`; the caller frees it with `klisp_type_free`.
+///
+/// # Safety
+///
+/// `ty` is null or a live type handle. `out_type` and `out_error` are null
+/// or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_get_result_ok(
+    ty: *const klisp_type,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_child(ty, out_type, out_error, |node| match node {
+            TypeNode::Result(ok, _) => Ok((**ok).clone()),
+            other => Err(wrong_kind("a result", other)),
+        })
+    }
+}
+
+/// Writes a new handle to the `err` type of a `(result ok err)` type to
+/// `*out_type`; the caller frees it with `klisp_type_free`.
+///
+/// # Safety
+///
+/// `ty` is null or a live type handle. `out_type` and `out_error` are null
+/// or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_get_result_err(
+    ty: *const klisp_type,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_child(ty, out_type, out_error, |node| match node {
+            TypeNode::Result(_, err) => Ok((**err).clone()),
+            other => Err(wrong_kind("a result", other)),
+        })
+    }
+}
+
 /// Writes a new handle to the element type of a list or pipe to `*out_element`;
 /// the caller frees it.
 ///

@@ -83,6 +83,19 @@ pub unsafe extern "C" fn klisp_type_new_bytes(
     unsafe { type_status(out_type, out_error, || Ok(TypeNode::Bytes)) }
 }
 
+/// Builds `dyn`.
+///
+/// # Safety
+///
+/// `out_type` and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_dyn(
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { type_status(out_type, out_error, || Ok(TypeNode::Dyn)) }
+}
+
 /// Builds `unit`, the return type of a fire-and-forget command.
 ///
 /// # Safety
@@ -142,6 +155,28 @@ pub unsafe extern "C" fn klisp_type_new_option(
     unsafe {
         type_status(out_type, out_error, || {
             checked(TypeNode::option(type_arg(inner, "inner")?))
+        })
+    }
+}
+
+/// Builds `(result ok err)`. `ok` and `err` are borrowed.
+///
+/// # Safety
+///
+/// `ok` and `err` are null or live type handles. `out_type` and `out_error`
+/// are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_result(
+    ok: *const klisp_type,
+    err: *const klisp_type,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            let ok = type_arg(ok, "ok")?;
+            let err = type_arg(err, "err")?;
+            Ok(TypeNode::Result(Box::new(ok), Box::new(err)))
         })
     }
 }

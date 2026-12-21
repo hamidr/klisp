@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 use std::ffi::c_char;
 use std::sync::Arc;
 
-use klisp::{Key, OrdMap, Value};
+use klisp::{DynVal, Key, OrdMap, Value};
 
-use crate::args::{names_arg, non_empty, slice_arg, text_arg};
+use crate::args::{names_arg, non_empty, slice_arg, source_limits, text_arg};
 use crate::error::klisp_error;
 use crate::status::klisp_status;
 use crate::value::{klisp_value, value_arg, value_status, values_arg};
+use crate::value_edn::{KLISP_DEFAULT_MAX_NESTING, KLISP_DEFAULT_MAX_SOURCE_BYTES};
 
 fn scalar_key(value: &Value, what: &str) -> Result<Key, klisp_error> {
     value.key().ok_or_else(|| {
@@ -437,6 +438,105 @@ pub unsafe extern "C" fn klisp_value_new_pipe(
         value_status(out_value, out_error, || {
             let pipe = crate::handle::handle_arg(pipe, "pipe")?.pipe();
             Ok(Value::Pipe(klisp::Pipe(std::sync::Arc::clone(pipe))))
+        })
+    }
+}
+
+/// Parses RFC 8259 JSON text (`json_len` UTF-8 bytes at `json`) into a
+/// `KLISP_VALUE_KIND_DYN` value under default `SourceLimits`
+/// (`KLISP_DEFAULT_MAX_SOURCE_BYTES`, `KLISP_DEFAULT_MAX_NESTING`).
+///
+/// Malformed JSON or a limit violation returns `KLISP_STATUS_VALUE_TEXT_ERROR`.
+/// Invalid UTF-8 or a null `json` with a non-zero `json_len` returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `json` is null or valid for reading `json_len` bytes. `out_value` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_new_dyn_from_json(
+    json: *const c_char,
+    json_len: usize,
+    out_value: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        klisp_value_new_dyn_from_json_with(
+            json,
+            json_len,
+            KLISP_DEFAULT_MAX_SOURCE_BYTES,
+            KLISP_DEFAULT_MAX_NESTING,
+            out_value,
+            out_error,
+        )
+    }
+}
+
+/// Parses RFC 8259 JSON text (`json_len` UTF-8 bytes at `json`) into a
+/// `KLISP_VALUE_KIND_DYN` value under custom `max_bytes` and `max_nesting`
+/// limits.
+///
+/// Malformed JSON or a limit violation returns `KLISP_STATUS_VALUE_TEXT_ERROR`.
+/// Invalid UTF-8 or a null `json` with a non-zero `json_len` returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `json` is null or valid for reading `json_len` bytes. `out_value` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_new_dyn_from_json_with(
+    json: *const c_char,
+    json_len: usize,
+    max_bytes: usize,
+    max_nesting: usize,
+    out_value: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        value_status(out_value, out_error, || {
+            let text = text_arg(json, json_len, "json")?;
+            let dyn_val = DynVal::from_json_with(text, source_limits(max_bytes, max_nesting))?;
+            Ok(Value::dyn_val(dyn_val))
+        })
+    }
+}
+
+/// Builds the result `(ok value)`. `value` is borrowed.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_value` and `out_error` are
+/// null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_new_ok(
+    value: *const klisp_value,
+    out_value: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        value_status(out_value, out_error, || {
+            value_arg(value, "value").map(|v| Value::ok(v.value().clone()))
+        })
+    }
+}
+
+/// Builds the result `(err value)`. `value` is borrowed.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_value` and `out_error` are
+/// null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_new_err(
+    value: *const klisp_value,
+    out_value: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        value_status(out_value, out_error, || {
+            value_arg(value, "value").map(|v| Value::err(v.value().clone()))
         })
     }
 }

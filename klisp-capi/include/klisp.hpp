@@ -105,6 +105,8 @@ enum class ValueKind : std::int32_t {
   Pipe = KLISP_VALUE_KIND_PIPE,
   Opaque = KLISP_VALUE_KIND_OPAQUE,
   Bytes = KLISP_VALUE_KIND_BYTES,
+  Dyn = KLISP_VALUE_KIND_DYN,
+  Result = KLISP_VALUE_KIND_RESULT,
   Unknown = KLISP_VALUE_KIND_UNKNOWN,
 };
 
@@ -129,6 +131,8 @@ enum class TypeKind : std::int32_t {
   Opaque = KLISP_TYPE_KIND_OPAQUE,
   ScriptOpaque = KLISP_TYPE_KIND_SCRIPT_OPAQUE,
   Bytes = KLISP_TYPE_KIND_BYTES,
+  Dyn = KLISP_TYPE_KIND_DYN,
+  Result = KLISP_TYPE_KIND_RESULT,
   Unknown = KLISP_TYPE_KIND_UNKNOWN,
 };
 
@@ -666,6 +670,36 @@ class Value
     });
   }
 
+  /// Parses RFC 8259 JSON into a `ValueKind::Dyn` value under default limits.
+  static result<Value> dyn_from_json(std::string_view json) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_dyn_from_json(json.data(), json.size(), out, error);
+    });
+  }
+
+  /// Parses RFC 8259 JSON into a `ValueKind::Dyn` value under custom limits.
+  static result<Value> dyn_from_json_with(std::string_view json, std::size_t max_bytes,
+                                          std::size_t max_nesting) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_dyn_from_json_with(json.data(), json.size(), max_bytes, max_nesting,
+                                                out, error);
+    });
+  }
+
+  /// Builds `(ok value)`.
+  static result<Value> ok(const Value &value) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_ok(value.raw(), out, error);
+    });
+  }
+
+  /// Builds `(err value)`.
+  static result<Value> err(const Value &value) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_err(value.raw(), out, error);
+    });
+  }
+
   static result<Value> list(const std::vector<Value> &items) {
     auto handles = detail::raws(items);
     return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
@@ -892,6 +926,26 @@ class Value
     });
   }
 
+  /// Renders a `ValueKind::Dyn` value as canonical RFC 8259 JSON.
+  result<std::string> dyn_to_json() const {
+    return detail::take_string([&](klisp_string **out, klisp_error **error) {
+      return klisp_value_dyn_to_json(raw(), out, error);
+    });
+  }
+
+  /// Whether a `ValueKind::Result` value is `(ok ...)`.
+  result<bool> is_ok() const {
+    return detail::read<bool>(
+        [&](bool *out, klisp_error **error) { return klisp_value_get_is_ok(raw(), out, error); });
+  }
+
+  /// The inner value of a `ValueKind::Result` value (`ok` or `err`).
+  result<Value> result_payload() const {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_get_result_payload(raw(), out, error);
+    });
+  }
+
   result<std::string_view> enum_name() const {
     return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
       return klisp_value_get_enum_name(raw(), text, len, error);
@@ -963,60 +1017,68 @@ class Type
 
   Type() noexcept = default;
 
-  static result<Type> integer() { return scalar(klisp_type_new_int); }
-  static result<Type> floating() { return scalar(klisp_type_new_float); }
-  static result<Type> boolean() { return scalar(klisp_type_new_bool); }
-  static result<Type> text() { return scalar(klisp_type_new_text); }
-  static result<Type> bytes() { return scalar(klisp_type_new_bytes); }
-  static result<Type> unit() { return scalar(klisp_type_new_unit); }
+  static ::klisp::result<Type> integer() { return scalar(klisp_type_new_int); }
+  static ::klisp::result<Type> floating() { return scalar(klisp_type_new_float); }
+  static ::klisp::result<Type> boolean() { return scalar(klisp_type_new_bool); }
+  static ::klisp::result<Type> text() { return scalar(klisp_type_new_text); }
+  static ::klisp::result<Type> bytes() { return scalar(klisp_type_new_bytes); }
+  static ::klisp::result<Type> dyn() { return scalar(klisp_type_new_dyn); }
+  static ::klisp::result<Type> unit() { return scalar(klisp_type_new_unit); }
 
   /// `any`, for io command parameters only.
-  static result<Type> any() { return scalar(klisp_type_new_any); }
+  static ::klisp::result<Type> any() { return scalar(klisp_type_new_any); }
 
   /// The any-record `{...}`, for io command parameters only.
-  static result<Type> any_record() { return scalar(klisp_type_new_any_record); }
+  static ::klisp::result<Type> any_record() { return scalar(klisp_type_new_any_record); }
 
-  static result<Type> option(const Type &inner) {
+  static ::klisp::result<Type> option(const Type &inner) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_option(inner.raw(), out, error);
     });
   }
 
-  static result<Type> list(const Type &element) {
+  /// Builds `(result ok err)`.
+  static ::klisp::result<Type> result(const Type &ok, const Type &err) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_result(ok.raw(), err.raw(), out, error);
+    });
+  }
+
+  static ::klisp::result<Type> list(const Type &element) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_list(element.raw(), out, error);
     });
   }
 
   /// Two or more items.
-  static result<Type> tuple(const std::vector<Type> &items) {
+  static ::klisp::result<Type> tuple(const std::vector<Type> &items) {
     auto handles = detail::raws(items);
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_tuple(handles.data(), handles.size(), out, error);
     });
   }
 
-  static result<Type> map(KeyKind key, const Type &value) {
+  static ::klisp::result<Type> map(KeyKind key, const Type &value) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_map(static_cast<klisp_key_kind>(key), value.raw(), out, error);
     });
   }
 
-  static result<Type> set(KeyKind key) {
+  static ::klisp::result<Type> set(KeyKind key) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_set(static_cast<klisp_key_kind>(key), out, error);
     });
   }
 
   /// A host-defined opaque type named `name`.
-  static result<Type> opaque(std::string_view name) {
+  static ::klisp::result<Type> opaque(std::string_view name) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_opaque(name.data(), name.size(), out, error);
     });
   }
 
   /// A script-defined opaque type `(deftype ^:opaque name inner)`.
-  static result<Type> script_opaque(std::string_view name, const Type &inner) {
+  static ::klisp::result<Type> script_opaque(std::string_view name, const Type &inner) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_script_opaque(name.data(), name.size(), inner.raw(), out, error);
     });
@@ -1024,7 +1086,7 @@ class Type
 
   /// Builds `(map key value)` for any valid key type (`int`, `bool`, `text`,
   /// `Opaque`, `ScriptOpaque`, or `Enum` with key payloads).
-  static result<Type> map_with_key(const Type &key, const Type &value) {
+  static ::klisp::result<Type> map_with_key(const Type &key, const Type &value) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_map_with_key(key.raw(), value.raw(), out, error);
     });
@@ -1032,35 +1094,35 @@ class Type
 
   /// Builds `(set key)` for any valid key type (`int`, `bool`, `text`,
   /// `Opaque`, `ScriptOpaque`, or `Enum` with key payloads).
-  static result<Type> set_with_key(const Type &key) {
+  static ::klisp::result<Type> set_with_key(const Type &key) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_set_with_key(key.raw(), out, error);
     });
   }
 
   /// Builds `(map key_name value)` keyed by the host opaque type `key_name`.
-  static result<Type> map_opaque(std::string_view key_name, const Type &value) {
+  static ::klisp::result<Type> map_opaque(std::string_view key_name, const Type &value) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_map_opaque(key_name.data(), key_name.size(), value.raw(), out, error);
     });
   }
 
   /// Builds `(set key_name)` of elements of the host opaque type `key_name`.
-  static result<Type> set_opaque(std::string_view key_name) {
+  static ::klisp::result<Type> set_opaque(std::string_view key_name) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_set_opaque(key_name.data(), key_name.size(), out, error);
     });
   }
 
   /// Builds `(pipe element)`.
-  static result<Type> pipe(const Type &element) {
+  static ::klisp::result<Type> pipe(const Type &element) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_pipe(element.raw(), out, error);
     });
   }
 
   /// A closed record of one or more uniquely named fields.
-  static result<Type> record(const std::vector<std::pair<std::string_view, Type>> &fields) {
+  static ::klisp::result<Type> record(const std::vector<std::pair<std::string_view, Type>> &fields) {
     detail::named_raws<Type> arrays(fields);
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_record(arrays.names.data(), arrays.lens.data(),
@@ -1069,7 +1131,7 @@ class Type
   }
 
   /// A record holding at least these fields, for io command parameters only.
-  static result<Type> open_record(const std::vector<std::pair<std::string_view, Type>> &fields) {
+  static ::klisp::result<Type> open_record(const std::vector<std::pair<std::string_view, Type>> &fields) {
     detail::named_raws<Type> arrays(fields);
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_open_record(arrays.names.data(), arrays.lens.data(),
@@ -1078,7 +1140,7 @@ class Type
   }
 
   /// The nominal enum `name` with tagged variants, each with an optional payload.
-  static result<Type> enumeration(
+  static ::klisp::result<Type> enumeration(
       std::string_view name,
       const std::vector<std::pair<std::string_view, std::optional<Type>>> &variants) {
     std::vector<const char *> tags;
@@ -1099,32 +1161,38 @@ class Type
   TypeKind kind() const noexcept { return static_cast<TypeKind>(klisp_type_get_kind(raw())); }
 
   /// klisp's text form, as signatures print it.
-  result<std::string> to_text() const {
+  ::klisp::result<std::string> to_text() const {
     return detail::take_string([&](klisp_string **out, klisp_error **error) {
       return klisp_type_to_text(raw(), out, error);
     });
   }
 
   /// The type inside an option.
-  result<Type> inner() const { return part(klisp_type_get_inner); }
+  ::klisp::result<Type> inner() const { return part(klisp_type_get_inner); }
+
+  /// The `ok` type of a `(result ok err)` type.
+  ::klisp::result<Type> result_ok() const { return part(klisp_type_get_result_ok); }
+
+  /// The `err` type of a `(result ok err)` type.
+  ::klisp::result<Type> result_err() const { return part(klisp_type_get_result_err); }
 
   /// The element type of a list.
-  result<Type> element() const { return part(klisp_type_get_element); }
+  ::klisp::result<Type> element() const { return part(klisp_type_get_element); }
 
   /// The value type of a map.
-  result<Type> value_type() const { return part(klisp_type_get_value); }
+  ::klisp::result<Type> value_type() const { return part(klisp_type_get_value); }
 
   /// Items of a tuple, fields of a record, or variants of an enum.
-  result<std::size_t> size() const {
+  ::klisp::result<std::size_t> size() const {
     return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
       return klisp_type_get_length(raw(), out, error);
     });
   }
 
-  result<Type> item(std::size_t index) const { return indexed(klisp_type_get_item, index); }
+  ::klisp::result<Type> item(std::size_t index) const { return indexed(klisp_type_get_item, index); }
 
   /// The key kind of a map or the element kind of a set.
-  result<KeyKind> key_kind() const {
+  ::klisp::result<KeyKind> key_kind() const {
     return detail::read<KeyKind>([&](KeyKind *out, klisp_error **error) {
       klisp_key_kind key = KLISP_KEY_KIND_INVALID;
       klisp_status status = klisp_type_get_key_kind(raw(), &key, error);
@@ -1134,57 +1202,57 @@ class Type
   }
 
   /// Name of record field `index`, in bytewise name order.
-  result<std::string_view> field_name(std::size_t index) const {
+  ::klisp::result<std::string_view> field_name(std::size_t index) const {
     return indexed_text(klisp_type_get_field_name, index);
   }
 
-  result<Type> field(std::size_t index) const { return indexed(klisp_type_get_field, index); }
+  ::klisp::result<Type> field(std::size_t index) const { return indexed(klisp_type_get_field, index); }
 
-  result<std::string_view> enum_name() const {
+  ::klisp::result<std::string_view> enum_name() const {
     return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
       return klisp_type_get_enum_name(raw(), text, len, error);
     });
   }
 
   /// Tag of enum variant `index`, in bytewise tag order.
-  result<std::string_view> tag(std::size_t index) const {
+  ::klisp::result<std::string_view> tag(std::size_t index) const {
     return indexed_text(klisp_type_get_tag, index);
   }
 
-  result<bool> has_payload(std::size_t index) const {
+  ::klisp::result<bool> has_payload(std::size_t index) const {
     return detail::read<bool>([&](bool *out, klisp_error **error) {
       return klisp_type_get_has_payload(raw(), index, out, error);
     });
   }
 
-  result<Type> payload(std::size_t index) const { return indexed(klisp_type_get_payload, index); }
+  ::klisp::result<Type> payload(std::size_t index) const { return indexed(klisp_type_get_payload, index); }
 
   /// The nominal type name of a `TypeKind::Opaque` type.
-  result<std::string_view> opaque_name() const {
+  ::klisp::result<std::string_view> opaque_name() const {
     return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
       return klisp_type_get_opaque_name(raw(), text, len, error);
     });
   }
 
   /// The nominal opaque key type name of a map or set whose `key_kind()` is `KeyKind::Opaque`.
-  result<std::string_view> key_opaque_name() const {
+  ::klisp::result<std::string_view> key_opaque_name() const {
     return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
       return klisp_type_get_key_opaque_name(raw(), text, len, error);
     });
   }
 
   /// The nominal type name of a `TypeKind::ScriptOpaque` type.
-  result<std::string_view> script_opaque_name() const {
+  ::klisp::result<std::string_view> script_opaque_name() const {
     return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
       return klisp_type_get_script_opaque_name(raw(), text, len, error);
     });
   }
 
   /// The underlying type of a `TypeKind::ScriptOpaque` type.
-  result<Type> script_opaque_inner() const { return part(klisp_type_get_script_opaque_inner); }
+  ::klisp::result<Type> script_opaque_inner() const { return part(klisp_type_get_script_opaque_inner); }
 
   /// The key type of a map or element type of a set as a `Type`.
-  result<Type> key_type() const { return part(klisp_type_get_key_type); }
+  ::klisp::result<Type> key_type() const { return part(klisp_type_get_key_type); }
 
  private:
   using new_fn = klisp_status (*)(klisp_type **, klisp_error **);
@@ -1194,22 +1262,22 @@ class Type
   using text_fn = klisp_status (*)(const klisp_type *, std::size_t, const char **, std::size_t *,
                                    klisp_error **);
 
-  static result<Type> scalar(new_fn build) {
+  static ::klisp::result<Type> scalar(new_fn build) {
     return detail::make<Type>(
         [&](klisp_type **out, klisp_error **error) { return build(out, error); });
   }
 
-  result<Type> part(part_fn get) const {
+  ::klisp::result<Type> part(part_fn get) const {
     return detail::make<Type>(
         [&](klisp_type **out, klisp_error **error) { return get(raw(), out, error); });
   }
 
-  result<Type> indexed(indexed_fn get, std::size_t index) const {
+  ::klisp::result<Type> indexed(indexed_fn get, std::size_t index) const {
     return detail::make<Type>(
         [&](klisp_type **out, klisp_error **error) { return get(raw(), index, out, error); });
   }
 
-  result<std::string_view> indexed_text(text_fn get, std::size_t index) const {
+  ::klisp::result<std::string_view> indexed_text(text_fn get, std::size_t index) const {
     return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
       return get(raw(), index, text, len, error);
     });
@@ -1841,6 +1909,44 @@ class DialectBuilder
         error);
   }
 
+  using DynDecodeFn =
+      std::function<result<std::vector<std::uint8_t>, std::string>(const Value &)>;
+  using DynEncodeFn =
+      std::function<result<Value, std::string>(const std::uint8_t *, std::size_t)>;
+
+  /// Registers a host dynamic codec for the registered opaque type `type_name`
+  /// using raw C callbacks.
+  result<void> add_opaque_dyn_codec(std::string_view type_name, klisp_dyn_decode_fn decode_cb,
+                                    klisp_dyn_encode_fn encode_cb, void *user_data = nullptr,
+                                    klisp_user_data_free_fn free_user_data = nullptr) {
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_add_opaque_dyn_codec(raw(), type_name.data(), type_name.size(),
+                                                   decode_cb, encode_cb, user_data, free_user_data,
+                                                   &error),
+        error);
+  }
+
+  /// Registers a host dynamic codec for the registered opaque type `type_name`
+  /// backed by thread-safe C++ functors.
+  result<void> add_opaque_dyn_codec(std::string_view type_name, DynDecodeFn decode_fn,
+                                    DynEncodeFn encode_fn) {
+    std::unique_ptr<DynCodec> owned;
+    if (decode_fn && encode_fn) {
+      owned = std::make_unique<DynCodec>(DynCodec{std::move(decode_fn), std::move(encode_fn)});
+    }
+    klisp_error *error = nullptr;
+    klisp_status status = klisp_dialect_builder_add_opaque_dyn_codec(
+        raw(), type_name.data(), type_name.size(),
+        owned ? &dyn_decode_trampoline : nullptr, owned ? &dyn_encode_trampoline : nullptr,
+        owned.get(), &free_dyn_codec, &error);
+    if (status != KLISP_STATUS_OK) {
+      return detail::failure(status, error);
+    }
+    owned.release();
+    return {};
+  }
+
   using PureFn = std::function<void(const std::vector<Value> &, PureCallCtx &)>;
 
   /// Registers a pure, deterministic host function `name` using a raw C callback.
@@ -1893,6 +1999,59 @@ class DialectBuilder
 
   static void free_pure_fn(void *user_data) noexcept {
     delete static_cast<PureFn *>(user_data);
+  }
+
+  struct DynCodec {
+    DynDecodeFn decode;
+    DynEncodeFn encode;
+  };
+
+  static void dyn_decode_trampoline(void *user_data, const klisp_value *dyn_val,
+                                    klisp_dyn_decode_result *res) noexcept {
+    const DynCodec &codec = *static_cast<const DynCodec *>(user_data);
+    detail::guarded(
+        [&] {
+          Value val = Value::adopt(klisp_value_clone(dyn_val));
+          result<std::vector<std::uint8_t>, std::string> out = codec.decode(val);
+          if (out) {
+            klisp_dyn_decode_result_set_bytes(
+                res, out->empty() ? nullptr : out->data(), out->size(), nullptr);
+          } else {
+            klisp_dyn_decode_result_set_error(res, out.error().data(), out.error().size(),
+                                              nullptr);
+          }
+        },
+        [&](const char *message) {
+          klisp_dyn_decode_result_set_error(res, message, std::strlen(message), nullptr);
+        });
+  }
+
+  static void dyn_encode_trampoline(void *user_data, const std::uint8_t *bytes,
+                                    std::size_t bytes_len,
+                                    klisp_dyn_encode_result *res) noexcept {
+    const DynCodec &codec = *static_cast<const DynCodec *>(user_data);
+    detail::guarded(
+        [&] {
+          result<Value, std::string> out = codec.encode(bytes, bytes_len);
+          if (out) {
+            klisp_error *err = nullptr;
+            if (klisp_dyn_encode_result_set_dyn(res, out->raw(), &err) != KLISP_STATUS_OK) {
+              Error wrapped(KLISP_STATUS_INVALID_ARGUMENT, err);
+              std::string_view msg = wrapped.message();
+              klisp_dyn_encode_result_set_error(res, msg.data(), msg.size(), nullptr);
+            }
+          } else {
+            klisp_dyn_encode_result_set_error(res, out.error().data(), out.error().size(),
+                                              nullptr);
+          }
+        },
+        [&](const char *message) {
+          klisp_dyn_encode_result_set_error(res, message, std::strlen(message), nullptr);
+        });
+  }
+
+  static void free_dyn_codec(void *user_data) noexcept {
+    delete static_cast<DynCodec *>(user_data);
   }
 #if defined(KLISP_FEATURE_INCLUDE)
   static void load_trampoline(void *user_data, const char *name, std::size_t name_len,

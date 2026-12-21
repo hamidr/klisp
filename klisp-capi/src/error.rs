@@ -2,7 +2,7 @@ use std::ffi::c_char;
 use std::ptr;
 
 use klisp::JournalError;
-use klisp::{ArtifactError, CallError, Diagnostic, Pos, ValueTextError};
+use klisp::{ArtifactError, CallError, Diagnostic, JsonError, Pos, ValueTextError};
 
 use crate::guard::value_guard;
 use crate::out::{fill, write_if_present};
@@ -180,6 +180,12 @@ impl From<JournalError> for klisp_error {
 
 impl From<ValueTextError> for klisp_error {
     fn from(error: ValueTextError) -> klisp_error {
+        klisp_error::new(KLISP_ERROR_KIND_VALUE_TEXT, error.to_string())
+    }
+}
+
+impl From<JsonError> for klisp_error {
+    fn from(error: JsonError) -> klisp_error {
         klisp_error::new(KLISP_ERROR_KIND_VALUE_TEXT, error.to_string())
     }
 }

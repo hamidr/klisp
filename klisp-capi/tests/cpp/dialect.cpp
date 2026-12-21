@@ -201,11 +201,109 @@ static void given_commands_with_io_capabilities_when_declared_then_signature_rep
   CHECK(OK(mixed_sig.io_capability(0)) == "db/read");
 }
 
+static void raw_id_decode(void *, const klisp_value *dyn_val, klisp_dyn_decode_result *res) {
+  klisp_string *str = nullptr;
+  if (klisp_value_dyn_to_json(dyn_val, &str, nullptr) != KLISP_STATUS_OK) {
+    klisp_dyn_decode_result_set_error(res, "not dyn", 7, nullptr);
+    return;
+  }
+  const char *text = nullptr;
+  std::size_t len = 0;
+  klisp_string_get_text(str, &text, &len);
+  std::string_view sv(text, len);
+  if (sv.size() >= 2 && sv.front() == '"' && sv.back() == '"') {
+    sv.remove_prefix(1);
+    sv.remove_suffix(1);
+    klisp_dyn_decode_result_set_bytes(res, reinterpret_cast<const std::uint8_t *>(sv.data()),
+                                      sv.size(), nullptr);
+  } else {
+    klisp_dyn_decode_result_set_error(res, "expected string", 15, nullptr);
+  }
+  klisp_string_free(str);
+}
+
+static void raw_id_encode(void *, const std::uint8_t *bytes, std::size_t len,
+                          klisp_dyn_encode_result *res) {
+  std::string json = "\"";
+  if (len > 0) {
+    json.append(reinterpret_cast<const char *>(bytes), len);
+  }
+  json.push_back('"');
+  klisp_value *dv = nullptr;
+  if (klisp_value_new_dyn_from_json(json.data(), json.size(), &dv, nullptr) == KLISP_STATUS_OK) {
+    klisp_dyn_encode_result_set_dyn(res, dv, nullptr);
+    klisp_value_free(dv);
+  }
+}
+
+static void given_opaque_dyn_codec_when_registered_in_cpp_then_decode_and_encode_round_trip() {
+  DialectBuilder builder = OK(DialectBuilder::create());
+  OK(builder.opaque_type("pg/id", true, false));
+  OK(builder.opaque_type("pg/raw", false, false));
+
+  auto unreg = builder.add_opaque_dyn_codec(
+      "pg/missing",
+      [](const Value &) -> klisp::result<std::vector<std::uint8_t>, std::string> {
+        return std::vector<std::uint8_t>{};
+      },
+      [](const std::uint8_t *, std::size_t) -> klisp::result<Value, std::string> {
+        return OK(Value::dyn_from_json("null"));
+      });
+  CHECK(!unreg && unreg.error().kind() == ErrorKind::InvalidArgument);
+
+  OK(builder.add_opaque_dyn_codec("pg/raw", &raw_id_decode, &raw_id_encode));
+
+  OK(builder.add_opaque_dyn_codec(
+      "pg/id",
+      [](const Value &dyn_val) -> klisp::result<std::vector<std::uint8_t>, std::string> {
+        auto json = dyn_val.dyn_to_json();
+        if (!json) {
+          return klisp::unexpected<std::string>(std::string(json.error().message()));
+        }
+        std::string_view sv = *json;
+        if (sv.size() >= 5 && sv.substr(0, 4) == "\"id:" && sv.back() == '"') {
+          sv.remove_prefix(4);
+          sv.remove_suffix(1);
+          return std::vector<std::uint8_t>(sv.begin(), sv.end());
+        }
+        return klisp::unexpected<std::string>("bad id");
+      },
+      [](const std::uint8_t *bytes, std::size_t len) -> klisp::result<Value, std::string> {
+        std::string json = "\"id:";
+        if (len > 0) {
+          json.append(reinterpret_cast<const char *>(bytes), len);
+        }
+        json.push_back('"');
+        auto dv = Value::dyn_from_json(json);
+        if (!dv) {
+          return klisp::unexpected<std::string>(std::string(dv.error().message()));
+        }
+        return std::move(*dv);
+      }));
+
+  Dialect dialect = OK(builder.build());
+  CompiledFn fn = OK(klisp::declare_with(
+      dialect, "rt",
+      "(fn [^dyn d] (match (decode {:id pg/id :raw pg/raw} d) (ok r) (ok (encode r)) (err e) (err e)))"));
+
+  Value ok_in = OK(Value::dyn_from_json(R"({"id":"id:42","raw":"abc"})"));
+  Value ok_out = OK(fn.call({ok_in}).result);
+  CHECK(ok_out.kind() == klisp::ValueKind::Result);
+  CHECK(OK(ok_out.is_ok()));
+  CHECK(OK(OK(ok_out.result_payload()).dyn_to_json()) == R"({"id":"id:42","raw":"abc"})");
+
+  Value bad_in = OK(Value::dyn_from_json(R"({"id":"nope","raw":"abc"})"));
+  Value bad_out = OK(fn.call({bad_in}).result);
+  CHECK(bad_out.kind() == klisp::ValueKind::Result);
+  CHECK(!OK(bad_out.is_ok()));
+}
+
 int main() {
   RUN(given_builder_settings_when_built_then_the_dialect_reports_them);
   RUN(given_preludes_when_added_then_declarations_may_use_their_macros);
   RUN(given_reserved_names_when_user_source_binds_one_then_it_is_refused);
   RUN(given_commands_with_io_capabilities_when_declared_then_signature_reports_them);
+  RUN(given_opaque_dyn_codec_when_registered_in_cpp_then_decode_and_encode_round_trip);
 #if defined(KLISP_FEATURE_INCLUDE)
   RUN(given_a_function_loader_when_source_includes_a_file_then_the_loader_answers);
   RUN(given_a_loader_that_refuses_when_source_includes_then_the_diagnostic_carries_its_message);

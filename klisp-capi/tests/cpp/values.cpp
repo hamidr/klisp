@@ -123,6 +123,36 @@ static void given_a_value_of_another_kind_when_read_with_the_wrong_accessor_then
   CHECK(!OK(Value::list({})).item(0));
 }
 
+static void given_dyn_and_result_values_when_built_and_inspected_then_round_trip_and_errors_match() {
+  Value d = OK(Value::dyn_from_json(R"({"b":[1,true,null],"a":"hi"})"));
+  CHECK(d.kind() == ValueKind::Dyn);
+  CHECK(OK(d.dyn_to_json()) == R"({"a":"hi","b":[1,true,null]})");
+
+  Value bounded = OK(Value::dyn_from_json_with("[[1]]", 16, 4));
+  CHECK(bounded.kind() == ValueKind::Dyn);
+
+  auto malformed = Value::dyn_from_json("{bad");
+  CHECK(!malformed && malformed.error().kind() == klisp::ErrorKind::ValueText);
+  auto too_deep = Value::dyn_from_json_with("[[[1]]]", 64, 2);
+  CHECK(!too_deep && too_deep.error().kind() == klisp::ErrorKind::ValueText);
+  auto bad_utf8 = Value::dyn_from_json(std::string_view("\xff", 1));
+  CHECK(!bad_utf8 && bad_utf8.error().kind() == klisp::ErrorKind::InvalidArgument);
+
+  Value ok_v = OK(Value::ok(OK(Value::integer(42))));
+  CHECK(ok_v.kind() == ValueKind::Result);
+  CHECK(OK(ok_v.is_ok()));
+  CHECK(OK(OK(ok_v.result_payload()).as_int()) == 42);
+
+  Value err_v = OK(Value::err(OK(Value::text("boom"))));
+  CHECK(err_v.kind() == ValueKind::Result);
+  CHECK(!OK(err_v.is_ok()));
+  CHECK(OK(OK(err_v.result_payload()).as_text()) == "boom");
+
+  CHECK(!OK(Value::integer(1)).dyn_to_json());
+  CHECK(!OK(Value::integer(1)).is_ok());
+  CHECK(!OK(Value::integer(1)).result_payload());
+}
+
 int main() {
   RUN(given_scalars_when_built_then_each_reads_back_its_kind_and_payload);
   RUN(given_nested_rows_when_read_then_items_fields_options_and_variants_match);
@@ -130,5 +160,6 @@ int main() {
   RUN(given_nested_rows_when_written_as_edn_and_read_back_then_the_text_is_stable);
   RUN(given_invalid_input_when_building_values_then_each_is_refused_with_an_error);
   RUN(given_a_value_of_another_kind_when_read_with_the_wrong_accessor_then_it_fails);
+  RUN(given_dyn_and_result_values_when_built_and_inspected_then_round_trip_and_errors_match);
   return check::finish("values");
 }

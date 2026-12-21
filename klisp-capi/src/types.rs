@@ -79,6 +79,12 @@ pub const KLISP_TYPE_KIND_SCRIPT_OPAQUE: klisp_type_kind = 17;
 /// `bytes`.
 pub const KLISP_TYPE_KIND_BYTES: klisp_type_kind = 18;
 
+/// `dyn`: immutable JSON-like dynamic value tree.
+pub const KLISP_TYPE_KIND_DYN: klisp_type_kind = 19;
+
+/// `(result T E)` (`klisp_type_get_result_ok`, `klisp_type_get_result_err`).
+pub const KLISP_TYPE_KIND_RESULT: klisp_type_kind = 20;
+
 /// A type this header does not name, from a newer klisp. Its value stays
 /// apart from the named kinds so new ones never collide.
 pub const KLISP_TYPE_KIND_UNKNOWN: klisp_type_kind = 255;
@@ -227,7 +233,8 @@ fn kind_of(node: &TypeNode) -> klisp_type_kind {
         TypeNode::Opaque(_) => KLISP_TYPE_KIND_OPAQUE,
         TypeNode::ScriptOpaque { .. } => KLISP_TYPE_KIND_SCRIPT_OPAQUE,
         TypeNode::Bytes => KLISP_TYPE_KIND_BYTES,
-        TypeNode::Dyn | TypeNode::Result(_, _) => KLISP_TYPE_KIND_UNKNOWN,
+        TypeNode::Dyn => KLISP_TYPE_KIND_DYN,
+        TypeNode::Result(_, _) => KLISP_TYPE_KIND_RESULT,
     }
 }
 

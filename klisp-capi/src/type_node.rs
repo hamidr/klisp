@@ -638,6 +638,7 @@ impl TypeNode {
     pub(crate) fn to_command(&self) -> Result<CommandType, String> {
         enum Step<'a> {
             Enter(&'a TypeNode),
+            Result,
             List,
             Tuple(usize),
             Map(KeyType),
@@ -656,6 +657,11 @@ impl TypeNode {
                     }
                     TypeNode::Option(inner) => {
                         built.push(CommandType::Option(inner.to_boundary()?));
+                    }
+                    TypeNode::Result(ok, err) => {
+                        stack.push(Step::Result);
+                        stack.push(Step::Enter(err));
+                        stack.push(Step::Enter(ok));
                     }
                     TypeNode::List(item) => {
                         stack.push(Step::List);
@@ -686,6 +692,11 @@ impl TypeNode {
                     }
                     scalar => built.push(CommandType::Scalar(scalar.to_boundary()?)),
                 },
+                Step::Result => {
+                    let err = built.pop().expect("result err");
+                    let ok = built.pop().expect("result ok");
+                    built.push(CommandType::result(ok, err));
+                }
                 Step::List => {
                     let item = built.pop().expect("list");
                     built.push(CommandType::list(item));

@@ -1200,3 +1200,133 @@ fn given_bytes_value_and_type_in_capi_when_constructed_inspected_and_keyed_then_
         klisp_type_free(bty);
     }
 }
+
+#[test]
+fn given_dyn_json_and_result_values_when_built_and_inspected_then_round_trip_and_errors_match() {
+    let raw_json = r#"{"b":[1,true,null],"a":"hi"}"#;
+    let dyn_val = built(Box::new(|out, err| unsafe {
+        klisp_value_new_dyn_from_json(raw_json.as_ptr().cast(), raw_json.len(), out, err)
+    }));
+    assert_eq!(dyn_val.kind(), KLISP_VALUE_KIND_DYN);
+
+    let mut out_str = ptr::null_mut();
+    let mut out_err = ptr::null_mut();
+    assert_eq!(
+        unsafe { klisp_value_dyn_to_json(dyn_val.ptr(), &mut out_str, &mut out_err) },
+        KLISP_STATUS_OK
+    );
+    assert!(out_err.is_null());
+    let mut text_ptr = ptr::null();
+    let mut text_len = 0;
+    assert_eq!(
+        unsafe { klisp_string_get_text(out_str, &mut text_ptr, &mut text_len) },
+        KLISP_STATUS_OK
+    );
+    let rendered =
+        unsafe { std::str::from_utf8(slice::from_raw_parts(text_ptr.cast(), text_len)) }.unwrap();
+    assert_eq!(rendered, r#"{"a":"hi","b":[1,true,null]}"#);
+    unsafe { klisp_string_free(out_str) };
+
+    let bounded = built(Box::new(|out, err| unsafe {
+        let s = "[[1]]";
+        klisp_value_new_dyn_from_json_with(s.as_ptr().cast(), s.len(), 16, 4, out, err)
+    }));
+    assert_eq!(bounded.kind(), KLISP_VALUE_KIND_DYN);
+
+    let malformed = "{bad";
+    refused_with(
+        KLISP_STATUS_VALUE_TEXT_ERROR,
+        Box::new(|out, err| unsafe {
+            klisp_value_new_dyn_from_json(malformed.as_ptr().cast(), malformed.len(), out, err)
+        }),
+    );
+    let too_deep = "[[[1]]]";
+    refused_with(
+        KLISP_STATUS_VALUE_TEXT_ERROR,
+        Box::new(|out, err| unsafe {
+            klisp_value_new_dyn_from_json_with(
+                too_deep.as_ptr().cast(),
+                too_deep.len(),
+                64,
+                2,
+                out,
+                err,
+            )
+        }),
+    );
+    let too_long = "[1,2,3,4]";
+    refused_with(
+        KLISP_STATUS_VALUE_TEXT_ERROR,
+        Box::new(|out, err| unsafe {
+            klisp_value_new_dyn_from_json_with(
+                too_long.as_ptr().cast(),
+                too_long.len(),
+                4,
+                16,
+                out,
+                err,
+            )
+        }),
+    );
+    let invalid_utf8: [u8; 2] = [0xff, 0xfe];
+    refused(Box::new(|out, err| unsafe {
+        klisp_value_new_dyn_from_json(invalid_utf8.as_ptr().cast(), invalid_utf8.len(), out, err)
+    }));
+    refused(Box::new(|out, err| unsafe {
+        klisp_value_new_dyn_from_json(ptr::null(), 3, out, err)
+    }));
+
+    let payload = int(42);
+    let ok_val = built(Box::new(|out, err| unsafe {
+        klisp_value_new_ok(payload.ptr(), out, err)
+    }));
+    assert_eq!(ok_val.kind(), KLISP_VALUE_KIND_RESULT);
+    let mut is_ok = false;
+    assert_eq!(
+        unsafe { klisp_value_get_is_ok(ok_val.ptr(), &mut is_ok, ptr::null_mut()) },
+        KLISP_STATUS_OK
+    );
+    assert!(is_ok);
+    let ok_inner = built(Box::new(|out, err| unsafe {
+        klisp_value_get_result_payload(ok_val.ptr(), out, err)
+    }));
+    assert_eq!(ok_inner.value(), &Value::Int(42));
+
+    let err_payload = text("boom");
+    let err_val = built(Box::new(|out, err| unsafe {
+        klisp_value_new_err(err_payload.ptr(), out, err)
+    }));
+    assert_eq!(err_val.kind(), KLISP_VALUE_KIND_RESULT);
+    is_ok = true;
+    assert_eq!(
+        unsafe { klisp_value_get_is_ok(err_val.ptr(), &mut is_ok, ptr::null_mut()) },
+        KLISP_STATUS_OK
+    );
+    assert!(!is_ok);
+    let err_inner = built(Box::new(|out, err| unsafe {
+        klisp_value_get_result_payload(err_val.ptr(), out, err)
+    }));
+    assert_eq!(err_inner.value(), &Value::text("boom"));
+
+    let mut bad_str = ptr::dangling_mut();
+    assert_eq!(
+        unsafe { klisp_value_dyn_to_json(payload.ptr(), &mut bad_str, ptr::null_mut()) },
+        KLISP_STATUS_INVALID_ARGUMENT
+    );
+    assert!(bad_str.is_null());
+    let mut bad_bool = true;
+    assert_eq!(
+        unsafe { klisp_value_get_is_ok(payload.ptr(), &mut bad_bool, ptr::null_mut()) },
+        KLISP_STATUS_INVALID_ARGUMENT
+    );
+    assert!(!bad_bool);
+    refused(Box::new(|out, err| unsafe {
+        klisp_value_get_result_payload(payload.ptr(), out, err)
+    }));
+    refused(Box::new(|out, err| unsafe {
+        klisp_value_new_ok(ptr::null(), out, err)
+    }));
+    refused(Box::new(|out, err| unsafe {
+        klisp_value_new_err(ptr::null(), out, err)
+    }));
+}

@@ -181,6 +181,28 @@ typedef struct klisp_dialect klisp_dialect;
 typedef struct klisp_dialect_builder klisp_dialect_builder;
 
 /**
+ * Where a `klisp_dyn_decode_fn` callback puts its answer for one opaque
+ * `(decode ...)` step. Opaque.
+ *
+ * Valid only during that callback and only on that callback's thread. The
+ * callback answers with `klisp_dyn_decode_result_set_bytes` or
+ * `klisp_dyn_decode_result_set_error` (the last call wins; setting neither
+ * fails the decode with an error message).
+ */
+typedef struct klisp_dyn_decode_result klisp_dyn_decode_result;
+
+/**
+ * Where a `klisp_dyn_encode_fn` callback puts its answer for one opaque
+ * `(encode ...)` step. Opaque.
+ *
+ * Valid only during that callback and only on that callback's thread. The
+ * callback answers with `klisp_dyn_encode_result_set_dyn` or
+ * `klisp_dyn_encode_result_set_error` (the last call wins; setting neither
+ * fails the encode with a body error).
+ */
+typedef struct klisp_dyn_encode_result klisp_dyn_encode_result;
+
+/**
  * An error reported by a fallible klisp call through its optional
  * `klisp_error **` out-parameter. Opaque. The caller owns it and frees it
  * with `klisp_error_free`. It is immutable, so threads may read one handle
@@ -378,6 +400,49 @@ typedef struct klisp_value klisp_value;
 typedef int32_t klisp_status;
 
 /**
+ * Host callback that decodes a `KLISP_VALUE_KIND_DYN` value into the raw byte
+ * payload of a registered nominal opaque type.
+ *
+ * Called with the `user_data` given at registration, a borrowed
+ * `KLISP_VALUE_KIND_DYN` handle `dyn_val` (valid during the call and safe to
+ * pass to `klisp_value_dyn_to_json` and `klisp_value_clone`), and an opaque
+ * `result` valid only during the call on the calling thread.
+ *
+ * klisp may invoke the callback concurrently from any thread that calls a
+ * `klisp_compiled_fn` built from the dialect, so it must be thread-safe,
+ * deterministic, bounded in stack depth, and must never unwind or `longjmp`
+ * across FFI.
+ */
+typedef void (*klisp_dyn_decode_fn)(void *user_data,
+                                    const klisp_value *dyn_val,
+                                    klisp_dyn_decode_result *result);
+
+/**
+ * Host callback that encodes the raw byte payload of a registered nominal
+ * opaque type into a `KLISP_VALUE_KIND_DYN` value.
+ *
+ * Called with the `user_data` given at registration, `bytes_len` raw bytes at
+ * `bytes` (null when `bytes_len` is 0), and an opaque `result` valid only
+ * during the call on the calling thread.
+ *
+ * klisp may invoke the callback concurrently from any thread that calls a
+ * `klisp_compiled_fn` built from the dialect, so it must be thread-safe,
+ * deterministic, bounded in stack depth, and must never unwind or `longjmp`
+ * across FFI.
+ */
+typedef void (*klisp_dyn_encode_fn)(void *user_data,
+                                    const uint8_t *bytes,
+                                    size_t bytes_len,
+                                    klisp_dyn_encode_result *result);
+
+/**
+ * Releases a host callback's `user_data`. klisp calls it exactly once, on
+ * the thread that drops the last builder, dialect, or compiled function
+ * holding the callback. It must not unwind.
+ */
+typedef void (*klisp_user_data_free_fn)(void *user_data);
+
+/**
  * What a `klisp_error` reports. Each kind equals the `klisp_status` the
  * failing call returned with it, so a status other than `KLISP_STATUS_OK`
  * is also the kind of the error the call wrote.
@@ -435,13 +500,6 @@ typedef void (*klisp_loader_fn)(void *user_data,
                                 size_t name_len,
                                 klisp_loader_result *result);
 #endif
-
-/**
- * Releases a host callback's `user_data`. klisp calls it exactly once, on
- * the thread that drops the last builder, dialect, or compiled function
- * holding the callback. It must not unwind.
- */
-typedef void (*klisp_user_data_free_fn)(void *user_data);
 
 /**
  * The head source kind of a `klisp_pipe` (`PipeHead`, `pipe` feature).
@@ -968,6 +1026,16 @@ typedef int32_t klisp_value_kind;
 #define KLISP_TYPE_KIND_BYTES 18
 
 /**
+ * `dyn`: immutable JSON-like dynamic value tree.
+ */
+#define KLISP_TYPE_KIND_DYN 19
+
+/**
+ * `(result T E)` (`klisp_type_get_result_ok`, `klisp_type_get_result_err`).
+ */
+#define KLISP_TYPE_KIND_RESULT 20
+
+/**
  * A type this header does not name, from a newer klisp. Its value stays
  * apart from the named kinds so new ones never collide.
  */
@@ -1105,6 +1173,17 @@ typedef int32_t klisp_value_kind;
  * An immutable raw byte buffer (`klisp_value_get_bytes`).
  */
 #define KLISP_VALUE_KIND_BYTES 16
+
+/**
+ * An immutable JSON-like dynamic value tree (`klisp_value_dyn_to_json`).
+ */
+#define KLISP_VALUE_KIND_DYN 17
+
+/**
+ * A `(result T E)` value, `(ok v)` or `(err e)` (`klisp_value_get_is_ok`,
+ * `klisp_value_get_result_payload`).
+ */
+#define KLISP_VALUE_KIND_RESULT 18
 
 /**
  * A value this header does not name, such as a function, which never
@@ -1897,6 +1976,114 @@ klisp_status klisp_dialect_builder_add_pipe_source(klisp_dialect_builder *builde
                                                    size_t len,
                                                    const klisp_type *element,
                                                    klisp_error **out_error);
+
+/**
+ * Registers a host dynamic codec (`Dialect::opaque_dyn_codec_arc`) for the
+ * registered nominal opaque type named by `type_name` (`type_name_len` UTF-8
+ * bytes).
+ *
+ * On success klisp owns `user_data`: when the builder, every dialect built
+ * from it, and every compiled function referencing this codec are freed,
+ * klisp calls `free_user_data(user_data)` once (a null `free_user_data`
+ * leaves `user_data` to the host). On failure klisp takes nothing and never
+ * calls `decode_cb`, `encode_cb`, or `free_user_data`.
+ *
+ * A null `builder`, `decode_cb`, or `encode_cb`, an empty or invalid UTF-8
+ * `type_name`, an unregistered opaque type, or a duplicate codec returns
+ * `KLISP_STATUS_INVALID_ARGUMENT` and leaves the builder unchanged.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `type_name` is null or valid for reading `type_name_len` bytes. `decode_cb`,
+ * `encode_cb`, and `free_user_data` are null or functions meeting their
+ * callback contracts for as long as klisp holds them. `out_error` is null or
+ * valid for one write.
+ */
+klisp_status klisp_dialect_builder_add_opaque_dyn_codec(klisp_dialect_builder *builder,
+                                                        const char *type_name,
+                                                        size_t type_name_len,
+                                                        klisp_dyn_decode_fn decode_cb,
+                                                        klisp_dyn_encode_fn encode_cb,
+                                                        void *user_data,
+                                                        klisp_user_data_free_fn free_user_data,
+                                                        klisp_error **out_error);
+
+/**
+ * Sets the decoded opaque byte payload of the active `klisp_dyn_decode_fn`
+ * call by copying `len` bytes from `bytes` (`bytes` may be null when `len` is
+ * 0). Replaces any outcome previously set on `result`.
+ *
+ * A null `result`, or a null `bytes` with a non-zero `len`, returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `result` is null or the live result handle passed to the active
+ * `klisp_dyn_decode_fn`. `bytes` is null or valid for reading `len` bytes.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dyn_decode_result_set_bytes(klisp_dyn_decode_result *result,
+                                               const uint8_t *bytes,
+                                               size_t len,
+                                               klisp_error **out_error);
+
+/**
+ * Reports a decode failure from the active `klisp_dyn_decode_fn` call with
+ * the `len` UTF-8 bytes at `message` (copied). Replaces any outcome
+ * previously set on `result`.
+ *
+ * A null `result`, invalid UTF-8, or a null `message` with a non-zero `len`
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `result` is null or the live result handle passed to the active
+ * `klisp_dyn_decode_fn`. `message` is null or valid for reading `len` bytes.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dyn_decode_result_set_error(klisp_dyn_decode_result *result,
+                                               const char *message,
+                                               size_t len,
+                                               klisp_error **out_error);
+
+/**
+ * Sets the encoded `KLISP_VALUE_KIND_DYN` value of the active
+ * `klisp_dyn_encode_fn` call by borrowing and cloning `dyn_val` (the caller
+ * still owns and frees `dyn_val`). Replaces any outcome previously set on
+ * `result`.
+ *
+ * A null `result` or `dyn_val`, or a `dyn_val` whose kind is not
+ * `KLISP_VALUE_KIND_DYN`, returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `result` is null or the live result handle passed to the active
+ * `klisp_dyn_encode_fn`. `dyn_val` is null or a live value handle. `out_error`
+ * is null or valid for one write.
+ */
+klisp_status klisp_dyn_encode_result_set_dyn(klisp_dyn_encode_result *result,
+                                             const klisp_value *dyn_val,
+                                             klisp_error **out_error);
+
+/**
+ * Reports an encode failure from the active `klisp_dyn_encode_fn` call with
+ * the `len` UTF-8 bytes at `message` (copied). Replaces any outcome
+ * previously set on `result`.
+ *
+ * A null `result`, invalid UTF-8, or a null `message` with a non-zero `len`
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `result` is null or the live result handle passed to the active
+ * `klisp_dyn_encode_fn`. `message` is null or valid for reading `len` bytes.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dyn_encode_result_set_error(klisp_dyn_encode_result *result,
+                                               const char *message,
+                                               size_t len,
+                                               klisp_error **out_error);
 
 /**
  * The kind of `error`, or `KLISP_ERROR_KIND_NONE` when `error` is null.
@@ -4161,6 +4348,32 @@ klisp_status klisp_type_get_inner(const klisp_type *ty,
                                   klisp_error **out_error);
 
 /**
+ * Writes a new handle to the `ok` type of a `(result ok err)` type to
+ * `*out_type`; the caller frees it with `klisp_type_free`.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_type` and `out_error` are null
+ * or valid for one write each.
+ */
+klisp_status klisp_type_get_result_ok(const klisp_type *ty,
+                                      klisp_type **out_type,
+                                      klisp_error **out_error);
+
+/**
+ * Writes a new handle to the `err` type of a `(result ok err)` type to
+ * `*out_type`; the caller frees it with `klisp_type_free`.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_type` and `out_error` are null
+ * or valid for one write each.
+ */
+klisp_status klisp_type_get_result_err(const klisp_type *ty,
+                                       klisp_type **out_type,
+                                       klisp_error **out_error);
+
+/**
  * Writes a new handle to the element type of a list or pipe to `*out_element`;
  * the caller frees it.
  *
@@ -4438,6 +4651,15 @@ klisp_status klisp_type_new_text(klisp_type **out_type, klisp_error **out_error)
 klisp_status klisp_type_new_bytes(klisp_type **out_type, klisp_error **out_error);
 
 /**
+ * Builds `dyn`.
+ *
+ * # Safety
+ *
+ * `out_type` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_dyn(klisp_type **out_type, klisp_error **out_error);
+
+/**
  * Builds `unit`, the return type of a fire-and-forget command.
  *
  * # Safety
@@ -4478,6 +4700,19 @@ klisp_status klisp_type_new_any_record(klisp_type **out_type, klisp_error **out_
  * null or valid for one write each.
  */
 klisp_status klisp_type_new_option(const klisp_type *inner,
+                                   klisp_type **out_type,
+                                   klisp_error **out_error);
+
+/**
+ * Builds `(result ok err)`. `ok` and `err` are borrowed.
+ *
+ * # Safety
+ *
+ * `ok` and `err` are null or live type handles. `out_type` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_type_new_result(const klisp_type *ok,
+                                   const klisp_type *err,
                                    klisp_type **out_type,
                                    klisp_error **out_error);
 
@@ -5097,6 +5332,47 @@ klisp_status klisp_value_get_pipe(const klisp_value *value,
                                   klisp_error **out_error);
 
 /**
+ * Renders a `KLISP_VALUE_KIND_DYN` value as canonical RFC 8259 JSON text and
+ * writes it to `*out_text` as a new `klisp_string`; the caller frees it with
+ * `klisp_string_free`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_text` and `out_error` are null
+ * or valid for one write each.
+ */
+klisp_status klisp_value_dyn_to_json(const klisp_value *value,
+                                     klisp_string **out_text,
+                                     klisp_error **out_error);
+
+/**
+ * Writes whether a `KLISP_VALUE_KIND_RESULT` value is `(ok ...)` to
+ * `*out_is_ok`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_is_ok` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_value_get_is_ok(const klisp_value *value,
+                                   bool *out_is_ok,
+                                   klisp_error **out_error);
+
+/**
+ * Writes a new handle to the inner value of a `KLISP_VALUE_KIND_RESULT` value
+ * (whether `ok` or `err`) to `*out_payload`; the caller frees it with
+ * `klisp_value_free`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_payload` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_value_get_result_payload(const klisp_value *value,
+                                            klisp_value **out_payload,
+                                            klisp_error **out_error);
+
+/**
  * Builds an int value and writes the new handle to `*out_value`.
  *
  * Like every `klisp_value_new_*` constructor: the caller owns the new
@@ -5350,6 +5626,70 @@ klisp_status klisp_value_new_opaque(const char *tag,
 klisp_status klisp_value_new_pipe(const klisp_pipe *pipe,
                                   klisp_value **out_value,
                                   klisp_error **out_error);
+
+/**
+ * Parses RFC 8259 JSON text (`json_len` UTF-8 bytes at `json`) into a
+ * `KLISP_VALUE_KIND_DYN` value under default `SourceLimits`
+ * (`KLISP_DEFAULT_MAX_SOURCE_BYTES`, `KLISP_DEFAULT_MAX_NESTING`).
+ *
+ * Malformed JSON or a limit violation returns `KLISP_STATUS_VALUE_TEXT_ERROR`.
+ * Invalid UTF-8 or a null `json` with a non-zero `json_len` returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `json` is null or valid for reading `json_len` bytes. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_dyn_from_json(const char *json,
+                                           size_t json_len,
+                                           klisp_value **out_value,
+                                           klisp_error **out_error);
+
+/**
+ * Parses RFC 8259 JSON text (`json_len` UTF-8 bytes at `json`) into a
+ * `KLISP_VALUE_KIND_DYN` value under custom `max_bytes` and `max_nesting`
+ * limits.
+ *
+ * Malformed JSON or a limit violation returns `KLISP_STATUS_VALUE_TEXT_ERROR`.
+ * Invalid UTF-8 or a null `json` with a non-zero `json_len` returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `json` is null or valid for reading `json_len` bytes. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_dyn_from_json_with(const char *json,
+                                                size_t json_len,
+                                                size_t max_bytes,
+                                                size_t max_nesting,
+                                                klisp_value **out_value,
+                                                klisp_error **out_error);
+
+/**
+ * Builds the result `(ok value)`. `value` is borrowed.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_value` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_value_new_ok(const klisp_value *value,
+                                klisp_value **out_value,
+                                klisp_error **out_error);
+
+/**
+ * Builds the result `(err value)`. `value` is borrowed.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_value` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_value_new_err(const klisp_value *value,
+                                 klisp_value **out_value,
+                                 klisp_error **out_error);
 
 #ifdef __cplusplus
 }  // extern "C"

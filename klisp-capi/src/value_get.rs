@@ -9,6 +9,7 @@ use crate::guard::status_guard;
 use crate::handle::{at, read, read_text};
 use crate::out::{fill_pair, null_output, write_if_present};
 use crate::status::klisp_status;
+use crate::string::klisp_string;
 use crate::value::{key_value, klisp_value, value_arg, wrong_kind};
 
 /// Reads a part of the value behind `value` into a new owned handle.
@@ -592,5 +593,86 @@ pub unsafe extern "C" fn klisp_value_get_pipe(
                 other => Err(wrong_kind("a pipe", other)),
             },
         )
+    }
+}
+
+/// Renders a `KLISP_VALUE_KIND_DYN` value as canonical RFC 8259 JSON text and
+/// writes it to `*out_text` as a new `klisp_string`; the caller frees it with
+/// `klisp_string_free`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_text` and `out_error` are null
+/// or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_dyn_to_json(
+    value: *const klisp_value,
+    out_text: *mut *mut klisp_string,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(
+            value,
+            "value",
+            out_text,
+            ptr::null_mut(),
+            out_error,
+            |handle| match handle.value() {
+                Value::Dyn(dyn_val) => Ok(klisp_string::into_raw(dyn_val.to_json())),
+                other => Err(wrong_kind("dyn", other)),
+            },
+        )
+    }
+}
+
+/// Writes whether a `KLISP_VALUE_KIND_RESULT` value is `(ok ...)` to
+/// `*out_is_ok`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_is_ok` and `out_error` are
+/// null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_is_ok(
+    value: *const klisp_value,
+    out_is_ok: *mut bool,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(
+            value,
+            "value",
+            out_is_ok,
+            false,
+            out_error,
+            |handle| match handle.value() {
+                Value::Result(res) => Ok(res.is_ok()),
+                other => Err(wrong_kind("result", other)),
+            },
+        )
+    }
+}
+
+/// Writes a new handle to the inner value of a `KLISP_VALUE_KIND_RESULT` value
+/// (whether `ok` or `err`) to `*out_payload`; the caller frees it with
+/// `klisp_value_free`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_payload` and `out_error` are
+/// null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_result_payload(
+    value: *const klisp_value,
+    out_payload: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_value(value, out_payload, out_error, |handle| {
+            match handle.value() {
+                Value::Result(Ok(inner) | Err(inner)) => Ok((**inner).clone()),
+                other => Err(wrong_kind("result", other)),
+            }
+        })
     }
 }

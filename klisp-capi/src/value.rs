@@ -73,6 +73,13 @@ pub const KLISP_VALUE_KIND_OPAQUE: klisp_value_kind = 15;
 /// An immutable raw byte buffer (`klisp_value_get_bytes`).
 pub const KLISP_VALUE_KIND_BYTES: klisp_value_kind = 16;
 
+/// An immutable JSON-like dynamic value tree (`klisp_value_dyn_to_json`).
+pub const KLISP_VALUE_KIND_DYN: klisp_value_kind = 17;
+
+/// A `(result T E)` value, `(ok v)` or `(err e)` (`klisp_value_get_is_ok`,
+/// `klisp_value_get_result_payload`).
+pub const KLISP_VALUE_KIND_RESULT: klisp_value_kind = 18;
+
 /// A value this header does not name, such as a function, which never
 /// crosses the C boundary in this version, or a variant from a newer klisp.
 /// Its value stays apart from the named kinds so new ones never collide.
@@ -197,6 +204,8 @@ fn kind_of(value: &Value) -> klisp_value_kind {
         Value::Variant(_) => KLISP_VALUE_KIND_VARIANT,
         Value::Pipe(_) => KLISP_VALUE_KIND_PIPE,
         Value::Opaque(_) => KLISP_VALUE_KIND_OPAQUE,
+        Value::Dyn(_) => KLISP_VALUE_KIND_DYN,
+        Value::Result(_) => KLISP_VALUE_KIND_RESULT,
         _ => KLISP_VALUE_KIND_UNKNOWN,
     }
 }
