@@ -45,7 +45,7 @@ impl Drop for Args {
 }
 
 /// A failed call as the C API reports it.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CallFailure {
     pub(crate) status: klisp_status,
     pub(crate) variant: klisp_call_error,
@@ -645,4 +645,428 @@ fn given_lazy_and_nested_lazy_returns_when_called_via_capi_then_values_are_deep_
         ),
     ]))]);
     assert_eq!(nested_out.result, Ok(expected));
+}
+
+#[derive(Debug, PartialEq)]
+struct BatchCalled {
+    result: Result<Vec<Value>, (usize, CallFailure)>,
+    total_fuel_used: u64,
+}
+
+fn call_batch_raw(
+    function: *const klisp_compiled_fn,
+    args: *const *const klisp_value,
+    row_count: usize,
+    arity: usize,
+    limits: *const klisp_limits,
+) -> BatchCalled {
+    let mut out_results = vec![ptr::dangling_mut::<klisp_value>(); row_count];
+    let mut failed_row = usize::MAX;
+    let mut total_fuel_used = u64::MAX;
+    let mut error = ptr::dangling_mut();
+    let status = unsafe {
+        klisp_compiled_fn_call_batch(
+            function,
+            args,
+            row_count,
+            arity,
+            limits,
+            if row_count == 0 {
+                ptr::null_mut()
+            } else {
+                out_results.as_mut_ptr()
+            },
+            &mut failed_row,
+            &mut total_fuel_used,
+            &mut error,
+        )
+    };
+    let result = if status == KLISP_STATUS_OK {
+        assert!(error.is_null());
+        assert_eq!(failed_row, 0);
+        let values = out_results
+            .into_iter()
+            .map(|slot| {
+                assert!(!slot.is_null());
+                let value = unsafe { (*slot).value().clone() };
+                unsafe { klisp_value_free(slot) };
+                value
+            })
+            .collect();
+        Ok(values)
+    } else {
+        for slot in &out_results {
+            assert!(slot.is_null(), "failed batch must zero all output slots");
+        }
+        Err((failed_row, CallFailure::read(status, error)))
+    };
+    BatchCalled {
+        result,
+        total_fuel_used,
+    }
+}
+
+fn call_batch(
+    compiled: &Compiled,
+    rows: &[Vec<Value>],
+    limits: *const klisp_limits,
+) -> BatchCalled {
+    let arity = rows.first().map_or(0, Vec::len);
+    let flat: Vec<Value> = rows.iter().flat_map(|r| r.iter().cloned()).collect();
+    let args = Args::of(&flat);
+    let args_ptr = if flat.is_empty() {
+        ptr::null()
+    } else {
+        args.ptr()
+    };
+    call_batch_raw(compiled.0, args_ptr, rows.len(), arity, limits)
+}
+
+#[derive(Debug, PartialEq)]
+struct BatchAllCalled {
+    status: klisp_status,
+    rows: Vec<Result<Value, CallFailure>>,
+    total_fuel_used: u64,
+    api_error: Option<CallFailure>,
+}
+
+fn call_batch_all_raw(
+    function: *const klisp_compiled_fn,
+    args: *const *const klisp_value,
+    row_count: usize,
+    arity: usize,
+    limits: *const klisp_limits,
+) -> BatchAllCalled {
+    let mut out_results = vec![ptr::dangling_mut::<klisp_value>(); row_count];
+    let mut out_errors = vec![ptr::dangling_mut::<klisp_error>(); row_count];
+    let mut total_fuel_used = u64::MAX;
+    let mut error = ptr::dangling_mut();
+    let status = unsafe {
+        klisp_compiled_fn_call_batch_all(
+            function,
+            args,
+            row_count,
+            arity,
+            limits,
+            if row_count == 0 {
+                ptr::null_mut()
+            } else {
+                out_results.as_mut_ptr()
+            },
+            if row_count == 0 {
+                ptr::null_mut()
+            } else {
+                out_errors.as_mut_ptr()
+            },
+            &mut total_fuel_used,
+            &mut error,
+        )
+    };
+    if status != KLISP_STATUS_OK {
+        for slot in &out_results {
+            assert!(slot.is_null(), "refused batch_all must zero out_results");
+        }
+        for slot in &out_errors {
+            assert!(slot.is_null(), "refused batch_all must zero out_row_errors");
+        }
+        return BatchAllCalled {
+            status,
+            rows: Vec::new(),
+            total_fuel_used,
+            api_error: Some(CallFailure::read(status, error)),
+        };
+    }
+    assert!(error.is_null());
+    let mut rows = Vec::with_capacity(row_count);
+    for (res, err) in out_results.into_iter().zip(out_errors) {
+        if !err.is_null() {
+            assert!(res.is_null());
+            rows.push(Err(CallFailure::read(KLISP_STATUS_CALL_ERROR, err)));
+        } else {
+            assert!(!res.is_null());
+            let value = unsafe { (*res).value().clone() };
+            unsafe { klisp_value_free(res) };
+            rows.push(Ok(value));
+        }
+    }
+    BatchAllCalled {
+        status,
+        rows,
+        total_fuel_used,
+        api_error: None,
+    }
+}
+
+fn call_batch_all(
+    compiled: &Compiled,
+    rows: &[Vec<Value>],
+    limits: *const klisp_limits,
+) -> BatchAllCalled {
+    let arity = rows.first().map_or(0, Vec::len);
+    let flat: Vec<Value> = rows.iter().flat_map(|r| r.iter().cloned()).collect();
+    let args = Args::of(&flat);
+    let args_ptr = if flat.is_empty() {
+        ptr::null()
+    } else {
+        args.ptr()
+    };
+    call_batch_all_raw(compiled.0, args_ptr, rows.len(), arity, limits)
+}
+
+#[test]
+fn given_empty_and_zero_arity_batches_when_called_then_both_batch_apis_succeed() {
+    let (add, _) = function("add", ADD);
+    let empty_ff = call_batch_raw(add.0, ptr::null(), 0, 2, ptr::null());
+    assert_eq!(empty_ff.result, Ok(vec![]));
+    assert_eq!(empty_ff.total_fuel_used, 0);
+
+    let empty_all = call_batch_all_raw(add.0, ptr::null(), 0, 2, ptr::null());
+    assert_eq!(empty_all.status, KLISP_STATUS_OK);
+    assert_eq!(empty_all.rows, vec![]);
+    assert_eq!(empty_all.total_fuel_used, 0);
+
+    let (seven, _) = function("seven", "(fn [] 7)");
+    let zero_ff = call_batch_raw(seven.0, ptr::null(), 4, 0, ptr::null());
+    assert_eq!(zero_ff.result, Ok(vec![Value::Int(7); 4]));
+    assert!(zero_ff.total_fuel_used > 0);
+
+    let zero_all = call_batch_all_raw(seven.0, ptr::null(), 4, 0, ptr::null());
+    assert_eq!(zero_all.status, KLISP_STATUS_OK);
+    assert_eq!(zero_all.rows, vec![Ok(Value::Int(7)); 4]);
+    assert_eq!(zero_all.total_fuel_used, zero_ff.total_fuel_used);
+}
+
+#[test]
+fn given_many_rows_when_call_batch_runs_then_results_and_fuel_match_rust() {
+    let (compiled, rust) = function("add", ADD);
+    let rows: Vec<Vec<Value>> = (0..120)
+        .map(|i| vec![Value::Int(i), Value::Int(i * 2)])
+        .collect();
+    let rust_out = rust.call_batch(&rows, &Limits::unbounded(DEFAULT_FUEL));
+    let expected_values = rust_out.result.expect("rust batch succeeds");
+
+    let capi_null = call_batch(&compiled, &rows, ptr::null());
+    assert_eq!(capi_null.result, Ok(expected_values.clone()));
+    assert_eq!(capi_null.total_fuel_used, rust_out.total_fuel_used);
+
+    let limits = OwnedLimits::new();
+    let capi_limits = call_batch(&compiled, &rows, limits.ptr());
+    assert_eq!(capi_limits.result, Ok(expected_values));
+    assert_eq!(capi_limits.total_fuel_used, rust_out.total_fuel_used);
+}
+
+#[test]
+fn given_failing_row_k_when_call_batch_runs_then_it_stops_at_k_and_zeroes_results() {
+    let (compiled, rust) = function("add", ADD);
+    let rows = vec![
+        vec![Value::Int(1), Value::Int(2)],
+        vec![Value::Int(3), Value::Int(4)],
+        vec![Value::Int(5), Value::text("bad")],
+        vec![Value::Int(7), Value::Int(8)],
+    ];
+    let rust_out = rust.call_batch(&rows, &Limits::unbounded(DEFAULT_FUEL));
+    let rust_err = rust_out.result.expect_err("row 2 fails");
+    assert_eq!(rust_err.row, 2);
+
+    let capi = call_batch(&compiled, &rows, ptr::null());
+    let (failed_row, failure) = capi.result.expect_err("row 2 fails");
+    assert_eq!(failed_row, 2);
+    assert_eq!(failure.status, KLISP_STATUS_CALL_ERROR);
+    assert_eq!(failure.variant, KLISP_CALL_ERROR_ARG_TYPE);
+    assert_eq!(capi.total_fuel_used, rust_out.total_fuel_used);
+    assert!(capi.total_fuel_used > 0);
+}
+
+#[test]
+fn given_mixed_ok_and_error_rows_when_call_batch_all_runs_then_every_row_is_reported() {
+    let (compiled, rust) = function(
+        "checked",
+        "(fn ^int [^int x] (if (< x 0) (fail \"neg\") (+ x 10)))",
+    );
+    let rows = vec![
+        vec![Value::Int(1)],
+        vec![Value::Int(-1)],
+        vec![Value::text("wrong")],
+        vec![Value::Int(5)],
+    ];
+    let rust_outcomes = rust.call_batch_all(&rows, &Limits::unbounded(DEFAULT_FUEL));
+    let expected_fuel: u64 = rust_outcomes.iter().map(|o| o.fuel_used).sum();
+
+    let capi = call_batch_all(&compiled, &rows, ptr::null());
+    assert_eq!(capi.status, KLISP_STATUS_OK);
+    assert_eq!(capi.rows.len(), 4);
+    assert_eq!(capi.rows[0], Ok(Value::Int(11)));
+    assert_eq!(
+        capi.rows[1].as_ref().unwrap_err().variant,
+        crate::error::KLISP_CALL_ERROR_FAILED
+    );
+    assert_eq!(
+        capi.rows[1].as_ref().unwrap_err().failed,
+        Some(Value::text("neg"))
+    );
+    assert_eq!(
+        capi.rows[2].as_ref().unwrap_err().variant,
+        KLISP_CALL_ERROR_ARG_TYPE
+    );
+    assert_eq!(capi.rows[3], Ok(Value::Int(15)));
+    assert_eq!(capi.total_fuel_used, expected_fuel);
+}
+
+#[test]
+fn given_per_row_fuel_and_memory_limits_when_batch_runs_then_each_row_resets_cleanly() {
+    let (compiled, _) = function("grow", GROW);
+    let one = call(&compiled, &[Value::text("ab"), Value::Int(3)], ptr::null());
+    let per_row_fuel = one.fuel_used;
+    assert!(per_row_fuel > 0);
+
+    let budget = HostBudget::capped_by(4_096);
+    let limits = budget.limits(OwnedLimits::new().fuel(per_row_fuel + 10).memory_cap(4_096));
+    let rows = vec![vec![Value::text("ab"), Value::Int(3)]; 10];
+
+    let capi = call_batch(&compiled, &rows, limits.ptr());
+    let expected = Value::text(&"ab".repeat(8));
+    assert_eq!(capi.result, Ok(vec![expected.clone(); 10]));
+    assert!(capi.total_fuel_used >= per_row_fuel * 10);
+    assert_eq!(budget.live.get(), 0);
+    assert!(budget.peak.get() > 0);
+    assert!(budget.peak.get() <= 4_096);
+
+    let capi_all = call_batch_all(&compiled, &rows, limits.ptr());
+    assert_eq!(capi_all.status, KLISP_STATUS_OK);
+    assert_eq!(capi_all.rows, vec![Ok(expected); 10]);
+    assert_eq!(budget.live.get(), 0);
+}
+
+#[test]
+fn given_cancel_callback_when_batch_runs_then_it_stops_with_cancelled() {
+    let (compiled, _) = function("spin", SPIN);
+    let polls = Cell::new(0u32);
+    let limits = OwnedLimits::new().fuel(10_000_000).cancel(
+        Some(cancel_on_second_poll),
+        ptr::from_ref(&polls).cast_mut().cast(),
+    );
+    let rows = vec![vec![Value::Int(1)], vec![Value::Int(2)]];
+    let capi = call_batch(&compiled, &rows, limits.ptr());
+    let (failed_row, failure) = capi.result.expect_err("cancelled");
+    assert_eq!(failed_row, 0);
+    assert_eq!(failure.variant, KLISP_CALL_ERROR_CANCELLED);
+    assert_eq!(polls.get(), 2);
+}
+
+#[test]
+fn given_io_function_when_batch_called_then_rejected_with_body_error() {
+    use klisp::{BoundaryType, CommandSig, CommandType, Dialect};
+
+    let dialect = Dialect::new().command(CommandSig::new(
+        "db/fetch",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Text),
+    ));
+    let load = klisp::declare_with(&dialect, "load", "(fn [id] (db/fetch id))").unwrap();
+    let compiled = Compiled(crate::compiled_fn::klisp_compiled_fn::into_raw(
+        crate::compiled_fn::klisp_compiled_fn::shared(load),
+    ));
+    let rows = vec![vec![Value::Int(1)], vec![Value::Int(2)]];
+
+    let ff = call_batch(&compiled, &rows, ptr::null());
+    let (failed_row, failure) = ff.result.expect_err("io rejected");
+    assert_eq!(failed_row, 0);
+    assert_eq!(failure.variant, KLISP_CALL_ERROR_BODY);
+    assert_eq!(failure.message, "IO function must be run with step");
+    assert_eq!(ff.total_fuel_used, 0);
+
+    let all = call_batch_all(&compiled, &rows, ptr::null());
+    assert_eq!(all.status, KLISP_STATUS_OK);
+    assert_eq!(all.total_fuel_used, 0);
+    assert_eq!(all.rows.len(), 2);
+    for row in &all.rows {
+        let err = row.as_ref().expect_err("io rejected");
+        assert_eq!(err.variant, KLISP_CALL_ERROR_BODY);
+        assert_eq!(err.message, "IO function must be run with step");
+    }
+}
+
+#[test]
+fn given_invalid_batch_arguments_when_called_then_refused_with_zeroed_outputs() {
+    let (compiled, _) = function("add", ADD);
+
+    let null_fn = call_batch_raw(ptr::null(), ptr::null(), 1, 2, ptr::null());
+    let (_, failure) = null_fn.result.expect_err("null fn");
+    assert_eq!(failure.status, KLISP_STATUS_INVALID_ARGUMENT);
+    assert_eq!(failure.message, "function is null");
+    assert_eq!(null_fn.total_fuel_used, 0);
+
+    let null_args = call_batch_raw(compiled.0, ptr::null(), 1, 2, ptr::null());
+    let (_, failure) = null_args.result.expect_err("null args");
+    assert_eq!(failure.status, KLISP_STATUS_INVALID_ARGUMENT);
+    assert_eq!(failure.message, "args is null but its length is 2");
+
+    let one = Args::of(&[Value::Int(1)]);
+    let holes = [one.0[0].cast_const(), ptr::null()];
+    let hole = call_batch_raw(compiled.0, holes.as_ptr(), 1, 2, ptr::null());
+    let (_, failure) = hole.result.expect_err("null args[1]");
+    assert_eq!(failure.status, KLISP_STATUS_INVALID_ARGUMENT);
+    assert_eq!(failure.message, "args[1] is null");
+
+    let mut out_slot = ptr::dangling_mut();
+    let mut err = ptr::null_mut();
+    let overflow_status = unsafe {
+        klisp_compiled_fn_call_batch(
+            compiled.0,
+            ptr::null(),
+            usize::MAX,
+            2,
+            ptr::null(),
+            &mut out_slot,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut err,
+        )
+    };
+    let overflow_err = CallFailure::read(overflow_status, err);
+    assert_eq!(overflow_err.status, KLISP_STATUS_INVALID_ARGUMENT);
+
+    let mut err = ptr::null_mut();
+    let null_out_status = unsafe {
+        klisp_compiled_fn_call_batch(
+            compiled.0,
+            ptr::null(),
+            1,
+            0,
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut err,
+        )
+    };
+    let null_out_err = CallFailure::read(null_out_status, err);
+    assert_eq!(null_out_err.status, KLISP_STATUS_INVALID_ARGUMENT);
+    assert_eq!(null_out_err.message, "an output pointer is null");
+
+    let mut out_res = ptr::dangling_mut();
+    let mut err = ptr::null_mut();
+    let null_row_errs_status = unsafe {
+        klisp_compiled_fn_call_batch_all(
+            compiled.0,
+            ptr::null(),
+            1,
+            0,
+            ptr::null(),
+            &mut out_res,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut err,
+        )
+    };
+    assert!(out_res.is_null());
+    let null_row_errs = CallFailure::read(null_row_errs_status, err);
+    assert_eq!(null_row_errs.status, KLISP_STATUS_INVALID_ARGUMENT);
+    assert_eq!(null_row_errs.message, "an output pointer is null");
+
+    let wrong_arity = call_batch(&compiled, &[vec![Value::Int(1)]], ptr::null());
+    let (failed_row, failure) = wrong_arity.result.expect_err("wrong arity");
+    assert_eq!(failed_row, 0);
+    assert_eq!(failure.status, KLISP_STATUS_CALL_ERROR);
+    assert_eq!(failure.variant, KLISP_CALL_ERROR_ARITY);
 }

@@ -59,7 +59,9 @@ pub use build_info::{
     KLISP_FEATURE_BIT_MODULES, KLISP_MIN_STACK_ASAN_MULTIPLIER, KLISP_MIN_STACK_BYTES,
     KLISP_MIN_STACK_DEBUG_MULTIPLIER, klisp_abi_version, klisp_features,
 };
-pub use call::klisp_compiled_fn_call;
+pub use call::{
+    klisp_compiled_fn_call, klisp_compiled_fn_call_batch, klisp_compiled_fn_call_batch_all,
+};
 pub use compiled_fn::{
     klisp_compiled_fn, klisp_compiled_fn_clone, klisp_compiled_fn_free,
     klisp_compiled_fn_get_expanded, klisp_compiled_fn_get_name, klisp_compiled_fn_get_signature,

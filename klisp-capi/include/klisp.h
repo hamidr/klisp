@@ -1401,6 +1401,74 @@ klisp_status klisp_compiled_fn_call(const klisp_compiled_fn *function,
                                     klisp_error **out_error);
 
 /**
+ * Calls a pure compiled function over `row_count` argument rows on a single
+ * reusable VM, stopping at the first failing row, as `CompiledFn::call_batch`
+ * does. `args` is a flat row-major array of `row_count * arity` borrowed value
+ * handles and may be null when `row_count == 0` or `arity == 0`. `limits` may
+ * be null for `klisp_limits_new`'s defaults; fuel and memory limits reset per
+ * row while the cancel callback applies across the batch.
+ *
+ * On success writes `row_count` new value handles to `out_results[0..row_count]`
+ * (each freed with `klisp_value_free`), writes `0` to `*out_failed_row` when
+ * non-null, writes the total fuel across all rows to `*out_total_fuel_used`
+ * when non-null, and returns `KLISP_STATUS_OK`. On failure at row `k`, zeroes
+ * `out_results[0..row_count]` to `NULL`, writes `k` to `*out_failed_row`,
+ * writes the accumulated fuel through row `k` to `*out_total_fuel_used`,
+ * writes the error to `*out_error`, and returns `KLISP_STATUS_CALL_ERROR`.
+ *
+ * # Safety
+ *
+ * `function` is null or a live compiled function handle. When `row_count > 0`
+ * and `arity > 0`, `args` is null or valid for reading `row_count * arity`
+ * pointers, each null or a live value handle. `limits` is null or a live
+ * limits handle no other call changes meanwhile. When `row_count > 0`,
+ * `out_results` is null or valid for writing `row_count` pointers.
+ * `out_failed_row`, `out_total_fuel_used` and `out_error` are null or valid
+ * for one write each.
+ */
+klisp_status klisp_compiled_fn_call_batch(const klisp_compiled_fn *function,
+                                          const klisp_value *const *args,
+                                          size_t row_count,
+                                          size_t arity,
+                                          const klisp_limits *limits,
+                                          klisp_value **out_results,
+                                          size_t *out_failed_row,
+                                          uint64_t *out_total_fuel_used,
+                                          klisp_error **out_error);
+
+/**
+ * Calls a pure compiled function over all `row_count` argument rows on a
+ * single reusable VM without stopping on per-row errors, as
+ * `CompiledFn::call_batch_all` does. `args` is a flat row-major array of
+ * `row_count * arity` borrowed value handles and may be null when
+ * `row_count == 0` or `arity == 0`. `limits` may be null for defaults.
+ *
+ * For each row `i`, writes either a new value handle to `out_results[i]` (and
+ * `NULL` to `out_row_errors[i]`) or a new error handle to `out_row_errors[i]`
+ * (and `NULL` to `out_results[i]`), sums per-row fuel into
+ * `*out_total_fuel_used` when non-null, and returns `KLISP_STATUS_OK`. Each
+ * non-null output handle is owned by the caller (`klisp_value_free` or
+ * `klisp_error_free`). Invalid API arguments return
+ * `KLISP_STATUS_INVALID_ARGUMENT` with all output slots zeroed.
+ *
+ * # Safety
+ *
+ * `function`, `args`, and `limits` follow `klisp_compiled_fn_call_batch`.
+ * When `row_count > 0`, `out_results` and `out_row_errors` are null or valid
+ * for writing `row_count` pointers each. `out_total_fuel_used` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_compiled_fn_call_batch_all(const klisp_compiled_fn *function,
+                                              const klisp_value *const *args,
+                                              size_t row_count,
+                                              size_t arity,
+                                              const klisp_limits *limits,
+                                              klisp_value **out_results,
+                                              klisp_error **out_row_errors,
+                                              uint64_t *out_total_fuel_used,
+                                              klisp_error **out_error);
+
+/**
  * Writes the function's declared name to `*out_text` and its length in
  * bytes to `*out_len`: UTF-8, borrowed from `function` until that handle
  * is freed, not NUL-terminated. On failure writes `NULL` and 0 to the

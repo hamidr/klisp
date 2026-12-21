@@ -140,8 +140,42 @@ static void given_callbacks_that_throw_when_a_call_runs_then_the_throws_become_c
 }
 #endif
 
+static void given_batch_calls_under_limits_then_fuel_memory_and_cancel_apply_per_row() {
+  Limits limits = OK(Limits::create());
+  OK(limits.set_memory_cap(4096));
+  std::vector<std::vector<Value>> small_rows(
+      6, {OK(Value::text("ab")), OK(Value::integer(3))});
+  klisp::BatchCallOutcome ok = grow().call_batch(small_rows, limits);
+  CHECK(ok.result.has_value());
+  CHECK(ok.result.value().size() == 6);
+  CHECK(ok.total_fuel_used > 0);
+
+  std::vector<std::vector<Value>> mixed_rows = {
+      {OK(Value::text("ab")), OK(Value::integer(3))},
+      {OK(Value::text("ab")), OK(Value::integer(40))},
+      {OK(Value::text("ab")), OK(Value::integer(3))},
+  };
+  klisp::BatchCallAllOutcome all = grow().call_batch_all(mixed_rows, limits);
+  CHECK(all.result.has_value());
+  CHECK(all.result.value()[0].has_value());
+  CHECK(!all.result.value()[1]);
+  CHECK(all.result.value()[1].error().call_error() == CallError::Memory);
+  CHECK(all.result.value()[2].has_value());
+
+  int polls = 0;
+  Limits cancelling = OK(Limits::create());
+  OK(cancelling.set_fuel(KLISP_DEFAULT_FUEL * 10));
+  OK(cancelling.set_cancel([&polls] { return ++polls >= 1; }));
+  klisp::BatchCallOutcome cancelled =
+      spin().call_batch({{OK(Value::integer(1))}, {OK(Value::integer(2))}}, cancelling);
+  CHECK(!cancelled.result);
+  CHECK(cancelled.failed_row == 0);
+  CHECK(cancelled.result.error().call_error() == CallError::Cancelled);
+}
+
 int main() {
   RUN(given_little_fuel_when_a_loop_runs_then_it_stops_with_a_fuel_error);
+  RUN(given_batch_calls_under_limits_then_fuel_memory_and_cancel_apply_per_row);
   RUN(given_a_shallow_depth_limit_when_recursion_goes_deeper_then_the_body_fails);
   RUN(given_a_memory_cap_when_a_call_grows_past_it_then_it_fails_with_memory);
   RUN(given_a_cancel_callback_when_it_returns_true_then_the_call_is_cancelled);

@@ -212,7 +212,7 @@ pure `klisp` UDF 10,000+ times). Today:
 ## Tasks
 
 - [x] T1 Implement direct pure fast path `eval::eval_pure` + `Machine::reset_for_next_row` in `src/eval.rs`, wire `CompiledFn::call` to bypass `Journal`/`ChainLimits`/`io::drive_step`, and add `CompiledFn::call_batch` (`BatchCallOutcome`, `BatchRowError`) and `CompiledFn::call_batch_all` in `src/lib.rs`, with comprehensive unit tests
-- [ ] T2 Expose `klisp_compiled_fn_call_batch` and `klisp_compiled_fn_call_batch_all` in `klisp-capi/src/call.rs` and `klisp-capi/src/lib.rs`, regenerate `klisp-capi/include/klisp.h`, add `CompiledFn::call_batch` and `CompiledFn::call_batch_all` in `klisp-capi/include/klisp.hpp`, and add Rust FFI + C++ tests (after: T1)
+- [x] T2 Expose `klisp_compiled_fn_call_batch` and `klisp_compiled_fn_call_batch_all` in `klisp-capi/src/call.rs` and `klisp-capi/src/lib.rs`, regenerate `klisp-capi/include/klisp.h`, add `CompiledFn::call_batch` and `CompiledFn::call_batch_all` in `klisp-capi/include/klisp.hpp`, and add Rust FFI + C++ tests (after: T1)
 - [ ] T3 Add 10,000-row `batch_10k` Criterion benchmark in `benches/function_cost.rs` (and C-ABI 10,000-row batch vs. single-row timing harness) verifying >= 30% per-row speedup (after: T2)
 - [x] G1 Pure fast path parity: `cargo test --all-features` passes pure `call` parity, error mapping, and IO rejection tests (after: T1)
 - [x] G2 Rust batch API: `cargo test --all-features` passes `call_batch` fail-fast, `call_batch_all` per-row outcomes, per-row fuel/memory reset, and cancellation tests (after: T1)

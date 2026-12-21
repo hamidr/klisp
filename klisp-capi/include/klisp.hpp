@@ -1505,6 +1505,23 @@ struct [[nodiscard]] CallOutcome {
   std::uint64_t fuel_used = 0;
 };
 
+/// The result of `CompiledFn::call_batch` (fail-fast): either one result value
+/// per row or the error of the first failing row at `failed_row`, along with
+/// the total evaluation steps taken across evaluated rows.
+struct [[nodiscard]] BatchCallOutcome {
+  ::klisp::result<std::vector<Value>> result;
+  std::size_t failed_row = 0;
+  std::uint64_t total_fuel_used = 0;
+};
+
+/// The result of `CompiledFn::call_batch_all` (continue-on-error): either one
+/// `result<Value>` per row or an API-level error if the batch itself was
+/// refused, along with the total evaluation steps taken across all rows.
+struct [[nodiscard]] BatchCallAllOutcome {
+  ::klisp::result<std::vector<::klisp::result<Value>>> result;
+  std::uint64_t total_fuel_used = 0;
+};
+
 class Journal;
 class Dialect;
 class IoCache;
@@ -1575,6 +1592,32 @@ class CompiledFn
     return invoke(args, limits.raw());
   }
 
+  /// Calls a pure function over a batch of argument rows under the default
+  /// limits, stopping at the first failing row (`klisp_compiled_fn_call_batch`).
+  BatchCallOutcome call_batch(const std::vector<std::vector<Value>> &rows) const {
+    return invoke_batch_rows(rows, nullptr);
+  }
+
+  /// Calls a pure function over a batch of argument rows under `limits` (per-row
+  /// fuel and memory limits, shared cancel check), stopping at the first failing row.
+  BatchCallOutcome call_batch(const std::vector<std::vector<Value>> &rows,
+                              const Limits &limits) const {
+    return invoke_batch_rows(rows, limits.raw());
+  }
+
+  /// Calls a pure function over all argument rows under the default limits
+  /// without stopping on per-row errors (`klisp_compiled_fn_call_batch_all`).
+  BatchCallAllOutcome call_batch_all(const std::vector<std::vector<Value>> &rows) const {
+    return invoke_batch_all_rows(rows, nullptr);
+  }
+
+  /// Calls a pure function over all argument rows under `limits` without
+  /// stopping on per-row errors.
+  BatchCallAllOutcome call_batch_all(const std::vector<std::vector<Value>> &rows,
+                                     const Limits &limits) const {
+    return invoke_batch_all_rows(rows, limits.raw());
+  }
+
   /// Runs an io function until it finishes or issues a command `journal`
   /// does not record (`CompiledFn::step`). The host runs the command, pushes
   /// its entry and steps again with the same arguments. `limits` (empty for
@@ -1629,6 +1672,90 @@ class CompiledFn
       return CallOutcome{detail::failure(status, error), fuel_used};
     }
     return CallOutcome{Value::adopt(out), fuel_used};
+  }
+
+  static bool flatten_rows(const std::vector<std::vector<Value>> &rows,
+                           std::vector<const klisp_value *> &handles, std::size_t &arity) {
+    arity = rows.empty() ? 0 : rows[0].size();
+    for (const auto &row : rows) {
+      if (row.size() != arity) {
+        return false;
+      }
+    }
+    handles.reserve(rows.size() * arity);
+    for (const auto &row : rows) {
+      for (const Value &arg : row) {
+        handles.push_back(arg.raw());
+      }
+    }
+    return true;
+  }
+
+  BatchCallOutcome invoke_batch_rows(const std::vector<std::vector<Value>> &rows,
+                                     const klisp_limits *limits) const {
+    std::vector<const klisp_value *> handles;
+    std::size_t arity = 0;
+    if (!flatten_rows(rows, handles, arity)) {
+      return BatchCallOutcome{detail::failure(KLISP_STATUS_INVALID_ARGUMENT, nullptr), 0, 0};
+    }
+    std::size_t row_count = rows.size();
+    std::vector<klisp_value *> raw_results(row_count, nullptr);
+    std::size_t failed_row = 0;
+    std::uint64_t total_fuel_used = 0;
+    klisp_error *error = nullptr;
+    klisp_status status = klisp_compiled_fn_call_batch(
+        raw(), handles.empty() ? nullptr : handles.data(), row_count, arity, limits,
+        raw_results.empty() ? nullptr : raw_results.data(), &failed_row, &total_fuel_used, &error);
+    if (status != KLISP_STATUS_OK) {
+      for (klisp_value *v : raw_results) {
+        klisp_value_free(v);
+      }
+      return BatchCallOutcome{detail::failure(status, error), failed_row, total_fuel_used};
+    }
+    std::vector<Value> results;
+    results.reserve(row_count);
+    for (klisp_value *v : raw_results) {
+      results.push_back(Value::adopt(v));
+    }
+    return BatchCallOutcome{std::move(results), 0, total_fuel_used};
+  }
+
+  BatchCallAllOutcome invoke_batch_all_rows(const std::vector<std::vector<Value>> &rows,
+                                            const klisp_limits *limits) const {
+    std::vector<const klisp_value *> handles;
+    std::size_t arity = 0;
+    if (!flatten_rows(rows, handles, arity)) {
+      return BatchCallAllOutcome{detail::failure(KLISP_STATUS_INVALID_ARGUMENT, nullptr), 0};
+    }
+    std::size_t row_count = rows.size();
+    std::vector<klisp_value *> raw_results(row_count, nullptr);
+    std::vector<klisp_error *> raw_errors(row_count, nullptr);
+    std::uint64_t total_fuel_used = 0;
+    klisp_error *error = nullptr;
+    klisp_status status = klisp_compiled_fn_call_batch_all(
+        raw(), handles.empty() ? nullptr : handles.data(), row_count, arity, limits,
+        raw_results.empty() ? nullptr : raw_results.data(),
+        raw_errors.empty() ? nullptr : raw_errors.data(), &total_fuel_used, &error);
+    if (status != KLISP_STATUS_OK) {
+      for (klisp_value *v : raw_results) {
+        klisp_value_free(v);
+      }
+      for (klisp_error *e : raw_errors) {
+        klisp_error_free(e);
+      }
+      return BatchCallAllOutcome{detail::failure(status, error), total_fuel_used};
+    }
+    std::vector<::klisp::result<Value>> results;
+    results.reserve(row_count);
+    for (std::size_t i = 0; i < row_count; ++i) {
+      if (raw_errors[i] != nullptr) {
+        klisp_value_free(raw_results[i]);
+        results.push_back(detail::failure(KLISP_STATUS_CALL_ERROR, raw_errors[i]));
+      } else {
+        results.push_back(Value::adopt(raw_results[i]));
+      }
+    }
+    return BatchCallAllOutcome{std::move(results), total_fuel_used};
   }
 };
 

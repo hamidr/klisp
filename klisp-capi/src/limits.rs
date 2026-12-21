@@ -113,15 +113,20 @@ impl klisp_limits {
     /// fresh memory cap count.
     pub(crate) fn apply<R>(&self, call: impl FnOnce(&Limits<'_>) -> R) -> R {
         let cancel = || self.cancel.is_some_and(|host| host.cancelled());
-        let budget = CallBudget {
-            cap: ByteCap::new(self.memory_cap),
-            host: self.budget,
-        };
-        let limits = Limits::unbounded(self.fuel)
+        let mut limits = Limits::unbounded(self.fuel)
             .with_max_depth(self.max_depth)
-            .with_max_pipe_operators(self.max_pipe_operators)
-            .with_cancel(&cancel)
-            .with_budget(&budget);
+            .with_max_pipe_operators(self.max_pipe_operators);
+        if self.cancel.is_some() {
+            limits = limits.with_cancel(&cancel);
+        }
+        let budget;
+        if self.memory_cap != usize::MAX || self.budget.is_some() {
+            budget = CallBudget {
+                cap: ByteCap::new(self.memory_cap),
+                host: self.budget,
+            };
+            limits = limits.with_budget(&budget);
+        }
         call(&limits)
     }
 

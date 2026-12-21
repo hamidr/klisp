@@ -150,8 +150,62 @@ static void given_a_declaration_when_inspected_then_head_positions_and_length_ar
   CHECK(unclosed.error().position().has_value());
 }
 
+static void given_a_pure_function_when_batch_called_then_results_and_errors_match() {
+  CompiledFn add = OK(klisp::declare("add", "(fn ^int [^int a ^int b] (+ a b))"));
+
+  klisp::BatchCallOutcome empty = add.call_batch({});
+  CHECK(empty.result.has_value());
+  CHECK(empty.result.value().empty());
+  CHECK(empty.total_fuel_used == 0);
+
+  std::vector<std::vector<Value>> rows = {
+      {OK(Value::integer(1)), OK(Value::integer(2))},
+      {OK(Value::integer(10)), OK(Value::integer(20))},
+      {OK(Value::integer(-5)), OK(Value::integer(8))},
+  };
+  klisp::BatchCallOutcome batch = add.call_batch(rows);
+  CHECK(batch.result.has_value());
+  CHECK(batch.result.value().size() == 3);
+  CHECK(OK(batch.result.value()[0].as_int()) == 3);
+  CHECK(OK(batch.result.value()[1].as_int()) == 30);
+  CHECK(OK(batch.result.value()[2].as_int()) == 3);
+  CHECK(batch.failed_row == 0);
+  CHECK(batch.total_fuel_used > 0);
+
+  std::vector<std::vector<Value>> bad_rows = {
+      {OK(Value::integer(1)), OK(Value::integer(2))},
+      {OK(Value::integer(3)), OK(Value::text("nope"))},
+      {OK(Value::integer(5)), OK(Value::integer(6))},
+  };
+  klisp::BatchCallOutcome failed = add.call_batch(bad_rows);
+  CHECK(!failed.result);
+  CHECK(failed.failed_row == 1);
+  CHECK(failed.result.error().call_error() == CallError::ArgType);
+  CHECK(failed.total_fuel_used > 0);
+
+  klisp::BatchCallAllOutcome all = add.call_batch_all(bad_rows);
+  CHECK(all.result.has_value());
+  CHECK(all.result.value().size() == 3);
+  CHECK(all.result.value()[0].has_value());
+  CHECK(OK(all.result.value()[0].value().as_int()) == 3);
+  CHECK(!all.result.value()[1]);
+  CHECK(all.result.value()[1].error().call_error() == CallError::ArgType);
+  CHECK(all.result.value()[2].has_value());
+  CHECK(OK(all.result.value()[2].value().as_int()) == 11);
+  CHECK(all.total_fuel_used > 0);
+
+  std::vector<std::vector<Value>> ragged = {
+      {OK(Value::integer(1)), OK(Value::integer(2))},
+      {OK(Value::integer(3))},
+  };
+  klisp::BatchCallOutcome ragged_res = add.call_batch(ragged);
+  CHECK(!ragged_res.result);
+  CHECK(ragged_res.result.error().kind() == ErrorKind::InvalidArgument);
+}
+
 int main() {
   RUN(given_a_pure_function_when_declared_and_called_then_the_result_and_fuel_come_back);
+  RUN(given_a_pure_function_when_batch_called_then_results_and_errors_match);
   RUN(given_a_function_when_its_signature_is_read_then_params_return_and_effects_match);
   RUN(given_wrong_arguments_when_called_then_the_error_names_the_call_error_variant);
   RUN(given_a_program_that_fails_when_called_then_the_error_carries_the_failed_value);

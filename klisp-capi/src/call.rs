@@ -1,13 +1,66 @@
 use std::ptr;
+use std::slice;
+
+use klisp::Value;
 
 use crate::compiled_fn::klisp_compiled_fn;
 use crate::error::klisp_error;
 use crate::guard::status_guard;
 use crate::handle::handle_arg;
 use crate::limits::klisp_limits;
-use crate::out::{fill, write_if_present};
+use crate::out::{fill, null_output, write_if_present};
 use crate::status::klisp_status;
 use crate::value::{klisp_value, values_arg};
+
+unsafe fn clear_out_slice<'a, T>(
+    out: *mut *mut T,
+    row_count: usize,
+    what: &str,
+) -> Result<&'a mut [*mut T], klisp_error> {
+    if row_count == 0 {
+        return Ok(&mut []);
+    }
+    if out.is_null() {
+        return Err(null_output());
+    }
+    if row_count > isize::MAX as usize / size_of::<*mut T>() {
+        return Err(klisp_error::invalid_argument(format!(
+            "{what} length {row_count} is too large"
+        )));
+    }
+    let slice = unsafe { slice::from_raw_parts_mut(out, row_count) };
+    slice.fill(ptr::null_mut());
+    Ok(slice)
+}
+
+unsafe fn batch_args(
+    args: *const *const klisp_value,
+    row_count: usize,
+    arity: usize,
+) -> Result<Vec<Value>, klisp_error> {
+    let total_args = row_count
+        .checked_mul(arity)
+        .ok_or_else(|| klisp_error::invalid_argument("row_count * arity overflows usize"))?;
+    unsafe { values_arg(args, total_args, "args") }
+}
+
+fn row_slices(flat_args: &[Value], row_count: usize, arity: usize) -> Vec<&[Value]> {
+    if arity == 0 {
+        vec![&[][..]; row_count]
+    } else {
+        flat_args.chunks_exact(arity).collect()
+    }
+}
+
+unsafe fn apply_limits<R>(
+    limits: *const klisp_limits,
+    run: impl FnOnce(&klisp::Limits<'_>) -> R,
+) -> R {
+    match unsafe { limits.as_ref() } {
+        Some(limits) => limits.apply(run),
+        None => klisp_limits::default().apply(run),
+    }
+}
 
 /// Calls a pure compiled function with `len` argument values under
 /// `limits`, as `CompiledFn::call` does. `args` holds `len` borrowed value
@@ -59,14 +112,133 @@ pub unsafe extern "C" fn klisp_compiled_fn_call(
             fill(out_result, ptr::null_mut(), || {
                 let function = handle_arg(function, "function")?.function();
                 let args = values_arg(args, len, "args")?;
-                let run = |limits: &klisp::Limits<'_>| function.call(&args, limits);
-                let outcome = match limits.as_ref() {
-                    Some(limits) => limits.apply(run),
-                    None => klisp_limits::default().apply(run),
-                };
+                let outcome = apply_limits(limits, |l| function.call(&args, l));
                 write_if_present(out_fuel_used, outcome.fuel_used);
                 Ok(klisp_value::into_raw(outcome.result?))
             })
+        })
+    }
+}
+
+/// Calls a pure compiled function over `row_count` argument rows on a single
+/// reusable VM, stopping at the first failing row, as `CompiledFn::call_batch`
+/// does. `args` is a flat row-major array of `row_count * arity` borrowed value
+/// handles and may be null when `row_count == 0` or `arity == 0`. `limits` may
+/// be null for `klisp_limits_new`'s defaults; fuel and memory limits reset per
+/// row while the cancel callback applies across the batch.
+///
+/// On success writes `row_count` new value handles to `out_results[0..row_count]`
+/// (each freed with `klisp_value_free`), writes `0` to `*out_failed_row` when
+/// non-null, writes the total fuel across all rows to `*out_total_fuel_used`
+/// when non-null, and returns `KLISP_STATUS_OK`. On failure at row `k`, zeroes
+/// `out_results[0..row_count]` to `NULL`, writes `k` to `*out_failed_row`,
+/// writes the accumulated fuel through row `k` to `*out_total_fuel_used`,
+/// writes the error to `*out_error`, and returns `KLISP_STATUS_CALL_ERROR`.
+///
+/// # Safety
+///
+/// `function` is null or a live compiled function handle. When `row_count > 0`
+/// and `arity > 0`, `args` is null or valid for reading `row_count * arity`
+/// pointers, each null or a live value handle. `limits` is null or a live
+/// limits handle no other call changes meanwhile. When `row_count > 0`,
+/// `out_results` is null or valid for writing `row_count` pointers.
+/// `out_failed_row`, `out_total_fuel_used` and `out_error` are null or valid
+/// for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_call_batch(
+    function: *const klisp_compiled_fn,
+    args: *const *const klisp_value,
+    row_count: usize,
+    arity: usize,
+    limits: *const klisp_limits,
+    out_results: *mut *mut klisp_value,
+    out_failed_row: *mut usize,
+    out_total_fuel_used: *mut u64,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            write_if_present(out_failed_row, 0);
+            write_if_present(out_total_fuel_used, 0);
+            let out_results = clear_out_slice(out_results, row_count, "out_results")?;
+            let function = handle_arg(function, "function")?.function();
+            let flat_args = batch_args(args, row_count, arity)?;
+            let rows = row_slices(&flat_args, row_count, arity);
+            let outcome = apply_limits(limits, |l| function.call_batch(&rows, l));
+            write_if_present(out_total_fuel_used, outcome.total_fuel_used);
+            match outcome.result {
+                Ok(values) => {
+                    for (slot, value) in out_results.iter_mut().zip(values) {
+                        *slot = klisp_value::into_raw(value);
+                    }
+                    Ok(())
+                }
+                Err(batch_err) => {
+                    write_if_present(out_failed_row, batch_err.row);
+                    Err(klisp_error::from(batch_err.error))
+                }
+            }
+        })
+    }
+}
+
+/// Calls a pure compiled function over all `row_count` argument rows on a
+/// single reusable VM without stopping on per-row errors, as
+/// `CompiledFn::call_batch_all` does. `args` is a flat row-major array of
+/// `row_count * arity` borrowed value handles and may be null when
+/// `row_count == 0` or `arity == 0`. `limits` may be null for defaults.
+///
+/// For each row `i`, writes either a new value handle to `out_results[i]` (and
+/// `NULL` to `out_row_errors[i]`) or a new error handle to `out_row_errors[i]`
+/// (and `NULL` to `out_results[i]`), sums per-row fuel into
+/// `*out_total_fuel_used` when non-null, and returns `KLISP_STATUS_OK`. Each
+/// non-null output handle is owned by the caller (`klisp_value_free` or
+/// `klisp_error_free`). Invalid API arguments return
+/// `KLISP_STATUS_INVALID_ARGUMENT` with all output slots zeroed.
+///
+/// # Safety
+///
+/// `function`, `args`, and `limits` follow `klisp_compiled_fn_call_batch`.
+/// When `row_count > 0`, `out_results` and `out_row_errors` are null or valid
+/// for writing `row_count` pointers each. `out_total_fuel_used` and `out_error`
+/// are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_call_batch_all(
+    function: *const klisp_compiled_fn,
+    args: *const *const klisp_value,
+    row_count: usize,
+    arity: usize,
+    limits: *const klisp_limits,
+    out_results: *mut *mut klisp_value,
+    out_row_errors: *mut *mut klisp_error,
+    out_total_fuel_used: *mut u64,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            write_if_present(out_total_fuel_used, 0);
+            let out_results = clear_out_slice(out_results, row_count, "out_results");
+            let out_row_errors = clear_out_slice(out_row_errors, row_count, "out_row_errors");
+            let out_results = out_results?;
+            let out_row_errors = out_row_errors?;
+            let function = handle_arg(function, "function")?.function();
+            let flat_args = batch_args(args, row_count, arity)?;
+            let rows = row_slices(&flat_args, row_count, arity);
+            let outcomes = apply_limits(limits, |l| function.call_batch_all(&rows, l));
+            let mut total_fuel_used: u64 = 0;
+            for ((res_slot, err_slot), outcome) in out_results
+                .iter_mut()
+                .zip(out_row_errors.iter_mut())
+                .zip(outcomes)
+            {
+                total_fuel_used = total_fuel_used.saturating_add(outcome.fuel_used);
+                match outcome.result {
+                    Ok(value) => *res_slot = klisp_value::into_raw(value),
+                    Err(error) => *err_slot = Box::into_raw(Box::new(klisp_error::from(error))),
+                }
+            }
+            write_if_present(out_total_fuel_used, total_fuel_used);
+            Ok(())
         })
     }
 }
