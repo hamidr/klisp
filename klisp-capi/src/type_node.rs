@@ -18,8 +18,10 @@ pub(crate) enum TypeNode {
     Bool,
     Text,
     Bytes,
+    Dyn,
     Unit,
     Option(Box<TypeNode>),
+    Result(Box<TypeNode>, Box<TypeNode>),
     List(Box<TypeNode>),
     Tuple(Vec<TypeNode>),
     Map(KeyType, Box<TypeNode>),
@@ -254,6 +256,7 @@ impl TypeNode {
     fn has_children(&self) -> bool {
         match self {
             TypeNode::Option(_)
+            | TypeNode::Result(_, _)
             | TypeNode::List(_)
             | TypeNode::Map(_, _)
             | TypeNode::Pipe(_)
@@ -266,6 +269,7 @@ impl TypeNode {
             | TypeNode::Bool
             | TypeNode::Text
             | TypeNode::Bytes
+            | TypeNode::Dyn
             | TypeNode::Unit
             | TypeNode::Set(_)
             | TypeNode::Any
@@ -283,6 +287,16 @@ impl TypeNode {
                 let child = std::mem::replace(inner.as_mut(), TypeNode::Unit);
                 if child.has_children() {
                     stack.push(child);
+                }
+            }
+            TypeNode::Result(ok, err) => {
+                let ok_child = std::mem::replace(ok.as_mut(), TypeNode::Unit);
+                let err_child = std::mem::replace(err.as_mut(), TypeNode::Unit);
+                if ok_child.has_children() {
+                    stack.push(ok_child);
+                }
+                if err_child.has_children() {
+                    stack.push(err_child);
                 }
             }
             TypeNode::Tuple(items) if !items.is_empty() => {
@@ -309,6 +323,10 @@ impl TypeNode {
                 | TypeNode::ScriptOpaque { inner, .. } => {
                     stack.push(inner);
                 }
+                TypeNode::Result(ok, err) => {
+                    stack.push(err);
+                    stack.push(ok);
+                }
                 TypeNode::Tuple(items) => stack.extend(items.iter()),
                 TypeNode::Record(fields) => stack.extend(fields.values()),
                 TypeNode::OpenRecord(_) => return true,
@@ -323,6 +341,7 @@ impl TypeNode {
         enum Step<'a> {
             Enter(&'a BoundaryType),
             Option,
+            Result,
             List,
             Pipe,
             ScriptOpaque(String),
@@ -346,6 +365,7 @@ impl TypeNode {
                     BoundaryType::Bool => built.push(TypeNode::Bool),
                     BoundaryType::Text => built.push(TypeNode::Text),
                     BoundaryType::Bytes => built.push(TypeNode::Bytes),
+                    BoundaryType::Dyn => built.push(TypeNode::Dyn),
                     BoundaryType::Unit => built.push(TypeNode::Unit),
                     BoundaryType::Opaque(name) => built.push(TypeNode::Opaque(name.clone())),
                     BoundaryType::ScriptOpaque { name, inner } => {
@@ -356,6 +376,11 @@ impl TypeNode {
                     BoundaryType::Option(inner) => {
                         stack.push(Step::Option);
                         stack.push(Step::Enter(inner));
+                    }
+                    BoundaryType::Result(ok, err) => {
+                        stack.push(Step::Result);
+                        stack.push(Step::Enter(err));
+                        stack.push(Step::Enter(ok));
                     }
                     BoundaryType::List(item) => {
                         stack.push(Step::List);
@@ -398,6 +423,11 @@ impl TypeNode {
                 Step::Option => {
                     let inner = built.pop().expect("option");
                     built.push(TypeNode::Option(Box::new(inner)));
+                }
+                Step::Result => {
+                    let err = built.pop().expect("result err");
+                    let ok = built.pop().expect("result ok");
+                    built.push(TypeNode::Result(Box::new(ok), Box::new(err)));
                 }
                 Step::List => {
                     let item = built.pop().expect("list");
@@ -461,6 +491,7 @@ impl TypeNode {
         enum Step<'a> {
             Enter(&'a TypeNode),
             Option,
+            Result,
             List,
             Pipe,
             ScriptOpaque(String),
@@ -484,6 +515,7 @@ impl TypeNode {
                     TypeNode::Bool => built.push(BoundaryType::Bool),
                     TypeNode::Text => built.push(BoundaryType::Text),
                     TypeNode::Bytes => built.push(BoundaryType::Bytes),
+                    TypeNode::Dyn => built.push(BoundaryType::Dyn),
                     TypeNode::Unit => built.push(BoundaryType::Unit),
                     TypeNode::Opaque(name) => built.push(BoundaryType::opaque(name.clone())),
                     TypeNode::ScriptOpaque { name, inner } => {
@@ -494,6 +526,11 @@ impl TypeNode {
                     TypeNode::Option(inner) => {
                         stack.push(Step::Option);
                         stack.push(Step::Enter(inner));
+                    }
+                    TypeNode::Result(ok, err) => {
+                        stack.push(Step::Result);
+                        stack.push(Step::Enter(err));
+                        stack.push(Step::Enter(ok));
                     }
                     TypeNode::List(item) => {
                         stack.push(Step::List);
@@ -537,6 +574,11 @@ impl TypeNode {
                 Step::Option => {
                     let inner = built.pop().expect("option");
                     built.push(BoundaryType::option(inner));
+                }
+                Step::Result => {
+                    let err = built.pop().expect("result err");
+                    let ok = built.pop().expect("result ok");
+                    built.push(BoundaryType::result(ok, err));
                 }
                 Step::List => {
                     let item = built.pop().expect("list");
@@ -692,6 +734,7 @@ impl Clone for TypeNode {
         enum Step<'a> {
             Enter(&'a TypeNode),
             Option,
+            Result,
             List,
             Pipe,
             ScriptOpaque(String),
@@ -715,6 +758,7 @@ impl Clone for TypeNode {
                     TypeNode::Bool => built.push(TypeNode::Bool),
                     TypeNode::Text => built.push(TypeNode::Text),
                     TypeNode::Bytes => built.push(TypeNode::Bytes),
+                    TypeNode::Dyn => built.push(TypeNode::Dyn),
                     TypeNode::Unit => built.push(TypeNode::Unit),
                     TypeNode::Set(key) => built.push(TypeNode::Set(key.clone())),
                     TypeNode::Any => built.push(TypeNode::Any),
@@ -726,6 +770,11 @@ impl Clone for TypeNode {
                     TypeNode::Option(inner) => {
                         stack.push(Step::Option);
                         stack.push(Step::Enter(inner));
+                    }
+                    TypeNode::Result(ok, err) => {
+                        stack.push(Step::Result);
+                        stack.push(Step::Enter(err));
+                        stack.push(Step::Enter(ok));
                     }
                     TypeNode::List(item) => {
                         stack.push(Step::List);
@@ -768,6 +817,11 @@ impl Clone for TypeNode {
                 Step::Option => {
                     let inner = built.pop().expect("option");
                     built.push(TypeNode::Option(Box::new(inner)));
+                }
+                Step::Result => {
+                    let err = built.pop().expect("result err");
+                    let ok = built.pop().expect("result ok");
+                    built.push(TypeNode::Result(Box::new(ok), Box::new(err)));
                 }
                 Step::List => {
                     let item = built.pop().expect("list");
@@ -836,6 +890,7 @@ impl PartialEq for TypeNode {
                 | (TypeNode::Bool, TypeNode::Bool)
                 | (TypeNode::Text, TypeNode::Text)
                 | (TypeNode::Bytes, TypeNode::Bytes)
+                | (TypeNode::Dyn, TypeNode::Dyn)
                 | (TypeNode::Unit, TypeNode::Unit)
                 | (TypeNode::Any, TypeNode::Any) => {}
                 (TypeNode::Set(x), TypeNode::Set(y)) => {
@@ -865,6 +920,10 @@ impl PartialEq for TypeNode {
                 }
                 (TypeNode::Option(x), TypeNode::Option(y))
                 | (TypeNode::List(x), TypeNode::List(y)) => stack.push((x, y)),
+                (TypeNode::Result(okx, errx), TypeNode::Result(oky, erry)) => {
+                    stack.push((errx, erry));
+                    stack.push((okx, oky));
+                }
                 (TypeNode::Pipe(x), TypeNode::Pipe(y)) => stack.push((x, y)),
                 (TypeNode::Map(kx, vx), TypeNode::Map(ky, vy)) => {
                     if kx != ky {
@@ -949,6 +1008,7 @@ impl fmt::Debug for TypeNode {
                     TypeNode::Bool => f.write_str("Bool")?,
                     TypeNode::Text => f.write_str("Text")?,
                     TypeNode::Bytes => f.write_str("Bytes")?,
+                    TypeNode::Dyn => f.write_str("Dyn")?,
                     TypeNode::Unit => f.write_str("Unit")?,
                     TypeNode::Any => f.write_str("Any")?,
                     TypeNode::Opaque(name) => write!(f, "Opaque({name:?})")?,
@@ -962,6 +1022,13 @@ impl fmt::Debug for TypeNode {
                         f.write_str("Option(")?;
                         stack.push(Step::Text(")"));
                         stack.push(Step::Node(inner));
+                    }
+                    TypeNode::Result(ok, err) => {
+                        f.write_str("Result(")?;
+                        stack.push(Step::Text(")"));
+                        stack.push(Step::Node(err));
+                        stack.push(Step::Text(", "));
+                        stack.push(Step::Node(ok));
                     }
                     TypeNode::List(item) => {
                         f.write_str("List(")?;
@@ -1030,6 +1097,7 @@ impl fmt::Display for TypeNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         enum Frame<'a> {
             Close(&'static str),
+            SpaceThen(&'a TypeNode),
             Tuple {
                 items: std::slice::Iter<'a, TypeNode>,
             },
@@ -1052,6 +1120,7 @@ impl fmt::Display for TypeNode {
                     TypeNode::Bool => return f.write_str("bool"),
                     TypeNode::Text => return f.write_str("text"),
                     TypeNode::Bytes => return f.write_str("bytes"),
+                    TypeNode::Dyn => return f.write_str("dyn"),
                     TypeNode::Unit => return f.write_str("unit"),
                     TypeNode::Any => return f.write_str("any"),
                     TypeNode::Opaque(name) | TypeNode::ScriptOpaque { name, .. } => {
@@ -1063,6 +1132,12 @@ impl fmt::Display for TypeNode {
                         f.write_str("(option ")?;
                         stack.push(Frame::Close(")"));
                         node = inner;
+                    }
+                    TypeNode::Result(ok, err) => {
+                        f.write_str("(result ")?;
+                        stack.push(Frame::Close(")"));
+                        stack.push(Frame::SpaceThen(err));
+                        node = ok;
                     }
                     TypeNode::List(item) => {
                         f.write_str("(list ")?;
@@ -1116,6 +1191,10 @@ impl fmt::Display for TypeNode {
         while let Some(frame) = stack.pop() {
             match frame {
                 Frame::Close(s) => f.write_str(s)?,
+                Frame::SpaceThen(next) => {
+                    f.write_str(" ")?;
+                    push_node(next, f, &mut stack)?;
+                }
                 Frame::Tuple { mut items } => {
                     let Some(item) = items.next() else {
                         f.write_str(")")?;

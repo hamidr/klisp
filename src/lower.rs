@@ -52,12 +52,65 @@ impl Default for TypeAliases {
     }
 }
 
+fn seed_builtin_type_aliases(ir: &mut IrArena) {
+    let pos = Pos::default();
+    let expected_key = ir.intern_str("expected");
+    let found_key = ir.intern_str("found");
+    let path_key = ir.intern_str("path");
+    let text_hint = ir.push_hint(HintNode::Text, pos);
+    let list_text_hint = ir.push_hint(HintNode::List(text_hint), pos);
+    let (start, len) = ir.push_hint_field_slice(&[
+        (expected_key, text_hint),
+        (found_key, text_hint),
+        (path_key, list_text_hint),
+    ]);
+    let rec_hint = ir.push_hint(HintNode::Record { start, len }, pos);
+    let name_id = ir.intern_str("DecodeError");
+    ir.type_defs.insert(
+        name_id,
+        TypeDefEntry::Alias {
+            rhs: rec_hint,
+            private: false,
+            pos,
+            source: String::new(),
+        },
+    );
+}
+
 impl TypeAliases {
     pub(crate) fn new() -> Self {
+        let mut ir = IrArena::new();
+        seed_builtin_type_aliases(&mut ir);
+        let mut type_arena = TypeArena::new();
+        let expected_name = type_arena.intern_name("expected");
+        let found_name = type_arena.intern_name("found");
+        let path_name = type_arena.intern_name("path");
+        let list_text = type_arena.intern_list(crate::types::TypeId::TEXT);
+        let decode_err_ty = type_arena.intern_record_sorted(
+            &[
+                (expected_name, crate::types::TypeId::TEXT),
+                (found_name, crate::types::TypeId::TEXT),
+                (path_name, list_text),
+            ],
+            None,
+        );
+        let mut resolved = ResolvedTypes::new();
+        let decode_err_id = ir.intern_str("DecodeError");
+        resolved.aliases.insert(
+            decode_err_id,
+            AliasMeta {
+                resolved: ResolvedAlias::Closed(decode_err_ty),
+                has_open: false,
+                first_forbidden: None,
+                is_concrete_boundary: true,
+                is_key_type: false,
+                is_ord_type: false,
+            },
+        );
         Self {
-            ir: IrArena::new(),
-            type_arena: TypeArena::new(),
-            resolved: ResolvedTypes::new(),
+            ir,
+            type_arena,
+            resolved,
         }
     }
 
@@ -315,8 +368,25 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
 ];
 
 pub(crate) const BUILTIN_TYPE_NAMES: &[&str] = &[
-    "int", "float", "text", "bool", "char", "unit", "bytes", "option", "list", "tuple", "map",
-    "set", "io", "pipe", "open", "_",
+    "int",
+    "float",
+    "text",
+    "bool",
+    "char",
+    "unit",
+    "bytes",
+    "dyn",
+    "option",
+    "result",
+    "list",
+    "tuple",
+    "map",
+    "set",
+    "io",
+    "pipe",
+    "open",
+    "_",
+    "DecodeError",
 ];
 
 const NO_FN: &str = "expected a function declaration such as (fn [params] body)";
@@ -386,6 +456,7 @@ enum HintTask<'a> {
         ty_pos: Pos,
     },
     BuildOption(Pos),
+    BuildResult(Pos),
     BuildList(Pos),
     BuildSet(Pos),
     BuildMap(Pos),
@@ -433,8 +504,10 @@ fn parse_effect_var(name: &Arc<str>, pos: Pos, mode: HintMode<'_>) -> Res<Arc<st
             | "char"
             | "unit"
             | "bytes"
+            | "dyn"
             | "_"
             | "option"
+            | "result"
             | "list"
             | "map"
             | "set"
@@ -468,6 +541,7 @@ fn lower_symbol_hint(name: &str, pos: Pos, ir: &mut IrArena, mode: HintMode<'_>)
         "char" => return Ok(ir.push_hint(HintNode::Char, pos)),
         "unit" => return Ok(ir.push_hint(HintNode::Unit, pos)),
         "bytes" => return Ok(ir.push_hint(HintNode::Bytes, pos)),
+        "dyn" => return Ok(ir.push_hint(HintNode::Dyn, pos)),
         "_" => {
             if matches!(
                 mode,
@@ -483,7 +557,7 @@ fn lower_symbol_hint(name: &str, pos: Pos, ir: &mut IrArena, mode: HintMode<'_>)
                 pos,
             ));
         }
-        "option" | "list" | "map" | "set" | "pipe" | "open" | "fn" => {
+        "option" | "result" | "list" | "map" | "set" | "pipe" | "open" | "fn" => {
             return Err(Diagnostic::new(
                 format!("`{name}` is a type constructor and requires arguments"),
                 pos,
@@ -846,6 +920,11 @@ fn run_hint_tasks<'a>(
                 let inner = vals.pop().expect("option inner");
                 vals.push(ir.push_hint(HintNode::Option(inner), pos));
             }
+            HintTask::BuildResult(pos) => {
+                let err = vals.pop().expect("result err");
+                let ok = vals.pop().expect("result ok");
+                vals.push(ir.push_hint(HintNode::Result(ok, err), pos));
+            }
             HintTask::BuildList(pos) => {
                 let inner = vals.pop().expect("list inner");
                 vals.push(ir.push_hint(HintNode::List(inner), pos));
@@ -1013,6 +1092,18 @@ fn push_list_hint_tasks<'a>(
             };
             stack.push(HintTask::BuildOption(pos));
             stack.push(HintTask::VisitType(inner));
+            Ok(())
+        }
+        "result" => {
+            let [_, ok_node, err_node] = elems else {
+                return Err(Diagnostic::new(
+                    "`result` expects 2 arguments: (result T E)",
+                    pos,
+                ));
+            };
+            stack.push(HintTask::BuildResult(pos));
+            stack.push(HintTask::VisitType(err_node));
+            stack.push(HintTask::VisitType(ok_node));
             Ok(())
         }
         "list" => {
@@ -1705,6 +1796,7 @@ fn resolve_type_aliases_in(
                 .with_source(src_name.as_str())
         })?;
     }
+    seed_builtin_type_aliases(&mut ir);
     for spec in opaque_types {
         let str_id = ir.intern_str(spec.name());
         ir.type_defs.insert(
@@ -1847,6 +1939,7 @@ fn copy_hint_between_arenas(src: &IrArena, root: HintId, dst: &mut IrArena) -> H
                     HintNode::Char => vals.push(dst.push_hint(HintNode::Char, pos)),
                     HintNode::Unit => vals.push(dst.push_hint(HintNode::Unit, pos)),
                     HintNode::Bytes => vals.push(dst.push_hint(HintNode::Bytes, pos)),
+                    HintNode::Dyn => vals.push(dst.push_hint(HintNode::Dyn, pos)),
                     HintNode::Var(s) => {
                         let d = dst.intern_arc_str(src.str_arc(s));
                         vals.push(dst.push_hint(HintNode::Var(d), pos));
@@ -1863,7 +1956,7 @@ fn copy_hint_between_arenas(src: &IrArena, root: HintId, dst: &mut IrArena) -> H
                         stack.push(Frame::Exit(id));
                         stack.push(Frame::Enter(inner));
                     }
-                    HintNode::Map(k, v) => {
+                    HintNode::Map(k, v) | HintNode::Result(k, v) => {
                         stack.push(Frame::Exit(id));
                         stack.push(Frame::Enter(v));
                         stack.push(Frame::Enter(k));
@@ -1908,6 +2001,11 @@ fn copy_hint_between_arenas(src: &IrArena, root: HintId, dst: &mut IrArena) -> H
                     HintNode::Option(_) => {
                         let inner = vals.pop().expect("opt");
                         vals.push(dst.push_hint(HintNode::Option(inner), pos));
+                    }
+                    HintNode::Result(_, _) => {
+                        let err = vals.pop().expect("result err");
+                        let ok = vals.pop().expect("result ok");
+                        vals.push(dst.push_hint(HintNode::Result(ok, err), pos));
                     }
                     HintNode::List(_) => {
                         let inner = vals.pop().expect("list");
@@ -2049,6 +2147,8 @@ enum PatTask<'a> {
     PushEmptyList(Pos),
     BuildCons(Pos),
     BuildSome(Pos),
+    BuildOk(Pos),
+    BuildErr(Pos),
     BuildTuple {
         pos: Pos,
         len: usize,
@@ -2214,6 +2314,14 @@ fn lower_pattern_with<'a>(
             PatTask::BuildSome(pos) => {
                 let inner = vals.pop().expect("some inner");
                 vals.push(ir.push_pat(PatNode::Some(inner), pos));
+            }
+            PatTask::BuildOk(pos) => {
+                let inner = vals.pop().expect("ok inner");
+                vals.push(ir.push_pat(PatNode::Ok(inner), pos));
+            }
+            PatTask::BuildErr(pos) => {
+                let inner = vals.pop().expect("err inner");
+                vals.push(ir.push_pat(PatNode::Err(inner), pos));
             }
             PatTask::BuildTuple { pos, len } => {
                 let start = vals.len() - len;
@@ -2446,6 +2554,20 @@ fn push_list_pattern_tasks<'a>(
             if matches!(&head.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "some") =>
         {
             stack.push(PatTask::BuildSome(pos));
+            stack.push(PatTask::Visit(*inner));
+            Ok(())
+        }
+        [head, inner]
+            if matches!(&head.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "ok") =>
+        {
+            stack.push(PatTask::BuildOk(pos));
+            stack.push(PatTask::Visit(*inner));
+            Ok(())
+        }
+        [head, inner]
+            if matches!(&head.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "err") =>
+        {
+            stack.push(PatTask::BuildErr(pos));
             stack.push(PatTask::Visit(*inner));
             Ok(())
         }
@@ -3381,7 +3503,9 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     stack.push(b);
                     stack.push(a);
                 }
-                PatNode::Some(inner) => stack.push(inner),
+                PatNode::Some(inner) | PatNode::Ok(inner) | PatNode::Err(inner) => {
+                    stack.push(inner)
+                }
                 PatNode::Tuple { start, len } => {
                     for &p in self.ir.pat_slice(start, len).iter().rev() {
                         stack.push(p);

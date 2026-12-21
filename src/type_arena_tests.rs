@@ -44,7 +44,7 @@ fn given_doubling_alias_chain_when_interned_then_nodes_stay_linear_and_count_ref
     for _ in 0..24 {
         cur = arena.intern_tuple(&[cur, cur]);
     }
-    assert_eq!(arena.node_count(), 7 + 24);
+    assert_eq!(arena.node_count(), 8 + 24);
 
     let counted = arena.count_tree_nodes(cur, 100_000);
     assert!(
@@ -83,8 +83,8 @@ fn given_open_records_with_distinct_row_vars_when_interned_then_ids_remain_disti
 
 #[test]
 fn given_max_nodes_limit_when_arena_grows_past_it_then_exceeds_max_nodes_reports_true() {
-    let mut arena = TypeArena::with_max_nodes(9);
-    assert_eq!(arena.max_nodes(), Some(9));
+    let mut arena = TypeArena::with_max_nodes(10);
+    assert_eq!(arena.max_nodes(), Some(10));
     assert!(!arena.exceeds_max_nodes());
 
     let l1 = arena.intern_list(TypeId::INT);

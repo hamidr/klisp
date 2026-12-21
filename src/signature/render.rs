@@ -11,6 +11,7 @@ use std::fmt;
 
 enum DisplayFrame<'a> {
     Close(&'static str),
+    SpaceThen(&'a BoundaryType),
     Tuple {
         items: std::slice::Iter<'a, BoundaryType>,
     },
@@ -32,6 +33,10 @@ impl fmt::Display for BoundaryType {
             };
             match frame {
                 DisplayFrame::Close(s) => f.write_str(s)?,
+                DisplayFrame::SpaceThen(next) => {
+                    f.write_str(" ")?;
+                    display_node(next, f, &mut walk)?;
+                }
                 DisplayFrame::Tuple { mut items } => {
                     let Some(item) = items.next() else {
                         f.write_str(")")?;
@@ -83,6 +88,7 @@ fn display_node<'a>(
             BoundaryType::Bool => return f.write_str("bool"),
             BoundaryType::Text => return f.write_str("text"),
             BoundaryType::Bytes => return f.write_str("bytes"),
+            BoundaryType::Dyn => return f.write_str("dyn"),
             BoundaryType::Unit => return f.write_str("unit"),
             BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                 return f.write_str(name)
@@ -93,6 +99,12 @@ fn display_node<'a>(
                 f.write_str("(option ")?;
                 walk.enter(DisplayFrame::Close(")"));
                 node = inner;
+            }
+            BoundaryType::Result(ok, err) => {
+                f.write_str("(result ")?;
+                walk.enter(DisplayFrame::Close(")"));
+                walk.enter(DisplayFrame::SpaceThen(err));
+                node = ok;
             }
             BoundaryType::List(inner) => {
                 f.write_str("(list ")?;
@@ -260,6 +272,7 @@ impl<'a> DebugNode<'a> {
                 BoundaryType::Bool => unit("Bool"),
                 BoundaryType::Text => unit("Text"),
                 BoundaryType::Bytes => unit("Bytes"),
+                BoundaryType::Dyn => unit("Dyn"),
                 BoundaryType::Unit => unit("Unit"),
                 BoundaryType::Opaque(name) => tuple1("Opaque", DebugNode::Str(name)),
                 BoundaryType::ScriptOpaque { name, inner } => Shape::Fields {
@@ -268,6 +281,9 @@ impl<'a> DebugNode<'a> {
                     nodes: [Some(DebugNode::Str(name)), Some(DebugNode::Type(inner))],
                 },
                 BoundaryType::Option(inner) => tuple1("Option", DebugNode::Type(inner)),
+                BoundaryType::Result(ok, err) => {
+                    tuple2("Result", DebugNode::Type(ok), DebugNode::Type(err))
+                }
                 BoundaryType::List(inner) => tuple1("List", DebugNode::Type(inner)),
                 BoundaryType::Tuple(items) => tuple1("Tuple", DebugNode::List(items)),
                 BoundaryType::Map(k, v) => tuple2("Map", DebugNode::Key(k), DebugNode::Type(v)),

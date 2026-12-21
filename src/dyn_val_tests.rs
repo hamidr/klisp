@@ -429,3 +429,362 @@ fn given_deep_dyn_val_and_result_when_operated_on_256_kib_thread_then_no_stack_o
         .join()
         .expect("thread completed without panic");
 }
+
+#[test]
+fn given_dyn_and_result_annotations_when_declared_then_signature_and_call_round_trip() {
+    use crate::{declare, BoundaryType, Limits, DEFAULT_FUEL};
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let f = declare("id_dyn", "(fn [^dyn d] d)").expect("declare ^dyn");
+    assert_eq!(f.signature().to_string(), "(dyn) -> dyn");
+    assert_eq!(f.signature().params, vec![BoundaryType::Dyn]);
+    assert_eq!(f.signature().ret, BoundaryType::Dyn);
+
+    let d = Value::dyn_val(DynVal::from_json(r#"{"a": 1, "b": [true, null]}"#).unwrap());
+    let out = f
+        .call(std::slice::from_ref(&d), &limits)
+        .result
+        .expect("call id_dyn");
+    assert_eq!(out, d);
+
+    let g = declare(
+        "wrap_res",
+        "(fn [^bool flag ^int x] (if flag (ok x) (err \"bad\")))",
+    )
+    .expect("declare result");
+    assert_eq!(
+        g.signature().to_string(),
+        "(bool, int) -> (result int text)"
+    );
+    assert_eq!(
+        g.signature().ret,
+        BoundaryType::result(BoundaryType::Int, BoundaryType::Text)
+    );
+    assert_eq!(
+        g.call(&[Value::Bool(true), Value::Int(42)], &limits)
+            .result
+            .unwrap(),
+        Value::ok(Value::Int(42))
+    );
+    assert_eq!(
+        g.call(&[Value::Bool(false), Value::Int(42)], &limits)
+            .result
+            .unwrap(),
+        Value::err(Value::text("bad"))
+    );
+}
+
+#[test]
+fn given_decode_error_annotation_when_declared_then_resolves_to_record() {
+    use crate::{declare, Limits, DEFAULT_FUEL};
+    use std::sync::Arc;
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let f = declare(
+        "mk_err",
+        r#"(fn [^(result int DecodeError) r ^DecodeError e] (match r (ok n) (ok n) (err _) (err e)))"#,
+    )
+    .expect("declare with ^DecodeError");
+    let expected_err = Value::record(BTreeMap::from([
+        (Arc::from("expected"), Value::text("int")),
+        (Arc::from("found"), Value::text("text")),
+        (
+            Arc::from("path"),
+            Value::list(vec![Value::text("user"), Value::text("age")]),
+        ),
+    ]));
+    assert_eq!(
+        f.signature().params[1].to_string(),
+        "{:expected text :found text :path (list text)}"
+    );
+    assert!(f.signature().params[1].matches_value(&expected_err));
+
+    let g = declare(
+        "mk_res",
+        r#"(fn [^bool flag ^text msg]
+             (if flag
+               (ok 1)
+               (err {:path ["user" "age"] :expected "int" :found msg})))"#,
+    )
+    .expect("declare mk_res");
+    let out = g
+        .call(&[Value::Bool(false), Value::text("text")], &limits)
+        .result
+        .expect("call mk_res");
+    assert_eq!(out, Value::err(expected_err));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_decode_error_alias_in_defsig_and_shadowing_when_declared_then_resolved_and_protected() {
+    use crate::{declare_module, Dialect, Limits, DEFAULT_FUEL};
+    use std::sync::Arc;
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let m = declare_module(
+        &Dialect::new(),
+        "decode_err_mod",
+        r#"
+        (defsig mk_err [text] -> (result int DecodeError))
+        (def mk_err (fn [msg]
+          (err {:path ["user" "age"] :expected "int" :found msg})))
+        "#,
+    )
+    .expect("declare_module with DecodeError");
+    let f = m.get("mk_err").expect("mk_err");
+    assert_eq!(
+        f.signature().to_string(),
+        "(text) -> (result int {:expected text :found text :path (list text)})"
+    );
+    let out = f
+        .call(&[Value::text("text")], &limits)
+        .result
+        .expect("call mk_err");
+    let expected_err = Value::record(BTreeMap::from([
+        (Arc::from("expected"), Value::text("int")),
+        (Arc::from("found"), Value::text("text")),
+        (
+            Arc::from("path"),
+            Value::list(vec![Value::text("user"), Value::text("age")]),
+        ),
+    ]));
+    assert_eq!(out, Value::err(expected_err));
+
+    for src in [
+        "(deftype dyn int) (def f (fn [^int x] x))",
+        "(deftype result int) (def f (fn [^int x] x))",
+        "(deftype DecodeError int) (def f (fn [^int x] x))",
+        "(defdata DecodeError A) (def f (fn [^int x] x))",
+    ] {
+        assert!(
+            declare_module(&Dialect::new(), "shadow", src).is_err(),
+            "expected shadowing to be rejected: {src}"
+        );
+    }
+}
+
+#[test]
+fn given_result_match_when_exhaustive_and_non_exhaustive_then_typed_and_checked() {
+    use crate::{declare, Limits, DEFAULT_FUEL};
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let f = declare(
+        "unwrap_or",
+        r#"
+        (fn [^(result int text) r]
+          (match r
+            (ok n) n
+            (err msg) (if (= msg "oops") 4 0)))
+        "#,
+    )
+    .expect("declare exhaustive result match");
+    assert_eq!(
+        f.call(&[Value::ok(Value::Int(7))], &limits).result.unwrap(),
+        Value::Int(7)
+    );
+    assert_eq!(
+        f.call(&[Value::err(Value::text("oops"))], &limits)
+            .result
+            .unwrap(),
+        Value::Int(4)
+    );
+
+    let missing_err = declare("bad1", "(fn [^(result int text) r] (match r (ok n) n))");
+    assert!(
+        missing_err.is_err(),
+        "missing (err ...) must fail exhaustiveness"
+    );
+
+    let missing_ok = declare("bad2", "(fn [^(result int text) r] (match r (err e) e))");
+    assert!(
+        missing_ok.is_err(),
+        "missing (ok ...) must fail exhaustiveness"
+    );
+
+    let with_wildcard = declare("wild", "(fn [^(result int text) r] (match r (ok n) n _ 0))")
+        .expect("wildcard covers err");
+    assert_eq!(
+        with_wildcard
+            .call(&[Value::err(Value::text("x"))], &limits)
+            .result
+            .unwrap(),
+        Value::Int(0)
+    );
+}
+
+#[test]
+fn given_dyn_equality_and_ordering_when_checked_then_eq_works_and_ord_key_rejected() {
+    use crate::{declare, Limits, DEFAULT_FUEL};
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let eq_fn = declare("eq_dyn", "(fn [^dyn a ^dyn b] (= a b))").expect("eq_dyn");
+    let d1 = Value::dyn_val(DynVal::from_json("[1, 2]").unwrap());
+    let d2 = Value::dyn_val(DynVal::from_json("[1, 2]").unwrap());
+    let d3 = Value::dyn_val(DynVal::from_json("[1, 3]").unwrap());
+    assert_eq!(
+        eq_fn.call(&[d1.clone(), d2], &limits).result.unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eq_fn.call(&[d1, d3], &limits).result.unwrap(),
+        Value::Bool(false)
+    );
+
+    assert!(
+        declare("lt_dyn", "(fn [^dyn a ^dyn b] (< a b))").is_err(),
+        "dyn must not be Ord"
+    );
+    assert!(
+        declare("map_dyn_key", "(fn [^dyn k] (hmap k 1))").is_err(),
+        "dyn must not be a map key"
+    );
+    assert!(
+        declare("set_dyn_elem", "(fn [^dyn k] (hset k))").is_err(),
+        "dyn must not be a set element"
+    );
+}
+
+#[test]
+fn given_dyn_navigation_builtins_when_called_across_all_kinds_then_expected_results() {
+    use crate::{declare, Limits, DEFAULT_FUEL};
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let kind_fn = declare("k", "(fn [^dyn d] (dyn/kind d))").expect("dyn/kind");
+    let cases = [
+        (DynVal::Null, "null"),
+        (DynVal::Bool(true), "bool"),
+        (DynVal::Int(1), "int"),
+        (DynVal::Float(1.5), "float"),
+        (DynVal::text("hi"), "text"),
+        (DynVal::array(vec![]), "array"),
+        (DynVal::object(BTreeMap::new()), "object"),
+    ];
+    for (val, expected) in cases {
+        let out = kind_fn
+            .call(&[Value::dyn_val(val)], &limits)
+            .result
+            .expect("call dyn/kind");
+        assert_eq!(out, Value::text(expected));
+    }
+
+    let get_fn = declare("g", "(fn [^dyn d ^text k] (dyn/get d k))").expect("dyn/get");
+    let obj = Value::dyn_val(DynVal::from_json(r#"{"v": 2, "name": "ok"}"#).unwrap());
+    assert_eq!(
+        get_fn
+            .call(&[obj.clone(), Value::text("v")], &limits)
+            .result
+            .unwrap(),
+        Value::some(Value::dyn_val(DynVal::Int(2)))
+    );
+    assert_eq!(
+        get_fn
+            .call(&[obj.clone(), Value::text("missing")], &limits)
+            .result
+            .unwrap(),
+        Value::nil()
+    );
+    assert_eq!(
+        get_fn
+            .call(&[Value::dyn_val(DynVal::Int(1)), Value::text("v")], &limits)
+            .result
+            .unwrap(),
+        Value::nil()
+    );
+
+    let at_fn = declare("a", "(fn [^dyn d ^int i] (dyn/at d i))").expect("dyn/at");
+    let arr = Value::dyn_val(DynVal::from_json(r#"[10, "twenty"]"#).unwrap());
+    assert_eq!(
+        at_fn
+            .call(&[arr.clone(), Value::Int(0)], &limits)
+            .result
+            .unwrap(),
+        Value::some(Value::dyn_val(DynVal::Int(10)))
+    );
+    assert_eq!(
+        at_fn
+            .call(&[arr.clone(), Value::Int(1)], &limits)
+            .result
+            .unwrap(),
+        Value::some(Value::dyn_val(DynVal::text("twenty")))
+    );
+    assert_eq!(
+        at_fn
+            .call(&[arr.clone(), Value::Int(-1)], &limits)
+            .result
+            .unwrap(),
+        Value::nil()
+    );
+    assert_eq!(
+        at_fn
+            .call(&[arr.clone(), Value::Int(2)], &limits)
+            .result
+            .unwrap(),
+        Value::nil()
+    );
+    assert_eq!(
+        at_fn.call(&[obj, Value::Int(0)], &limits).result.unwrap(),
+        Value::nil()
+    );
+}
+
+#[test]
+fn given_dyn_and_result_fn_when_round_tripped_through_artifact_and_command_then_works() {
+    use crate::{
+        declare, declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, CompiledFn,
+        Dialect, Journal, Limits, StepResult, DEFAULT_FUEL,
+    };
+
+    let f = declare(
+        "res_art",
+        r#"
+        (fn [^(result dyn text) r]
+          (match r
+            (ok d) (dyn/kind d)
+            (err msg) msg))
+        "#,
+    )
+    .expect("declare res_art");
+    let text = f.to_artifact_text();
+    let restored = CompiledFn::from_artifact_text(&text).expect("reload artifact");
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    assert_eq!(
+        restored
+            .call(&[Value::ok(Value::dyn_val(DynVal::Int(5)))], &limits)
+            .result
+            .unwrap(),
+        Value::text("int")
+    );
+    assert_eq!(
+        restored
+            .call(&[Value::err(Value::text("nope"))], &limits)
+            .result
+            .unwrap(),
+        Value::text("nope")
+    );
+
+    let dialect = Dialect::new().command(CommandSig::new(
+        "fetch_json",
+        vec![CommandType::Scalar(BoundaryType::Dyn)],
+        CommandType::result(
+            CommandType::Scalar(BoundaryType::Dyn),
+            CommandType::Scalar(BoundaryType::Text),
+        ),
+    ));
+    let cmd_fn = declare_with(&dialect, "run_cmd", "(fn [^dyn d] (fetch_json d))")
+        .expect("declare_with dyn/result command");
+    assert_eq!(
+        cmd_fn.signature().to_string(),
+        "(dyn) -> (result dyn text) ! {io}"
+    );
+    let arg = Value::dyn_val(DynVal::from_json(r#"{"q": 1}"#).unwrap());
+    let mut journal = Journal::new();
+    let climits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let step0 = cmd_fn.step(std::slice::from_ref(&arg), &journal, &climits);
+    let StepResult::Command { index: 0, command } = step0.result.unwrap() else {
+        panic!("expected fetch_json command");
+    };
+    let reply = Value::ok(Value::dyn_val(DynVal::from_json(r#"[1, 2]"#).unwrap()));
+    journal.push(command.name, command.args, reply.clone());
+    let step1 = cmd_fn.step(&[arg], &journal, &climits);
+    assert_eq!(step1.result.unwrap(), StepResult::Done(reply));
+}

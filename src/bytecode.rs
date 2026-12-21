@@ -21,6 +21,8 @@ pub(crate) enum PatRuleNode {
     Cons(u32, u32),
     Nil,
     Some(u32),
+    Ok(u32),
+    Err(u32),
     Tuple(Vec<u32>),
     Record(Vec<(Arc<str>, u32)>),
     Variant {
@@ -886,6 +888,8 @@ enum PatCompileTask {
     Enter(PatId),
     FinishCons,
     FinishSome,
+    FinishOk,
+    FinishErr,
     FinishTuple(usize),
     FinishRecord { fields_start: u32, fields_len: u32 },
     FinishVariant { enum_name: Arc<str>, tag: Arc<str> },
@@ -2532,6 +2536,14 @@ impl Compiler<'_> {
                         stack.push(PatCompileTask::FinishSome);
                         stack.push(PatCompileTask::Enter(inner));
                     }
+                    PatNode::Ok(inner) => {
+                        stack.push(PatCompileTask::FinishOk);
+                        stack.push(PatCompileTask::Enter(inner));
+                    }
+                    PatNode::Err(inner) => {
+                        stack.push(PatCompileTask::FinishErr);
+                        stack.push(PatCompileTask::Enter(inner));
+                    }
                     PatNode::Tuple { start, len } => {
                         let pats = self.ir.pat_slice(start, len);
                         stack.push(PatCompileTask::FinishTuple(pats.len()));
@@ -2601,6 +2613,18 @@ impl Compiler<'_> {
                     let inner = results.pop().expect("some inner");
                     let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
                     nodes.push(PatRuleNode::Some(inner));
+                    results.push(id);
+                }
+                PatCompileTask::FinishOk => {
+                    let inner = results.pop().expect("ok inner");
+                    let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                    nodes.push(PatRuleNode::Ok(inner));
+                    results.push(id);
+                }
+                PatCompileTask::FinishErr => {
+                    let inner = results.pop().expect("err inner");
+                    let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                    nodes.push(PatRuleNode::Err(inner));
                     results.push(id);
                 }
                 PatCompileTask::FinishTuple(len) => {
@@ -2877,7 +2901,7 @@ fn collect_pat_names(ir: &IrArena, root: PatId, out: &mut Vec<(StrId, SymbolOrig
                 stack.push(t);
                 stack.push(h);
             }
-            PatNode::Some(inner) => stack.push(inner),
+            PatNode::Some(inner) | PatNode::Ok(inner) | PatNode::Err(inner) => stack.push(inner),
             PatNode::Tuple { start, len } | PatNode::Or { start, len } => {
                 for &p in ir.pat_slice(start, len).iter().rev() {
                     stack.push(p);

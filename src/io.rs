@@ -22,6 +22,7 @@ pub const DEFAULT_MAX_STEPS: usize = 16;
 pub enum CommandType {
     Scalar(BoundaryType),
     Option(BoundaryType),
+    Result(Box<CommandType>, Box<CommandType>),
     List(Box<CommandType>),
     Map(KeyType, Box<CommandType>),
     Tuple(Vec<CommandType>),
@@ -120,6 +121,10 @@ impl CommandType {
         CommandType::List(Box::new(elem))
     }
 
+    pub fn result(ok: CommandType, err: CommandType) -> Self {
+        CommandType::Result(Box::new(ok), Box::new(err))
+    }
+
     pub fn map(key: KeyType, val: CommandType) -> Self {
         CommandType::Map(key, Box::new(val))
     }
@@ -192,7 +197,7 @@ impl CommandType {
     #[inline]
     fn has_children(&self) -> bool {
         match self {
-            CommandType::List(_) | CommandType::Map(_, _) => true,
+            CommandType::Result(_, _) | CommandType::List(_) | CommandType::Map(_, _) => true,
             CommandType::Tuple(items) => !items.is_empty(),
             CommandType::Record(fields) | CommandType::OpenRecord(fields) => !fields.is_empty(),
             CommandType::Scalar(_)
@@ -215,6 +220,16 @@ impl CommandType {
             CommandType::List(inner) | CommandType::Map(_, inner) => {
                 let child = std::mem::replace(inner.as_mut(), CommandType::Any);
                 child.has_children().then_some(CommandOrphans::Node(child))
+            }
+            CommandType::Result(ok, err) => {
+                let ok_child = std::mem::replace(ok.as_mut(), CommandType::Any);
+                let err_child = std::mem::replace(err.as_mut(), CommandType::Any);
+                match (ok_child.has_children(), err_child.has_children()) {
+                    (true, true) => Some(CommandOrphans::Items(vec![ok_child, err_child])),
+                    (true, false) => Some(CommandOrphans::Node(ok_child)),
+                    (false, true) => Some(CommandOrphans::Node(err_child)),
+                    (false, false) => None,
+                }
             }
             CommandType::Tuple(items) if !items.is_empty() => {
                 Some(CommandOrphans::Items(std::mem::take(items)))
@@ -251,6 +266,7 @@ impl CommandType {
                     walk.enter(inner);
                 }
                 CommandType::List(inner) => walk.enter(inner),
+                CommandType::Result(ok, err) => walk.enter_all([ok.as_ref(), err.as_ref()]),
                 CommandType::Tuple(items) => walk.enter_all(items.iter()),
                 CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
                     walk.enter_all(fields.values());
@@ -286,6 +302,7 @@ impl CommandType {
                     }
                 }
                 CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
+                CommandType::Result(ok, err) => walk.enter_all([ok.as_ref(), err.as_ref()]),
                 CommandType::Tuple(items) => walk.enter_all(items.iter()),
                 CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
                     walk.enter_all(fields.values());
@@ -321,6 +338,7 @@ impl CommandType {
                     }
                 }
                 CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
+                CommandType::Result(ok, err) => walk.enter_all([ok.as_ref(), err.as_ref()]),
                 CommandType::Tuple(items) => walk.enter_all(items.iter()),
                 CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
                     walk.enter_all(fields.values());
@@ -358,6 +376,7 @@ impl CommandType {
                 | CommandType::Opaque(_)
                 | CommandType::Any => {}
                 CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
+                CommandType::Result(ok, err) => walk.enter_all([ok.as_ref(), err.as_ref()]),
                 CommandType::Tuple(items) => walk.enter_all(items.iter()),
                 CommandType::Record(fields) => walk.enter_all(fields.values()),
                 CommandType::OpenRecord(_) => return true,
@@ -387,6 +406,7 @@ impl CommandType {
             match cur {
                 CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Opaque(_) => {}
                 CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
+                CommandType::Result(ok, err) => walk.enter_all([ok.as_ref(), err.as_ref()]),
                 CommandType::Tuple(items) => walk.enter_all(items.iter()),
                 CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
                     walk.enter_all(fields.values());
@@ -432,6 +452,7 @@ impl CommandType {
     ) -> crate::types::TypeId {
         use crate::types::{NameId, TypeId};
         enum Exit {
+            Result,
             List,
             Map(KeyType),
             Tuple(usize),
@@ -457,6 +478,10 @@ impl CommandType {
                     CommandType::List(e) => {
                         walk.exit(Exit::List);
                         walk.enter(e);
+                    }
+                    CommandType::Result(ok, err) => {
+                        walk.exit(Exit::Result);
+                        walk.enter_all([ok.as_ref(), err.as_ref()]);
                     }
                     CommandType::Map(k, v) => {
                         walk.exit(Exit::Map(k.clone()));
@@ -490,6 +515,11 @@ impl CommandType {
                 },
                 Event::Exit(exit) => {
                     let ty = match exit {
+                        Exit::Result => {
+                            let err = built.pop().expect("result err");
+                            let ok = built.pop().expect("result ok");
+                            infer.arena.intern_result(ok, err)
+                        }
                         Exit::List => {
                             let e = built.pop().expect("list elem");
                             infer.arena.intern_list(e)
@@ -548,6 +578,7 @@ impl CommandType {
     fn to_type_id_compound(&self, arena: &mut crate::types::TypeArena) -> crate::types::TypeId {
         use crate::types::{NameId, TypeId};
         enum Exit {
+            Result,
             List,
             Map(KeyType),
             Tuple(usize),
@@ -573,6 +604,10 @@ impl CommandType {
                         walk.exit(Exit::List);
                         walk.enter(e);
                     }
+                    CommandType::Result(ok, err) => {
+                        walk.exit(Exit::Result);
+                        walk.enter_all([ok.as_ref(), err.as_ref()]);
+                    }
                     CommandType::Map(k, v) => {
                         walk.exit(Exit::Map(k.clone()));
                         walk.enter(v);
@@ -593,6 +628,11 @@ impl CommandType {
                 },
                 Event::Exit(exit) => {
                     let ty = match exit {
+                        Exit::Result => {
+                            let err = built.pop().expect("result err");
+                            let ok = built.pop().expect("result ok");
+                            arena.intern_result(ok, err)
+                        }
                         Exit::List => {
                             let e = built.pop().expect("list elem");
                             arena.intern_list(e)
@@ -663,6 +703,12 @@ impl CommandType {
                 }
                 (CommandType::List(elem), Value::List(l)) => {
                     walk.enter_all(l.as_slice().iter().map(|item| (elem.as_ref(), item)));
+                }
+                (CommandType::Result(ok, _), Value::Result(Ok(v))) => {
+                    walk.enter((ok, v));
+                }
+                (CommandType::Result(_, err), Value::Result(Err(v))) => {
+                    walk.enter((err, v));
                 }
                 (CommandType::Map(kty, vty), Value::Map(m)) => {
                     for (k, val) in m.iter() {
@@ -770,6 +816,7 @@ impl Drop for CommandType {
 }
 
 enum CommandCloneExit {
+    Result,
     List,
     Map(KeyType),
     Tuple(usize),
@@ -807,6 +854,10 @@ impl CommandType {
                         walk.exit(CommandCloneExit::List);
                         walk.enter(inner);
                     }
+                    CommandType::Result(ok, err) => {
+                        walk.exit(CommandCloneExit::Result);
+                        walk.enter_all([ok.as_ref(), err.as_ref()]);
+                    }
                     CommandType::Map(k, v) => {
                         walk.exit(CommandCloneExit::Map(k.clone()));
                         walk.enter(v);
@@ -828,6 +879,11 @@ impl CommandType {
                 },
                 Event::Exit(exit) => {
                     let node = match exit {
+                        CommandCloneExit::Result => {
+                            let err = built.pop().expect("result err");
+                            let ok = built.pop().expect("result ok");
+                            CommandType::result(ok, err)
+                        }
                         CommandCloneExit::List => {
                             CommandType::list(built.pop().expect("list elem"))
                         }
@@ -901,6 +957,10 @@ impl CommandType {
                 }
                 (CommandType::Any, CommandType::Any) => {}
                 (CommandType::List(x), CommandType::List(y)) => walk.enter((x, y)),
+                (CommandType::Result(okx, errx), CommandType::Result(oky, erry)) => {
+                    walk.enter((errx, erry));
+                    walk.enter((okx, oky));
+                }
                 (CommandType::Map(kx, vx), CommandType::Map(ky, vy)) => {
                     if kx != ky {
                         return false;

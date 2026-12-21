@@ -99,9 +99,11 @@ pub(crate) enum HintNode {
     Char,
     Unit,
     Bytes,
+    Dyn,
     Var(StrId),
     Alias(StrId),
     Option(HintId),
+    Result(HintId, HintId),
     List(HintId),
     Map(HintId, HintId),
     Set(HintId),
@@ -169,6 +171,8 @@ pub(crate) enum PatNode {
     Cons(PatId, PatId),
     Nil,
     Some(PatId),
+    Ok(PatId),
+    Err(PatId),
     Tuple {
         start: u32,
         len: u32,
@@ -907,7 +911,9 @@ impl IrArena {
                     stack.push(b);
                     stack.push(a);
                 }
-                PatNode::Some(inner) => stack.push(inner),
+                PatNode::Some(inner) | PatNode::Ok(inner) | PatNode::Err(inner) => {
+                    stack.push(inner)
+                }
                 PatNode::Tuple { start, len } => {
                     for &p in self.pat_slice(start, len).iter().rev() {
                         stack.push(p);
@@ -949,7 +955,9 @@ impl IrArena {
                     stack.push(b);
                     stack.push(a);
                 }
-                PatNode::Some(inner) => stack.push(inner),
+                PatNode::Some(inner) | PatNode::Ok(inner) | PatNode::Err(inner) => {
+                    stack.push(inner)
+                }
                 PatNode::Tuple { start, len } | PatNode::Or { start, len } => {
                     for &p in self.pat_slice(start, len).iter().rev() {
                         stack.push(p);
@@ -1022,7 +1030,7 @@ impl IrArena {
                     }
                 }
                 HintNode::Option(h) | HintNode::List(h) | HintNode::Set(h) => stack.push(h),
-                HintNode::Map(k, v) => {
+                HintNode::Map(k, v) | HintNode::Result(k, v) => {
                     stack.push(v);
                     stack.push(k);
                 }
@@ -1051,6 +1059,7 @@ impl IrArena {
                 | HintNode::Char
                 | HintNode::Unit
                 | HintNode::Bytes
+                | HintNode::Dyn
                 | HintNode::Var(_) => {}
             }
         }
@@ -1070,7 +1079,8 @@ impl IrArena {
                 | HintNode::Text
                 | HintNode::Bool
                 | HintNode::Unit
-                | HintNode::Bytes => {}
+                | HintNode::Bytes
+                | HintNode::Dyn => {}
                 HintNode::Char
                 | HintNode::Var(_)
                 | HintNode::OpenRecord { .. }
@@ -1082,7 +1092,7 @@ impl IrArena {
                     }
                 }
                 HintNode::Option(h) | HintNode::List(h) | HintNode::Set(h) => stack.push(h),
-                HintNode::Map(k, v) => {
+                HintNode::Map(k, v) | HintNode::Result(k, v) => {
                     stack.push(v);
                     stack.push(k);
                 }
@@ -1112,7 +1122,7 @@ impl IrArena {
                     type_vars.insert(name);
                 }
                 HintNode::Option(h) | HintNode::List(h) | HintNode::Set(h) => stack.push(h),
-                HintNode::Map(k, v) => {
+                HintNode::Map(k, v) | HintNode::Result(k, v) => {
                     stack.push(v);
                     stack.push(k);
                 }
@@ -1144,6 +1154,7 @@ impl IrArena {
                 | HintNode::Char
                 | HintNode::Unit
                 | HintNode::Bytes
+                | HintNode::Dyn
                 | HintNode::Alias(_) => {}
             }
         }
@@ -1664,6 +1675,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                     HintNode::Char => vals.push(HintEval::scalar(TypeId::CHAR, false, false, true)),
                     HintNode::Unit => vals.push(HintEval::scalar(TypeId::UNIT, true, false, false)),
                     HintNode::Bytes => vals.push(HintEval::scalar(TypeId::BYTES, true, true, true)),
+                    HintNode::Dyn => vals.push(HintEval::scalar(TypeId::DYN, true, false, false)),
                     HintNode::Var(_) => {
                         vals.push(HintEval::scalar(TypeId::UNIT, false, false, false))
                     }
@@ -1688,7 +1700,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                         });
                         frames.push(DefResolveFrame::EnterHint { hint: inner, owner });
                     }
-                    HintNode::Map(k, v) => {
+                    HintNode::Map(k, v) | HintNode::Result(k, v) => {
                         frames.push(DefResolveFrame::ExitHint {
                             hint,
                             owner: owner.clone(),
@@ -1769,6 +1781,25 @@ pub(crate) fn resolve_type_defs_on_arena(
                             has_open: inner.has_open,
                             first_forbidden: inner.first_forbidden,
                             is_concrete_boundary: inner.is_concrete_boundary,
+                            is_key_type: false,
+                            is_ord_type: false,
+                        });
+                    }
+                    HintNode::Result(_, _) => {
+                        let err = vals.pop().expect("result err eval");
+                        let ok = vals.pop().expect("result ok eval");
+                        let has_open = ok.has_open || err.has_open;
+                        let ty = if has_open {
+                            TypeId::UNIT
+                        } else {
+                            arena.intern_result(ok.ty, err.ty)
+                        };
+                        vals.push(HintEval {
+                            ty,
+                            has_open,
+                            first_forbidden: ok.first_forbidden.or(err.first_forbidden),
+                            is_concrete_boundary: ok.is_concrete_boundary
+                                && err.is_concrete_boundary,
                             is_key_type: false,
                             is_ord_type: false,
                         });
@@ -2099,6 +2130,7 @@ pub(crate) fn resolve_hint_into_arena(
                     HintNode::Char => vals.push(TypeId::CHAR),
                     HintNode::Unit => vals.push(TypeId::UNIT),
                     HintNode::Bytes => vals.push(TypeId::BYTES),
+                    HintNode::Dyn => vals.push(TypeId::DYN),
                     HintNode::Var(_) => {
                         unreachable!("resolve_hint_into_arena expects concrete hint")
                     }
@@ -2166,7 +2198,7 @@ pub(crate) fn resolve_hint_into_arena(
                         frames.push(HintToTypeFrame::Exit { src, hint });
                         frames.push(HintToTypeFrame::Enter { src, hint: inner });
                     }
-                    HintNode::Map(k, v) => {
+                    HintNode::Map(k, v) | HintNode::Result(k, v) => {
                         frames.push(HintToTypeFrame::Exit { src, hint });
                         frames.push(HintToTypeFrame::Enter { src, hint: v });
                         frames.push(HintToTypeFrame::Enter { src, hint: k });
@@ -2241,6 +2273,11 @@ pub(crate) fn resolve_hint_into_arena(
                     HintNode::Option(_) => {
                         let inner = vals.pop().expect("option inner");
                         vals.push(arena.intern_option(inner));
+                    }
+                    HintNode::Result(_, _) => {
+                        let err = vals.pop().expect("result err");
+                        let ok = vals.pop().expect("result ok");
+                        vals.push(arena.intern_result(ok, err));
                     }
                     HintNode::List(_) => {
                         let inner = vals.pop().expect("list inner");
@@ -2413,6 +2450,7 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
                     HintNode::Char => out.push_str("char"),
                     HintNode::Unit => out.push_str("unit"),
                     HintNode::Bytes => out.push_str("bytes"),
+                    HintNode::Dyn => out.push_str("dyn"),
                     HintNode::Var(name_id) => out.push_str(ir.str(name_id)),
                     HintNode::Alias(name_id) => {
                         let name_str = ir.str(name_id);
@@ -2436,6 +2474,13 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
                         out.push_str("(option ");
                         tasks.push(Task::Lit(")"));
                         tasks.push(Task::Hint(src, inner));
+                    }
+                    HintNode::Result(ok, err) => {
+                        out.push_str("(result ");
+                        tasks.push(Task::Lit(")"));
+                        tasks.push(Task::Hint(src, err));
+                        tasks.push(Task::Lit(" "));
+                        tasks.push(Task::Hint(src, ok));
                     }
                     HintNode::List(inner) => {
                         out.push_str("(list ");

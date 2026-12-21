@@ -646,6 +646,8 @@ pub enum BoundaryType {
     Text,
     /// Immutable raw byte buffer (`bytes` type, `^bytes` hint).
     Bytes,
+    /// Dynamic JSON-like structured value (`dyn` type, `^dyn` hint).
+    Dyn,
     /// Zero-payload `unit` type (`unit` literal, `^unit` hint).
     Unit,
     /// Host-registered nominal bytes-backed opaque type.
@@ -656,6 +658,8 @@ pub enum BoundaryType {
         inner: Box<BoundaryType>,
     },
     Option(Box<BoundaryType>),
+    /// First-class polymorphic result type `(result ok err)`.
+    Result(Box<BoundaryType>, Box<BoundaryType>),
     List(Box<BoundaryType>),
     Tuple(Vec<BoundaryType>),
     Map(KeyType, Box<BoundaryType>),
@@ -777,6 +781,7 @@ impl BoundaryType {
         match self {
             BoundaryType::ScriptOpaque { .. }
             | BoundaryType::Option(_)
+            | BoundaryType::Result(_, _)
             | BoundaryType::List(_)
             | BoundaryType::Map(_, _) => true,
             BoundaryType::Pipe(_) => true,
@@ -788,6 +793,7 @@ impl BoundaryType {
             | BoundaryType::Bool
             | BoundaryType::Text
             | BoundaryType::Bytes
+            | BoundaryType::Dyn
             | BoundaryType::Unit
             | BoundaryType::Opaque(_)
             | BoundaryType::Set(_) => false,
@@ -810,6 +816,16 @@ impl BoundaryType {
             | BoundaryType::Map(_, inner) => {
                 let child = std::mem::replace(inner.as_mut(), BoundaryType::Unit);
                 child.has_children().then_some(BoundaryOrphans::Node(child))
+            }
+            BoundaryType::Result(ok, err) => {
+                let ok_child = std::mem::replace(ok.as_mut(), BoundaryType::Unit);
+                let err_child = std::mem::replace(err.as_mut(), BoundaryType::Unit);
+                match (ok_child.has_children(), err_child.has_children()) {
+                    (true, true) => Some(BoundaryOrphans::Items(vec![ok_child, err_child])),
+                    (true, false) => Some(BoundaryOrphans::Node(ok_child)),
+                    (false, true) => Some(BoundaryOrphans::Node(err_child)),
+                    (false, false) => None,
+                }
             }
             BoundaryType::Pipe(inner) => {
                 let child = std::mem::replace(inner.as_mut(), BoundaryType::Unit);
@@ -834,6 +850,7 @@ impl BoundaryType {
 enum BoundaryCloneExit {
     ScriptOpaque(String),
     Option,
+    Result,
     List,
     Tuple(usize),
     Map(KeyType),
@@ -855,6 +872,7 @@ impl Clone for BoundaryType {
             BoundaryType::Bool => BoundaryType::Bool,
             BoundaryType::Text => BoundaryType::Text,
             BoundaryType::Bytes => BoundaryType::Bytes,
+            BoundaryType::Dyn => BoundaryType::Dyn,
             BoundaryType::Unit => BoundaryType::Unit,
             BoundaryType::Opaque(name) => BoundaryType::Opaque(name.clone()),
             BoundaryType::Set(k) => BoundaryType::Set(k.clone()),
@@ -877,6 +895,7 @@ impl BoundaryType {
                     BoundaryType::Bool => built.push(BoundaryType::Bool),
                     BoundaryType::Text => built.push(BoundaryType::Text),
                     BoundaryType::Bytes => built.push(BoundaryType::Bytes),
+                    BoundaryType::Dyn => built.push(BoundaryType::Dyn),
                     BoundaryType::Unit => built.push(BoundaryType::Unit),
                     BoundaryType::Opaque(name) => built.push(BoundaryType::Opaque(name.clone())),
                     BoundaryType::ScriptOpaque { name, inner } => {
@@ -887,6 +906,10 @@ impl BoundaryType {
                     BoundaryType::Option(inner) => {
                         walk.exit(BoundaryCloneExit::Option);
                         walk.enter(inner);
+                    }
+                    BoundaryType::Result(ok, err) => {
+                        walk.exit(BoundaryCloneExit::Result);
+                        walk.enter_all([ok.as_ref(), err.as_ref()]);
                     }
                     BoundaryType::List(inner) => {
                         walk.exit(BoundaryCloneExit::List);
@@ -934,6 +957,11 @@ impl BoundaryType {
                         ),
                         BoundaryCloneExit::Option => {
                             BoundaryType::option(built.pop().expect("option inner"))
+                        }
+                        BoundaryCloneExit::Result => {
+                            let err = built.pop().expect("result err");
+                            let ok = built.pop().expect("result ok");
+                            BoundaryType::result(ok, err)
                         }
                         BoundaryCloneExit::List => {
                             BoundaryType::list(built.pop().expect("list elem"))
@@ -991,6 +1019,7 @@ impl PartialEq for BoundaryType {
             | (BoundaryType::Bool, BoundaryType::Bool)
             | (BoundaryType::Text, BoundaryType::Text)
             | (BoundaryType::Bytes, BoundaryType::Bytes)
+            | (BoundaryType::Dyn, BoundaryType::Dyn)
             | (BoundaryType::Unit, BoundaryType::Unit) => true,
             (BoundaryType::Opaque(x), BoundaryType::Opaque(y)) => x == y,
             (BoundaryType::Set(x), BoundaryType::Set(y)) => x == y,
@@ -1000,6 +1029,7 @@ impl PartialEq for BoundaryType {
                 | BoundaryType::Bool
                 | BoundaryType::Text
                 | BoundaryType::Bytes
+                | BoundaryType::Dyn
                 | BoundaryType::Unit
                 | BoundaryType::Opaque(_)
                 | BoundaryType::Set(_),
@@ -1026,6 +1056,7 @@ impl BoundaryType {
                 | (BoundaryType::Bool, BoundaryType::Bool)
                 | (BoundaryType::Text, BoundaryType::Text)
                 | (BoundaryType::Bytes, BoundaryType::Bytes)
+                | (BoundaryType::Dyn, BoundaryType::Dyn)
                 | (BoundaryType::Unit, BoundaryType::Unit) => {}
                 (BoundaryType::Opaque(x), BoundaryType::Opaque(y)) => {
                     if x != y {
@@ -1055,6 +1086,10 @@ impl BoundaryType {
                 (BoundaryType::Option(x), BoundaryType::Option(y))
                 | (BoundaryType::List(x), BoundaryType::List(y)) => {
                     walk.enter((x, y));
+                }
+                (BoundaryType::Result(okx, errx), BoundaryType::Result(oky, erry)) => {
+                    walk.enter((errx, erry));
+                    walk.enter((okx, oky));
                 }
                 (BoundaryType::Map(kx, vx), BoundaryType::Map(ky, vy)) => {
                     if kx != ky {
@@ -1236,6 +1271,11 @@ impl BoundaryType {
         BoundaryType::Option(Box::new(inner))
     }
 
+    /// Builds a result boundary type `(result ok err)`.
+    pub fn result(ok: BoundaryType, err: BoundaryType) -> Self {
+        BoundaryType::Result(Box::new(ok), Box::new(err))
+    }
+
     /// Builds a homogeneous list boundary type `(list elem)`.
     pub fn list(elem: BoundaryType) -> Self {
         BoundaryType::List(Box::new(elem))
@@ -1377,6 +1417,7 @@ impl BoundaryType {
                 | BoundaryType::Bool
                 | BoundaryType::Text
                 | BoundaryType::Bytes
+                | BoundaryType::Dyn
                 | BoundaryType::Unit => {}
                 BoundaryType::Opaque(name) => {
                     if lookup(name).is_none() {
@@ -1392,6 +1433,7 @@ impl BoundaryType {
                 BoundaryType::Option(inner)
                 | BoundaryType::List(inner)
                 | BoundaryType::Pipe(inner) => walk.enter(inner),
+                BoundaryType::Result(ok, err) => walk.enter_all([ok.as_ref(), err.as_ref()]),
                 BoundaryType::Tuple(items) => walk.enter_all(items.iter()),
                 BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
                     walk.enter_all(fields.values());
@@ -1411,6 +1453,7 @@ impl BoundaryType {
             | BoundaryType::Bool
             | BoundaryType::Text
             | BoundaryType::Bytes
+            | BoundaryType::Dyn
             | BoundaryType::Unit
             | BoundaryType::Opaque(_)
             | BoundaryType::Set(_) => false,
@@ -1434,6 +1477,7 @@ impl BoundaryType {
                 | BoundaryType::Bool
                 | BoundaryType::Text
                 | BoundaryType::Bytes
+                | BoundaryType::Dyn
                 | BoundaryType::Unit
                 | BoundaryType::Opaque(_)
                 | BoundaryType::Set(_) => {}
@@ -1441,6 +1485,7 @@ impl BoundaryType {
                 | BoundaryType::Option(inner)
                 | BoundaryType::List(inner)
                 | BoundaryType::Map(_, inner) => walk.enter(inner),
+                BoundaryType::Result(ok, err) => walk.enter_all([ok.as_ref(), err.as_ref()]),
                 BoundaryType::Tuple(items) => walk.enter_all(items.iter()),
                 BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
                     walk.enter_all(fields.values());
@@ -1462,6 +1507,7 @@ impl BoundaryType {
             | BoundaryType::Bool
             | BoundaryType::Text
             | BoundaryType::Bytes
+            | BoundaryType::Dyn
             | BoundaryType::Unit
             | BoundaryType::Opaque(_)
             | BoundaryType::Set(_) => false,
@@ -1485,6 +1531,7 @@ impl BoundaryType {
                 | BoundaryType::Bool
                 | BoundaryType::Text
                 | BoundaryType::Bytes
+                | BoundaryType::Dyn
                 | BoundaryType::Unit
                 | BoundaryType::Opaque(_)
                 | BoundaryType::Set(_) => {}
@@ -1492,6 +1539,7 @@ impl BoundaryType {
                 | BoundaryType::Option(inner)
                 | BoundaryType::List(inner)
                 | BoundaryType::Map(_, inner) => walk.enter(inner),
+                BoundaryType::Result(ok, err) => walk.enter_all([ok.as_ref(), err.as_ref()]),
                 BoundaryType::Tuple(items) => walk.enter_all(items.iter()),
                 BoundaryType::Record(fields) => walk.enter_all(fields.values()),
                 BoundaryType::OpenRecord(_) => return true,
@@ -1513,6 +1561,7 @@ impl BoundaryType {
             | (BoundaryType::Bool, Value::Bool(_))
             | (BoundaryType::Text, Value::Text(_))
             | (BoundaryType::Bytes, Value::Bytes(_))
+            | (BoundaryType::Dyn, Value::Dyn(_))
             | (BoundaryType::Unit, Value::Unit)
             | (BoundaryType::Option(_), Value::Option(None)) => true,
             (BoundaryType::Opaque(name), Value::Opaque(o)) => o.tag() == name.as_str(),
@@ -1523,6 +1572,7 @@ impl BoundaryType {
                 | BoundaryType::Bool
                 | BoundaryType::Text
                 | BoundaryType::Bytes
+                | BoundaryType::Dyn
                 | BoundaryType::Unit
                 | BoundaryType::Opaque(_),
                 _,
@@ -1546,6 +1596,7 @@ impl BoundaryType {
                 | (BoundaryType::Bool, Value::Bool(_))
                 | (BoundaryType::Text, Value::Text(_))
                 | (BoundaryType::Bytes, Value::Bytes(_))
+                | (BoundaryType::Dyn, Value::Dyn(_))
                 | (BoundaryType::Unit, Value::Unit)
                 | (BoundaryType::Option(_), Value::Option(None)) => {}
                 (BoundaryType::Opaque(name), Value::Opaque(o)) => {
@@ -1564,6 +1615,12 @@ impl BoundaryType {
                 }
                 (BoundaryType::Option(inner), Value::Option(Some(v))) => {
                     walk.enter((inner, v));
+                }
+                (BoundaryType::Result(ok, _), Value::Result(Ok(v))) => {
+                    walk.enter((ok, v));
+                }
+                (BoundaryType::Result(_, err), Value::Result(Err(v))) => {
+                    walk.enter((err, v));
                 }
                 (BoundaryType::List(elem), Value::List(list)) => {
                     walk.enter_all(list.as_slice().iter().map(|item| (elem.as_ref(), item)));
@@ -1636,6 +1693,7 @@ impl BoundaryType {
             BoundaryType::Bool => TypeId::BOOL,
             BoundaryType::Text => TypeId::TEXT,
             BoundaryType::Bytes => TypeId::BYTES,
+            BoundaryType::Dyn => TypeId::DYN,
             BoundaryType::Unit => TypeId::UNIT,
             BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                 let name_id = arena.intern_name(name.as_str());
@@ -1653,6 +1711,7 @@ impl BoundaryType {
     fn to_type_id_compound(&self, arena: &mut TypeArena) -> TypeId {
         enum Exit {
             Option,
+            Result,
             List,
             Tuple(usize),
             Map(KeyType),
@@ -1675,6 +1734,7 @@ impl BoundaryType {
                     BoundaryType::Bool => built.push(TypeId::BOOL),
                     BoundaryType::Text => built.push(TypeId::TEXT),
                     BoundaryType::Bytes => built.push(TypeId::BYTES),
+                    BoundaryType::Dyn => built.push(TypeId::DYN),
                     BoundaryType::Unit => built.push(TypeId::UNIT),
                     BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                         let name_id = arena.intern_name(name.as_str());
@@ -1687,6 +1747,10 @@ impl BoundaryType {
                     BoundaryType::Option(inner) => {
                         walk.exit(Exit::Option);
                         walk.enter(inner);
+                    }
+                    BoundaryType::Result(ok, err) => {
+                        walk.exit(Exit::Result);
+                        walk.enter_all([ok.as_ref(), err.as_ref()]);
                     }
                     BoundaryType::List(elem) => {
                         walk.exit(Exit::List);
@@ -1730,6 +1794,11 @@ impl BoundaryType {
                 Event::Exit(exit) => {
                     let ty = match exit {
                         Exit::Option => arena.intern_option(built.pop().expect("option inner")),
+                        Exit::Result => {
+                            let err = built.pop().expect("result err");
+                            let ok = built.pop().expect("result ok");
+                            arena.intern_result(ok, err)
+                        }
                         Exit::List => arena.intern_list(built.pop().expect("list elem")),
                         Exit::Tuple(len) => {
                             let start = built.len() - len;
@@ -1782,6 +1851,7 @@ impl BoundaryType {
             BoundaryType::Bool => TypeId::BOOL,
             BoundaryType::Text => TypeId::TEXT,
             BoundaryType::Bytes => TypeId::BYTES,
+            BoundaryType::Dyn => TypeId::DYN,
             BoundaryType::Unit => TypeId::UNIT,
             BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                 let name_id = infer.arena.intern_name(name.as_str());
@@ -1799,6 +1869,7 @@ impl BoundaryType {
     fn to_type_id_with_infer_compound(&self, infer: &mut crate::types::Infer) -> TypeId {
         enum Exit {
             Option,
+            Result,
             List,
             Tuple(usize),
             Map(KeyType),
@@ -1822,6 +1893,7 @@ impl BoundaryType {
                     BoundaryType::Bool => built.push(TypeId::BOOL),
                     BoundaryType::Text => built.push(TypeId::TEXT),
                     BoundaryType::Bytes => built.push(TypeId::BYTES),
+                    BoundaryType::Dyn => built.push(TypeId::DYN),
                     BoundaryType::Unit => built.push(TypeId::UNIT),
                     BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                         let name_id = infer.arena.intern_name(name.as_str());
@@ -1834,6 +1906,10 @@ impl BoundaryType {
                     BoundaryType::Option(inner) => {
                         walk.exit(Exit::Option);
                         walk.enter(inner);
+                    }
+                    BoundaryType::Result(ok, err) => {
+                        walk.exit(Exit::Result);
+                        walk.enter_all([ok.as_ref(), err.as_ref()]);
                     }
                     BoundaryType::List(elem) => {
                         walk.exit(Exit::List);
@@ -1887,6 +1963,11 @@ impl BoundaryType {
                         Exit::Option => infer
                             .arena
                             .intern_option(built.pop().expect("option inner")),
+                        Exit::Result => {
+                            let err = built.pop().expect("result err");
+                            let ok = built.pop().expect("result ok");
+                            infer.arena.intern_result(ok, err)
+                        }
                         Exit::List => infer.arena.intern_list(built.pop().expect("list elem")),
                         Exit::Tuple(len) => {
                             let start = built.len() - len;
@@ -1955,6 +2036,7 @@ impl BoundaryType {
             TypeNode::Bool => return Ok(BoundaryType::Bool),
             TypeNode::Text => return Ok(BoundaryType::Text),
             TypeNode::Bytes => return Ok(BoundaryType::Bytes),
+            TypeNode::Dyn => return Ok(BoundaryType::Dyn),
             TypeNode::Unit => return Ok(BoundaryType::Unit),
             TypeNode::Opaque(name) => {
                 let name_str = arena.name(name);
@@ -1978,6 +2060,7 @@ impl BoundaryType {
         enum Exit {
             ScriptOpaque(String),
             Option,
+            Result,
             List,
             Tuple(usize),
             Map(KeyType),
@@ -2009,6 +2092,7 @@ impl BoundaryType {
                         TypeNode::Bool => built.push(BoundaryType::Bool),
                         TypeNode::Text => built.push(BoundaryType::Text),
                         TypeNode::Bytes => built.push(BoundaryType::Bytes),
+                        TypeNode::Dyn => built.push(BoundaryType::Dyn),
                         TypeNode::Unit => built.push(BoundaryType::Unit),
                         TypeNode::Opaque(name) => {
                             let name_str = cur_arena.name(name);
@@ -2025,6 +2109,13 @@ impl BoundaryType {
                         TypeNode::Option(inner) => {
                             walk.exit(Exit::Option);
                             walk.enter((use_alias_arena, inner, cur_pos));
+                        }
+                        TypeNode::Result(ok, err) => {
+                            walk.exit(Exit::Result);
+                            walk.enter_all([
+                                (use_alias_arena, ok, cur_pos),
+                                (use_alias_arena, err, cur_pos),
+                            ]);
                         }
                         TypeNode::List(elem) => {
                             walk.exit(Exit::List);
@@ -2104,6 +2195,11 @@ impl BoundaryType {
                             BoundaryType::script_opaque(name, inner)
                         }
                         Exit::Option => BoundaryType::option(built.pop().expect("option inner")),
+                        Exit::Result => {
+                            let err = built.pop().expect("result err");
+                            let ok = built.pop().expect("result ok");
+                            BoundaryType::result(ok, err)
+                        }
                         Exit::List => BoundaryType::list(built.pop().expect("list elem")),
                         Exit::Tuple(len) => {
                             let start = built.len() - len;

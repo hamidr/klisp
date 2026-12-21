@@ -388,6 +388,7 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
                 BoundaryType::Bool => write_str(out, "bool"),
                 BoundaryType::Text => write_str(out, "text"),
                 BoundaryType::Bytes => write_str(out, "bytes"),
+                BoundaryType::Dyn => write_str(out, "dyn"),
                 BoundaryType::Unit => write_str(out, "unit"),
                 BoundaryType::Opaque(name) => {
                     out.push_str("[\"opaque\" ");
@@ -405,6 +406,13 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
                     out.push_str("[\"option\" ");
                     stack.push(Task::Lit("]"));
                     stack.push(Task::Type(inner));
+                }
+                BoundaryType::Result(ok, err) => {
+                    out.push_str("[\"result\" ");
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Type(err));
+                    stack.push(Task::Lit(" "));
+                    stack.push(Task::Type(ok));
                 }
                 BoundaryType::List(elem) => {
                     out.push_str("[\"list\" ");
@@ -525,6 +533,13 @@ fn write_cmd_type(out: &mut String, ty: &CommandType) {
                     out.push_str("[\"option\" ");
                     write_boundary_type(out, b);
                     out.push(']');
+                }
+                CommandType::Result(ok, err) => {
+                    out.push_str("[\"result\" ");
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Type(err));
+                    stack.push(Task::Lit(" "));
+                    stack.push(Task::Type(ok));
                 }
                 CommandType::List(elem) => {
                     out.push_str("[\"list\" ");
@@ -929,6 +944,16 @@ fn write_pat_rule(out: &mut String, rule: &PatRule) {
                 PatRuleNode::Nil => out.push_str("[\"nil\"]"),
                 PatRuleNode::Some(inner) => {
                     out.push_str("[\"some\" ");
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Node(*inner));
+                }
+                PatRuleNode::Ok(inner) => {
+                    out.push_str("[\"ok\" ");
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Node(*inner));
+                }
+                PatRuleNode::Err(inner) => {
+                    out.push_str("[\"err\" ");
                     stack.push(Task::Lit("]"));
                     stack.push(Task::Node(*inner));
                 }
@@ -2073,6 +2098,7 @@ fn decode_boundary(name: &str) -> Result<BoundaryType, ArtifactError> {
         "bool" => Ok(BoundaryType::Bool),
         "text" => Ok(BoundaryType::Text),
         "bytes" => Ok(BoundaryType::Bytes),
+        "dyn" => Ok(BoundaryType::Dyn),
         "unit" => Ok(BoundaryType::Unit),
         other => Err(ArtifactError::InvalidFormat(format!(
             "unknown boundary type `{other}`"
@@ -2088,6 +2114,7 @@ fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
         Enter(&'a Node<'a>),
         FinishScriptOpaque(String),
         FinishOption,
+        FinishResult,
         FinishList,
         FinishTuple(usize),
         FinishMap(KeyType),
@@ -2153,6 +2180,11 @@ fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
                         }
                         "option" if items.len() == 2 => {
                             stack.push(Task::FinishOption);
+                            stack.push(Task::Enter(&items[1]));
+                        }
+                        "result" if items.len() == 3 => {
+                            stack.push(Task::FinishResult);
+                            stack.push(Task::Enter(&items[2]));
                             stack.push(Task::Enter(&items[1]));
                         }
                         "list" if items.len() == 2 => {
@@ -2313,6 +2345,11 @@ fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
             Task::FinishOption => {
                 let (inner, flags) = results.pop().expect("option inner");
                 results.push((BoundaryType::option(inner), flags));
+            }
+            Task::FinishResult => {
+                let (err, err_flags) = results.pop().expect("result err");
+                let (ok, ok_flags) = results.pop().expect("result ok");
+                results.push((BoundaryType::result(ok, err), ok_flags | err_flags));
             }
             Task::FinishList => {
                 let (elem, flags) = results.pop().expect("list elem");
@@ -3165,6 +3202,7 @@ fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> 
 fn decode_cmd_type(root: &Node) -> Result<CommandType, ArtifactError> {
     enum Task<'a> {
         Enter(&'a Node<'a>),
+        FinishResult,
         FinishList,
         FinishMap(KeyType),
         FinishTuple(usize),
@@ -3197,6 +3235,11 @@ fn decode_cmd_type(root: &Node) -> Result<CommandType, ArtifactError> {
                     }
                     "option" if items.len() == 2 => {
                         results.push(CommandType::Option(decode_boundary_node(&items[1])?));
+                    }
+                    "result" if items.len() == 3 => {
+                        stack.push(Task::FinishResult);
+                        stack.push(Task::Enter(&items[2]));
+                        stack.push(Task::Enter(&items[1]));
                     }
                     "list" if items.len() == 2 => {
                         stack.push(Task::FinishList);
@@ -3283,6 +3326,11 @@ fn decode_cmd_type(root: &Node) -> Result<CommandType, ArtifactError> {
                         ));
                     }
                 }
+            }
+            Task::FinishResult => {
+                let err = results.pop().expect("result err");
+                let ok = results.pop().expect("result ok");
+                results.push(CommandType::result(ok, err));
             }
             Task::FinishList => {
                 let elem = results.pop().expect("list elem");
@@ -4155,6 +4203,8 @@ fn decode_pat_rule(root: &Node) -> Result<PatRule, ArtifactError> {
         Enter(&'a Node<'a>),
         FinishCons,
         FinishSome,
+        FinishOk,
+        FinishErr,
         FinishTuple(usize),
         FinishRecord(Vec<Arc<str>>),
         FinishVariant { enum_name: Arc<str>, tag: Arc<str> },
@@ -4259,6 +4309,14 @@ fn decode_pat_rule(root: &Node) -> Result<PatRule, ArtifactError> {
                     }
                     ("some", [_, inner]) => {
                         stack.push(Task::FinishSome);
+                        stack.push(Task::Enter(inner));
+                    }
+                    ("ok", [_, inner]) => {
+                        stack.push(Task::FinishOk);
+                        stack.push(Task::Enter(inner));
+                    }
+                    ("err", [_, inner]) => {
+                        stack.push(Task::FinishErr);
                         stack.push(Task::Enter(inner));
                     }
                     (
@@ -4381,6 +4439,18 @@ fn decode_pat_rule(root: &Node) -> Result<PatRule, ArtifactError> {
                 let inner = results.pop().expect("some inner");
                 let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
                 nodes.push(PatRuleNode::Some(inner));
+                results.push(id);
+            }
+            Task::FinishOk => {
+                let inner = results.pop().expect("ok inner");
+                let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                nodes.push(PatRuleNode::Ok(inner));
+                results.push(id);
+            }
+            Task::FinishErr => {
+                let inner = results.pop().expect("err inner");
+                let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                nodes.push(PatRuleNode::Err(inner));
                 results.push(id);
             }
             Task::FinishTuple(len) => {
@@ -4723,7 +4793,10 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
                 check_child(*h)?;
                 check_child(*t)?;
             }
-            PatRuleNode::Some(inner) | PatRuleNode::TypeCheck(_, inner) => {
+            PatRuleNode::Some(inner)
+            | PatRuleNode::Ok(inner)
+            | PatRuleNode::Err(inner)
+            | PatRuleNode::TypeCheck(_, inner) => {
                 check_child(*inner)?;
             }
             PatRuleNode::Tuple(rules) => {

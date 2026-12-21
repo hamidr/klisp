@@ -27,11 +27,12 @@ fn is_equatable_inner(arena: &TypeArena, root: TypeId, allow_open: bool) -> bool
             | TypeNode::Bool
             | TypeNode::Text
             | TypeNode::Bytes
+            | TypeNode::Dyn
             | TypeNode::Char
             | TypeNode::Unit
             | TypeNode::Opaque(_) => {}
             TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
-            TypeNode::Map(k, v) => {
+            TypeNode::Map(k, v) | TypeNode::Result(k, v) => {
                 stack.push(v);
                 stack.push(k);
             }
@@ -255,6 +256,7 @@ fn check_boundary_value_type_id(
                     | TypeNode::Bool
                     | TypeNode::Text
                     | TypeNode::Bytes
+                    | TypeNode::Dyn
                     | TypeNode::Unit => None,
                     TypeNode::Opaque(n) => {
                         let name = arena.name(n);
@@ -275,6 +277,11 @@ fn check_boundary_value_type_id(
                     ),
                     TypeNode::Option(inner) | TypeNode::List(inner) => {
                         stack.push(Frame::Enter(inner));
+                        None
+                    }
+                    TypeNode::Result(ok, err) => {
+                        stack.push(Frame::Enter(err));
+                        stack.push(Frame::Enter(ok));
                         None
                     }
                     TypeNode::Tuple { start, len } => {
@@ -402,6 +409,7 @@ pub(super) fn check_any_command_value_type_id(
                     | TypeNode::Bool
                     | TypeNode::Text
                     | TypeNode::Bytes
+                    | TypeNode::Dyn
                     | TypeNode::Char
                     | TypeNode::Unit
                     | TypeNode::Var(_) => None,
@@ -419,6 +427,11 @@ pub(super) fn check_any_command_value_type_id(
                     }
                     TypeNode::Option(inner) | TypeNode::List(inner) => {
                         stack.push(Frame::Enter(inner));
+                        None
+                    }
+                    TypeNode::Result(ok, err) => {
+                        stack.push(Frame::Enter(err));
+                        stack.push(Frame::Enter(ok));
                         None
                     }
                     TypeNode::Tuple { start, len } => {

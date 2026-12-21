@@ -28,6 +28,8 @@ pub(crate) enum Builtin {
     Cdr,
     Cons,
     Some,
+    Ok,
+    Err,
     IsNil,
     ToFloat,
     GetOr,
@@ -60,6 +62,9 @@ pub(crate) enum Builtin {
     BytesToList,
     BytesFromUtf8,
     BytesToUtf8,
+    DynKind,
+    DynGet,
+    DynAt,
     Fst,
     Snd,
     PipeFromList,
@@ -96,6 +101,8 @@ const TABLE: &[(&str, Builtin)] = &[
     ("cdr", Builtin::Cdr),
     ("cons", Builtin::Cons),
     ("some", Builtin::Some),
+    ("ok", Builtin::Ok),
+    ("err", Builtin::Err),
     ("is-nil", Builtin::IsNil),
     ("to-float", Builtin::ToFloat),
     ("get-or", Builtin::GetOr),
@@ -128,6 +135,9 @@ const TABLE: &[(&str, Builtin)] = &[
     ("bytes/to-list", Builtin::BytesToList),
     ("bytes/from-utf8", Builtin::BytesFromUtf8),
     ("bytes/to-utf8", Builtin::BytesToUtf8),
+    ("dyn/kind", Builtin::DynKind),
+    ("dyn/get", Builtin::DynGet),
+    ("dyn/at", Builtin::DynAt),
     ("fst", Builtin::Fst),
     ("snd", Builtin::Snd),
     ("pipe/from-list", Builtin::PipeFromList),
@@ -301,7 +311,13 @@ pub(crate) fn builtin_args_need_forcing(b: Builtin, args: &[Value]) -> bool {
 
 pub(crate) fn first_lazy_strict_arg(b: Builtin, args: &[Value]) -> Option<usize> {
     match b {
-        Builtin::Some | Builtin::PipeEmpty | Builtin::PipeOnce | Builtin::Eq | Builtin::Ne => None,
+        Builtin::Some
+        | Builtin::Ok
+        | Builtin::Err
+        | Builtin::PipeEmpty
+        | Builtin::PipeOnce
+        | Builtin::Eq
+        | Builtin::Ne => None,
         Builtin::Cons => args
             .get(1)
             .filter(|v| matches!(v, Value::Lazy(_)))
@@ -594,6 +610,14 @@ impl Machine<'_, '_> {
                 self.alloc_values(1)?;
                 Ok(Value::some(args[0].clone()))
             }
+            Builtin::Ok => {
+                self.alloc_values(1)?;
+                Ok(Value::ok(args[0].clone()))
+            }
+            Builtin::Err => {
+                self.alloc_values(1)?;
+                Ok(Value::err(args[0].clone()))
+            }
             Builtin::Assoc => self.assoc_map(args, pos),
             Builtin::Dissoc => self.dissoc_map(args, pos),
             Builtin::Merge => self.merge_maps(args, pos),
@@ -657,6 +681,44 @@ impl Machine<'_, '_> {
             Builtin::BytesToList => self.bytes_to_list(&args, pos),
             Builtin::BytesFromUtf8 => self.bytes_from_utf8(&args, pos),
             Builtin::BytesToUtf8 => self.bytes_to_utf8(&args, pos),
+            Builtin::DynKind => match args.as_slice() {
+                [Value::Dyn(d)] => Ok(Value::text(d.kind_name())),
+                _ => body_error("argument is not dyn", pos),
+            },
+            Builtin::DynGet => match args.as_slice() {
+                [Value::Dyn(d), Value::Text(k)] => match d.as_ref() {
+                    crate::dyn_val::DynVal::Object(map) => match map.get(k.as_ref()) {
+                        Some(v) => {
+                            let bytes = std::mem::size_of::<Value>()
+                                .saturating_add(std::mem::size_of::<crate::dyn_val::DynVal>())
+                                .saturating_add(v.heap_bytes());
+                            self.alloc(bytes)?;
+                            Ok(Value::some(Value::dyn_val(v.clone())))
+                        }
+                        None => Ok(Value::nil()),
+                    },
+                    _ => Ok(Value::nil()),
+                },
+                _ => body_error("arguments are not dyn and text", pos),
+            },
+            Builtin::DynAt => match args.as_slice() {
+                [Value::Dyn(d), Value::Int(i)] => match d.as_ref() {
+                    crate::dyn_val::DynVal::Array(items) => {
+                        match usize::try_from(*i).ok().and_then(|idx| items.get(idx)) {
+                            Some(v) => {
+                                let bytes = std::mem::size_of::<Value>()
+                                    .saturating_add(std::mem::size_of::<crate::dyn_val::DynVal>())
+                                    .saturating_add(v.heap_bytes());
+                                self.alloc(bytes)?;
+                                Ok(Value::some(Value::dyn_val(v.clone())))
+                            }
+                            None => Ok(Value::nil()),
+                        }
+                    }
+                    _ => Ok(Value::nil()),
+                },
+                _ => body_error("arguments are not dyn and int", pos),
+            },
             Builtin::PipeFromList => match args.as_slice() {
                 [Value::List(l)] => {
                     self.alloc_values(1)?;

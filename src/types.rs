@@ -247,6 +247,7 @@ pub(crate) enum Type {
     Char,
     Unit,
     Bytes,
+    Dyn,
     Opaque(String),
     List(Box<Type>),
     Map(Box<Type>, Box<Type>),
@@ -254,6 +255,7 @@ pub(crate) enum Type {
     Tuple(Vec<Type>),
     Record(BTreeMap<Arc<str>, Type>, Option<u32>),
     Option(Box<Type>),
+    Result(Box<Type>, Box<Type>),
     Enum(Arc<str>, BTreeMap<Arc<str>, Option<Type>>),
     Pipe(Box<Type>, Box<EffectRow>),
     Fn(Vec<Type>, Box<Type>, Option<Box<EffectRow>>),
@@ -346,6 +348,7 @@ fn format_owned_tasks(initial: OwnedFmtTask<'_>) -> String {
                 Type::Char => bufs.last_mut().expect("buf").push_str("char"),
                 Type::Unit => bufs.last_mut().expect("buf").push_str("unit"),
                 Type::Bytes => bufs.last_mut().expect("buf").push_str("bytes"),
+                Type::Dyn => bufs.last_mut().expect("buf").push_str("dyn"),
                 Type::Opaque(name) => bufs.last_mut().expect("buf").push_str(name),
                 Type::List(t) => {
                     stack.push(OwnedFmtTask::Str(")"));
@@ -358,6 +361,13 @@ fn format_owned_tasks(initial: OwnedFmtTask<'_>) -> String {
                     stack.push(OwnedFmtTask::Str(" "));
                     stack.push(OwnedFmtTask::Type(k));
                     stack.push(OwnedFmtTask::Str("(map "));
+                }
+                Type::Result(ok, err) => {
+                    stack.push(OwnedFmtTask::Str(")"));
+                    stack.push(OwnedFmtTask::Type(err));
+                    stack.push(OwnedFmtTask::Str(" "));
+                    stack.push(OwnedFmtTask::Type(ok));
+                    stack.push(OwnedFmtTask::Str("(result "));
                 }
                 Type::Set(t) => {
                     stack.push(OwnedFmtTask::Str(")"));
@@ -502,6 +512,7 @@ impl TypeId {
     pub(crate) const CHAR: TypeId = TypeId(4);
     pub(crate) const UNIT: TypeId = TypeId(5);
     pub(crate) const BYTES: TypeId = TypeId(6);
+    pub(crate) const DYN: TypeId = TypeId(7);
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -523,12 +534,14 @@ pub(crate) enum TypeNode {
     Char,
     Unit,
     Bytes,
+    Dyn,
     Opaque(NameId),
     Var(u32),
     Skolem(u32, NameId),
     List(TypeId),
     Set(TypeId),
     Option(TypeId),
+    Result(TypeId, TypeId),
     Map(TypeId, TypeId),
     Tuple {
         start: u32,
@@ -744,6 +757,7 @@ impl TypeArena {
             TypeNode::Char,
             TypeNode::Unit,
             TypeNode::Bytes,
+            TypeNode::Dyn,
         ]);
         TypeArena {
             nodes,
@@ -1003,12 +1017,14 @@ impl TypeArena {
             TypeNode::Char => 4,
             TypeNode::Unit => 5,
             TypeNode::Bytes => 6,
+            TypeNode::Dyn => 7,
             TypeNode::Opaque(name) => fx_mix(9, u64::from(name.0)),
             TypeNode::Var(v) => fx_mix(10, u64::from(v)),
             TypeNode::Skolem(id, name) => fx_mix(fx_mix(11, u64::from(id)), u64::from(name.0)),
             TypeNode::List(e) => fx_mix(12, u64::from(e.0)),
             TypeNode::Set(e) => fx_mix(13, u64::from(e.0)),
             TypeNode::Option(e) => fx_mix(14, u64::from(e.0)),
+            TypeNode::Result(ok, err) => fx_mix(fx_mix(21, u64::from(ok.0)), u64::from(err.0)),
             TypeNode::Map(k, v) => fx_mix(fx_mix(15, u64::from(k.0)), u64::from(v.0)),
             TypeNode::Tuple { start, len } => {
                 let mut h = fx_mix(16, u64::from(len));
@@ -1111,6 +1127,10 @@ impl TypeArena {
 
     pub(crate) fn intern_option(&mut self, elem: TypeId) -> TypeId {
         self.intern_fixed(TypeNode::Option(elem))
+    }
+
+    pub(crate) fn intern_result(&mut self, ok: TypeId, err: TypeId) -> TypeId {
+        self.intern_fixed(TypeNode::Result(ok, err))
     }
 
     pub(crate) fn intern_map(&mut self, k: TypeId, v: TypeId) -> TypeId {
@@ -1319,7 +1339,8 @@ impl TypeArena {
                 (TypeNode::List(a), TypeNode::List(b))
                 | (TypeNode::Set(a), TypeNode::Set(b))
                 | (TypeNode::Option(a), TypeNode::Option(b)) => stack.push((a, b)),
-                (TypeNode::Map(k1, v1), TypeNode::Map(k2, v2)) => {
+                (TypeNode::Map(k1, v1), TypeNode::Map(k2, v2))
+                | (TypeNode::Result(k1, v1), TypeNode::Result(k2, v2)) => {
                     stack.push((v1, v2));
                     stack.push((k1, k2));
                 }
@@ -1454,18 +1475,20 @@ impl TypeArena {
                 TypeNode::Char => 4,
                 TypeNode::Unit => 5,
                 TypeNode::Bytes => 6,
-                TypeNode::Opaque(_) => 7,
-                TypeNode::Var(_) => 8,
-                TypeNode::Skolem(_, _) => 9,
-                TypeNode::List(_) => 10,
-                TypeNode::Set(_) => 11,
-                TypeNode::Option(_) => 12,
-                TypeNode::Map(_, _) => 13,
-                TypeNode::Tuple { .. } => 14,
-                TypeNode::Record { .. } => 15,
-                TypeNode::Enum { .. } => 16,
-                TypeNode::Pipe(_, _) => 17,
-                TypeNode::Fn { .. } => 18,
+                TypeNode::Dyn => 7,
+                TypeNode::Opaque(_) => 8,
+                TypeNode::Var(_) => 9,
+                TypeNode::Skolem(_, _) => 10,
+                TypeNode::List(_) => 11,
+                TypeNode::Set(_) => 12,
+                TypeNode::Option(_) => 13,
+                TypeNode::Result(_, _) => 14,
+                TypeNode::Map(_, _) => 15,
+                TypeNode::Tuple { .. } => 16,
+                TypeNode::Record { .. } => 17,
+                TypeNode::Enum { .. } => 18,
+                TypeNode::Pipe(_, _) => 19,
+                TypeNode::Fn { .. } => 20,
             }
         }
 
@@ -1493,7 +1516,9 @@ impl TypeArena {
                 | (TypeNode::Bool, TypeNode::Bool)
                 | (TypeNode::Text, TypeNode::Text)
                 | (TypeNode::Char, TypeNode::Char)
-                | (TypeNode::Unit, TypeNode::Unit) => {}
+                | (TypeNode::Unit, TypeNode::Unit)
+                | (TypeNode::Bytes, TypeNode::Bytes)
+                | (TypeNode::Dyn, TypeNode::Dyn) => {}
                 (TypeNode::Opaque(n1), TypeNode::Opaque(n2)) => {
                     let o = self.name(n1).cmp(self.name(n2));
                     if o != Ordering::Equal {
@@ -1517,7 +1542,8 @@ impl TypeArena {
                 | (TypeNode::Option(e1), TypeNode::Option(e2)) => {
                     stack.push((e1, e2));
                 }
-                (TypeNode::Map(k1, v1), TypeNode::Map(k2, v2)) => {
+                (TypeNode::Map(k1, v1), TypeNode::Map(k2, v2))
+                | (TypeNode::Result(k1, v1), TypeNode::Result(k2, v2)) => {
                     stack.push((v1, v2));
                     stack.push((k1, k2));
                 }
@@ -1679,6 +1705,7 @@ impl TypeArena {
             BuildList,
             BuildSet,
             BuildOption,
+            BuildResult,
             BuildMap,
             BuildTuple(usize),
             BuildRecord {
@@ -1709,6 +1736,7 @@ impl TypeArena {
                     Type::Char => results.push(TypeId::CHAR),
                     Type::Unit => results.push(TypeId::UNIT),
                     Type::Bytes => results.push(TypeId::BYTES),
+                    Type::Dyn => results.push(TypeId::DYN),
                     Type::Opaque(name) => {
                         let nid = self.intern_name(name);
                         results.push(self.intern_opaque(nid));
@@ -1729,6 +1757,11 @@ impl TypeArena {
                     Type::Option(e) => {
                         stack.push(Frame::BuildOption);
                         stack.push(Frame::Enter(e));
+                    }
+                    Type::Result(ok, err) => {
+                        stack.push(Frame::BuildResult);
+                        stack.push(Frame::Enter(err));
+                        stack.push(Frame::Enter(ok));
                     }
                     Type::Map(k, v) => {
                         stack.push(Frame::BuildMap);
@@ -1807,6 +1840,11 @@ impl TypeArena {
                 Frame::BuildOption => {
                     let e = results.pop().expect("option elem");
                     results.push(self.intern_option(e));
+                }
+                Frame::BuildResult => {
+                    let err = results.pop().expect("result err");
+                    let ok = results.pop().expect("result ok");
+                    results.push(self.intern_result(ok, err));
                 }
                 Frame::BuildMap => {
                     let v = results.pop().expect("map val");
@@ -1897,6 +1935,7 @@ impl TypeArena {
             BuildList,
             BuildSet,
             BuildOption,
+            BuildResult,
             BuildMap,
             BuildTuple(usize),
             BuildRecord {
@@ -1927,6 +1966,7 @@ impl TypeArena {
                     TypeNode::Char => results.push(Type::Char),
                     TypeNode::Unit => results.push(Type::Unit),
                     TypeNode::Bytes => results.push(Type::Bytes),
+                    TypeNode::Dyn => results.push(Type::Dyn),
                     TypeNode::Opaque(name) => {
                         results.push(Type::Opaque(self.name(name).to_string()));
                     }
@@ -1945,6 +1985,11 @@ impl TypeArena {
                     TypeNode::Option(e) => {
                         stack.push(Frame::BuildOption);
                         stack.push(Frame::Enter(e));
+                    }
+                    TypeNode::Result(ok, err) => {
+                        stack.push(Frame::BuildResult);
+                        stack.push(Frame::Enter(err));
+                        stack.push(Frame::Enter(ok));
                     }
                     TypeNode::Map(k, v) => {
                         stack.push(Frame::BuildMap);
@@ -2029,6 +2074,11 @@ impl TypeArena {
                 Frame::BuildOption => {
                     let e = results.pop().expect("option elem");
                     results.push(Type::Option(Box::new(e)));
+                }
+                Frame::BuildResult => {
+                    let err = results.pop().expect("result err");
+                    let ok = results.pop().expect("result ok");
+                    results.push(Type::Result(Box::new(ok), Box::new(err)));
                 }
                 Frame::BuildMap => {
                     let v = results.pop().expect("map val");
@@ -2220,6 +2270,10 @@ impl TypeArena {
                         bufs.last_mut().expect("buf").push_str("bytes");
                         total_len += 5;
                     }
+                    TypeNode::Dyn => {
+                        bufs.last_mut().expect("buf").push_str("dyn");
+                        total_len += 3;
+                    }
                     TypeNode::Opaque(name) => {
                         let s = self.name(name);
                         bufs.last_mut().expect("buf").push_str(s);
@@ -2275,6 +2329,13 @@ impl TypeArena {
                         stack.push(ArenaFmtTask::Str(")"));
                         stack.push(ArenaFmtTask::Type(t));
                         stack.push(ArenaFmtTask::Str("(option "));
+                    }
+                    TypeNode::Result(ok, err) => {
+                        stack.push(ArenaFmtTask::Str(")"));
+                        stack.push(ArenaFmtTask::Type(err));
+                        stack.push(ArenaFmtTask::Str(" "));
+                        stack.push(ArenaFmtTask::Type(ok));
+                        stack.push(ArenaFmtTask::Str("(result "));
                     }
                     TypeNode::Enum { name, .. } => {
                         let s = self.name(name);
@@ -2361,7 +2422,7 @@ impl TypeArena {
                         stack.push(fe.ty);
                     }
                 }
-                TypeNode::Map(k, v) => {
+                TypeNode::Map(k, v) | TypeNode::Result(k, v) => {
                     stack.push(k);
                     stack.push(v);
                 }
@@ -2400,7 +2461,8 @@ impl TypeArena {
                 | TypeNode::Text
                 | TypeNode::Char
                 | TypeNode::Unit
-                | TypeNode::Bytes => {}
+                | TypeNode::Bytes
+                | TypeNode::Dyn => {}
             }
         }
     }
@@ -2427,7 +2489,7 @@ impl TypeArena {
                         out.insert(t);
                     }
                 }
-                TypeNode::Map(k, v) => {
+                TypeNode::Map(k, v) | TypeNode::Result(k, v) => {
                     stack.push(k);
                     stack.push(v);
                 }
@@ -2468,7 +2530,8 @@ impl TypeArena {
                 | TypeNode::Text
                 | TypeNode::Char
                 | TypeNode::Unit
-                | TypeNode::Bytes => {}
+                | TypeNode::Bytes
+                | TypeNode::Dyn => {}
             }
         }
     }
@@ -2493,7 +2556,7 @@ impl TypeArena {
                         stack.push(fe.ty);
                     }
                 }
-                TypeNode::Map(k, v) => {
+                TypeNode::Map(k, v) | TypeNode::Result(k, v) => {
                     stack.push(k);
                     stack.push(v);
                 }
@@ -2530,6 +2593,7 @@ impl TypeArena {
                 | TypeNode::Char
                 | TypeNode::Unit
                 | TypeNode::Bytes
+                | TypeNode::Dyn
                 | TypeNode::Opaque(_) => {}
             }
         }
@@ -2548,7 +2612,7 @@ impl TypeArena {
             match self.node(id) {
                 TypeNode::Pipe(..) => return true,
                 TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
-                TypeNode::Map(k, v) => {
+                TypeNode::Map(k, v) | TypeNode::Result(k, v) => {
                     stack.push(k);
                     stack.push(v);
                 }
@@ -2585,7 +2649,8 @@ impl TypeArena {
                 | TypeNode::Text
                 | TypeNode::Char
                 | TypeNode::Unit
-                | TypeNode::Bytes => {}
+                | TypeNode::Bytes
+                | TypeNode::Dyn => {}
             }
         }
         false
@@ -2607,6 +2672,7 @@ impl TypeArena {
             BuildList(TypeId),
             BuildSet(TypeId),
             BuildOption(TypeId),
+            BuildResult(TypeId),
             BuildMap(TypeId),
             BuildTuple {
                 orig: TypeId,
@@ -2653,6 +2719,7 @@ impl TypeArena {
                         | TypeNode::Char
                         | TypeNode::Unit
                         | TypeNode::Bytes
+                        | TypeNode::Dyn
                         | TypeNode::Opaque(_) => results.push(id),
                         TypeNode::Skolem(..) => results.push(id),
                         TypeNode::Var(v) => {
@@ -2678,6 +2745,11 @@ impl TypeArena {
                         TypeNode::Option(e) => {
                             stack.push(Frame::BuildOption(id));
                             stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Result(ok, err) => {
+                            stack.push(Frame::BuildResult(id));
+                            stack.push(Frame::Enter(err));
+                            stack.push(Frame::Enter(ok));
                         }
                         TypeNode::Map(k, v) => {
                             stack.push(Frame::BuildMap(id));
@@ -2806,6 +2878,15 @@ impl TypeArena {
                     }
                     results.push(out);
                 }
+                Frame::BuildResult(orig) => {
+                    let err = results.pop().expect("result err");
+                    let ok = results.pop().expect("result ok");
+                    let out = self.intern_result(ok, err);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
                 Frame::BuildTuple { orig, len } => {
                     let start = results.len() - len;
                     let elems: Vec<TypeId> = results.drain(start..).collect();
@@ -2923,6 +3004,7 @@ impl TypeArena {
                         | TypeNode::Char
                         | TypeNode::Unit
                         | TypeNode::Bytes
+                        | TypeNode::Dyn
                         | TypeNode::Opaque(_)
                         | TypeNode::Var(_) => {
                             memo[id.0 as usize] = 1;
@@ -2942,7 +3024,7 @@ impl TypeArena {
                             stack.push(Frame::Finish { id, children: 1 });
                             stack.push(Frame::Enter(e));
                         }
-                        TypeNode::Map(k, v) => {
+                        TypeNode::Map(k, v) | TypeNode::Result(k, v) => {
                             stack.push(Frame::Finish { id, children: 2 });
                             stack.push(Frame::Enter(v));
                             stack.push(Frame::Enter(k));
@@ -3138,7 +3220,7 @@ pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
                     stack.push(&fe.ty);
                 }
             }
-            Type::Map(k, v) => {
+            Type::Map(k, v) | Type::Result(k, v) => {
                 stack.push(k);
                 stack.push(v);
             }
@@ -3178,7 +3260,8 @@ pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
             | Type::Text
             | Type::Char
             | Type::Unit
-            | Type::Bytes => {}
+            | Type::Bytes
+            | Type::Dyn => {}
         }
     }
 }
@@ -3198,7 +3281,7 @@ pub(crate) fn free_effect_vars(t: &Type, out: &mut BTreeSet<u32>) {
                     out.insert(id);
                 }
             }
-            Type::Map(k, v) => {
+            Type::Map(k, v) | Type::Result(k, v) => {
                 stack.push(k);
                 stack.push(v);
             }
@@ -3239,7 +3322,8 @@ pub(crate) fn free_effect_vars(t: &Type, out: &mut BTreeSet<u32>) {
             | Type::Text
             | Type::Char
             | Type::Unit
-            | Type::Bytes => {}
+            | Type::Bytes
+            | Type::Dyn => {}
         }
     }
 }
@@ -3255,6 +3339,7 @@ pub(crate) fn substitute_vars_and_effects(
         BuildList,
         BuildSet,
         BuildOption,
+        BuildResult,
         BuildMap,
         BuildTuple(usize),
         BuildRecord {
@@ -3287,6 +3372,7 @@ pub(crate) fn substitute_vars_and_effects(
                 Type::Char => results.push(Type::Char),
                 Type::Unit => results.push(Type::Unit),
                 Type::Bytes => results.push(Type::Bytes),
+                Type::Dyn => results.push(Type::Dyn),
                 Type::Opaque(name) => results.push(Type::Opaque(name.clone())),
                 Type::List(e) => {
                     stack.push(Frame::BuildList);
@@ -3299,6 +3385,11 @@ pub(crate) fn substitute_vars_and_effects(
                 Type::Option(e) => {
                     stack.push(Frame::BuildOption);
                     stack.push(Frame::Enter(e));
+                }
+                Type::Result(ok, err) => {
+                    stack.push(Frame::BuildResult);
+                    stack.push(Frame::Enter(err));
+                    stack.push(Frame::Enter(ok));
                 }
                 Type::Map(k, v) => {
                     stack.push(Frame::BuildMap);
@@ -3376,6 +3467,11 @@ pub(crate) fn substitute_vars_and_effects(
             Frame::BuildOption => {
                 let e = results.pop().expect("option elem");
                 results.push(Type::Option(Box::new(e)));
+            }
+            Frame::BuildResult => {
+                let err = results.pop().expect("result err");
+                let ok = results.pop().expect("result ok");
+                results.push(Type::Result(Box::new(ok), Box::new(err)));
             }
             Frame::BuildMap => {
                 let v = results.pop().expect("map val");
@@ -3904,7 +4000,7 @@ impl Infer {
                         }
                         stack.push(ResolveSrc::Owned(e));
                     }
-                    Type::Map(k, v) => {
+                    Type::Map(k, v) | Type::Result(k, v) => {
                         stack.push(ResolveSrc::Owned(k));
                         stack.push(ResolveSrc::Owned(v));
                     }
@@ -3950,6 +4046,7 @@ impl Infer {
                     | Type::Char
                     | Type::Unit
                     | Type::Bytes
+                    | Type::Dyn
                     | Type::Opaque(_) => {}
                 },
                 ResolveSrc::Arena(id) => {
@@ -3968,7 +4065,7 @@ impl Infer {
                             }
                             stack.push(ResolveSrc::Arena(e));
                         }
-                        TypeNode::Map(k, v) => {
+                        TypeNode::Map(k, v) | TypeNode::Result(k, v) => {
                             stack.push(ResolveSrc::Arena(k));
                             stack.push(ResolveSrc::Arena(v));
                         }
@@ -4018,6 +4115,7 @@ impl Infer {
                         | TypeNode::Char
                         | TypeNode::Unit
                         | TypeNode::Bytes
+                        | TypeNode::Dyn
                         | TypeNode::Opaque(_) => {}
                     }
                 }
@@ -4053,7 +4151,7 @@ impl Infer {
                     }
                     stack.push(e);
                 }
-                TypeNode::Map(k, v) => {
+                TypeNode::Map(k, v) | TypeNode::Result(k, v) => {
                     stack.push(k);
                     stack.push(v);
                 }
@@ -4103,6 +4201,7 @@ impl Infer {
                 | TypeNode::Char
                 | TypeNode::Unit
                 | TypeNode::Bytes
+                | TypeNode::Dyn
                 | TypeNode::Opaque(_) => {}
             }
         }
@@ -4147,7 +4246,7 @@ impl Infer {
                     }
                     stack.push(e);
                 }
-                TypeNode::Map(k, v) => {
+                TypeNode::Map(k, v) | TypeNode::Result(k, v) => {
                     stack.push(k);
                     stack.push(v);
                 }
@@ -4195,6 +4294,7 @@ impl Infer {
                 | TypeNode::Char
                 | TypeNode::Unit
                 | TypeNode::Bytes
+                | TypeNode::Dyn
                 | TypeNode::Opaque(_) => {}
             }
         }
@@ -4213,6 +4313,7 @@ impl Infer {
         enum Work {
             EnterType(TypeId),
             ExitOption,
+            ExitResult,
             ExitList,
             ExitSet,
             ExitMap,
@@ -4257,10 +4358,16 @@ impl Infer {
                         | TypeNode::Char
                         | TypeNode::Unit
                         | TypeNode::Bytes
+                        | TypeNode::Dyn
                         | TypeNode::Opaque(_) => ty_vals.push(cur),
                         TypeNode::Option(e) => {
                             stack.push(Work::ExitOption);
                             stack.push(Work::EnterType(e));
+                        }
+                        TypeNode::Result(ok, err) => {
+                            stack.push(Work::ExitResult);
+                            stack.push(Work::EnterType(err));
+                            stack.push(Work::EnterType(ok));
                         }
                         TypeNode::List(e) => {
                             stack.push(Work::ExitList);
@@ -4350,6 +4457,11 @@ impl Infer {
                     let v = ty_vals.pop().expect("thaw map v");
                     let k = ty_vals.pop().expect("thaw map k");
                     ty_vals.push(self.arena.intern_map(k, v));
+                }
+                Work::ExitResult => {
+                    let err = ty_vals.pop().expect("thaw result err");
+                    let ok = ty_vals.pop().expect("thaw result ok");
+                    ty_vals.push(self.arena.intern_result(ok, err));
                 }
                 Work::ExitTuple(n) => {
                     let start = ty_vals.len() - n;
@@ -4490,6 +4602,7 @@ impl Infer {
             BuildList,
             BuildSet,
             BuildOption,
+            BuildResult,
             BuildMap,
             BuildTuple(usize),
             BuildRecord {
@@ -4528,6 +4641,7 @@ impl Infer {
                     Type::Char => results.push(Type::Char),
                     Type::Unit => results.push(Type::Unit),
                     Type::Bytes => results.push(Type::Bytes),
+                    Type::Dyn => results.push(Type::Dyn),
                     Type::Opaque(name) => results.push(Type::Opaque(name.clone())),
                     Type::List(e) => {
                         stack.push(Frame::BuildList);
@@ -4540,6 +4654,11 @@ impl Infer {
                     Type::Option(e) => {
                         stack.push(Frame::BuildOption);
                         stack.push(Frame::Enter(ResolveSrc::Owned(e)));
+                    }
+                    Type::Result(ok, err) => {
+                        stack.push(Frame::BuildResult);
+                        stack.push(Frame::Enter(ResolveSrc::Owned(err)));
+                        stack.push(Frame::Enter(ResolveSrc::Owned(ok)));
                     }
                     Type::Map(k, v) => {
                         stack.push(Frame::BuildMap);
@@ -4647,6 +4766,7 @@ impl Infer {
                         TypeNode::Char => results.push(Type::Char),
                         TypeNode::Unit => results.push(Type::Unit),
                         TypeNode::Bytes => results.push(Type::Bytes),
+                        TypeNode::Dyn => results.push(Type::Dyn),
                         TypeNode::Opaque(name) => {
                             results.push(Type::Opaque(self.arena.name(name).to_string()));
                         }
@@ -4665,6 +4785,11 @@ impl Infer {
                         TypeNode::Option(e) => {
                             stack.push(Frame::BuildOption);
                             stack.push(Frame::Enter(ResolveSrc::Arena(e)));
+                        }
+                        TypeNode::Result(ok, err) => {
+                            stack.push(Frame::BuildResult);
+                            stack.push(Frame::Enter(ResolveSrc::Arena(err)));
+                            stack.push(Frame::Enter(ResolveSrc::Arena(ok)));
                         }
                         TypeNode::Map(k, v) => {
                             stack.push(Frame::BuildMap);
@@ -4779,6 +4904,11 @@ impl Infer {
                     let e = results.pop().expect("option elem");
                     results.push(Type::Option(Box::new(e)));
                 }
+                Frame::BuildResult => {
+                    let err = results.pop().expect("result err");
+                    let ok = results.pop().expect("result ok");
+                    results.push(Type::Result(Box::new(ok), Box::new(err)));
+                }
                 Frame::BuildMap => {
                     let v = results.pop().expect("map val");
                     let k = results.pop().expect("map key");
@@ -4856,6 +4986,7 @@ impl Infer {
             BuildList(TypeId),
             BuildSet(TypeId),
             BuildOption(TypeId),
+            BuildResult(TypeId),
             BuildMap(TypeId),
             BuildTuple {
                 orig: TypeId,
@@ -4903,6 +5034,7 @@ impl Infer {
                         | TypeNode::Char
                         | TypeNode::Unit
                         | TypeNode::Bytes
+                        | TypeNode::Dyn
                         | TypeNode::Opaque(_)
                         | TypeNode::Var(_) => results.push(cur),
                         TypeNode::Skolem(..) => results.push(cur),
@@ -4917,6 +5049,11 @@ impl Infer {
                         TypeNode::Option(e) => {
                             stack.push(Frame::BuildOption(cur));
                             stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Result(ok, err) => {
+                            stack.push(Frame::BuildResult(cur));
+                            stack.push(Frame::Enter(err));
+                            stack.push(Frame::Enter(ok));
                         }
                         TypeNode::Map(k, v) => {
                             stack.push(Frame::BuildMap(cur));
@@ -5054,6 +5191,15 @@ impl Infer {
                     let v = results.pop().expect("map val");
                     let k = results.pop().expect("map key");
                     let out = self.arena.intern_map(k, v);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildResult(orig) => {
+                    let err = results.pop().expect("result err");
+                    let ok = results.pop().expect("result ok");
+                    let out = self.arena.intern_result(ok, err);
                     if (orig.0 as usize) < memo.len() {
                         memo[orig.0 as usize] = out.0;
                     }
@@ -5355,7 +5501,7 @@ impl Infer {
                         stack.push(fe.ty);
                     }
                 }
-                TypeNode::Map(k, v) => {
+                TypeNode::Map(k, v) | TypeNode::Result(k, v) => {
                     stack.push(k);
                     stack.push(v);
                 }
@@ -5536,7 +5682,8 @@ impl Infer {
                             }
                             work.push(UnifyWork::Pair(x, y));
                         }
-                        (TypeNode::Map(k1, v1), TypeNode::Map(k2, v2)) => {
+                        (TypeNode::Map(k1, v1), TypeNode::Map(k2, v2))
+                        | (TypeNode::Result(k1, v1), TypeNode::Result(k2, v2)) => {
                             work.push(UnifyWork::Pair(v1, v2));
                             work.push(UnifyWork::Pair(k1, k2));
                         }

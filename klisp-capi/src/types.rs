@@ -227,6 +227,7 @@ fn kind_of(node: &TypeNode) -> klisp_type_kind {
         TypeNode::Opaque(_) => KLISP_TYPE_KIND_OPAQUE,
         TypeNode::ScriptOpaque { .. } => KLISP_TYPE_KIND_SCRIPT_OPAQUE,
         TypeNode::Bytes => KLISP_TYPE_KIND_BYTES,
+        TypeNode::Dyn | TypeNode::Result(_, _) => KLISP_TYPE_KIND_UNKNOWN,
     }
 }
 

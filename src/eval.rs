@@ -3868,6 +3868,26 @@ fn match_step<'a>(
             walk.enter(MatchTask::Check(*inner, scrut));
             Ok(MatchOutcome::Matched)
         }
+        (PatRuleNode::Ok(inner), Value::Result(Ok(_))) => {
+            let next = match &scrut {
+                MatchValue::Borrowed(Value::Result(Ok(x))) => MatchValue::Borrowed(x),
+                MatchValue::Owned(Value::Result(Ok(x))) => MatchValue::Owned((**x).clone()),
+                _ => unreachable!(),
+            };
+            walk.enter(MatchTask::Check(*inner, next));
+            Ok(MatchOutcome::Matched)
+        }
+        (PatRuleNode::Ok(_), _) => Ok(MatchOutcome::Failed),
+        (PatRuleNode::Err(inner), Value::Result(Err(_))) => {
+            let next = match &scrut {
+                MatchValue::Borrowed(Value::Result(Err(x))) => MatchValue::Borrowed(x),
+                MatchValue::Owned(Value::Result(Err(x))) => MatchValue::Owned((**x).clone()),
+                _ => unreachable!(),
+            };
+            walk.enter(MatchTask::Check(*inner, next));
+            Ok(MatchOutcome::Matched)
+        }
+        (PatRuleNode::Err(_), _) => Ok(MatchOutcome::Failed),
         (PatRuleNode::EmptyList, Value::List(l)) => Ok(if l.is_empty() {
             MatchOutcome::Matched
         } else {

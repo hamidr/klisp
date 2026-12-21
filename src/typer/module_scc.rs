@@ -169,6 +169,7 @@ fn eval_sig_tasks(
                 HintNode::Char => ty_vals.push(TypeId::CHAR),
                 HintNode::Unit => ty_vals.push(TypeId::UNIT),
                 HintNode::Bytes => ty_vals.push(TypeId::BYTES),
+                HintNode::Dyn => ty_vals.push(TypeId::DYN),
                 HintNode::Var(name) => {
                     let ty = mode.resolve_var(ir, infer, name);
                     ty_vals.push(ty);
@@ -214,7 +215,7 @@ fn eval_sig_tasks(
                     tasks.push(SigTask::ExitType(id));
                     tasks.push(SigTask::EnterType(inner));
                 }
-                HintNode::Map(k, v) => {
+                HintNode::Map(k, v) | HintNode::Result(k, v) => {
                     tasks.push(SigTask::ExitType(id));
                     tasks.push(SigTask::EnterType(v));
                     tasks.push(SigTask::EnterType(k));
@@ -249,6 +250,11 @@ fn eval_sig_tasks(
                 HintNode::Option(_) => {
                     let inner = ty_vals.pop().expect("sig opt");
                     ty_vals.push(infer.arena.intern_option(inner));
+                }
+                HintNode::Result(_, _) => {
+                    let err = ty_vals.pop().expect("sig result err");
+                    let ok = ty_vals.pop().expect("sig result ok");
+                    ty_vals.push(infer.arena.intern_result(ok, err));
                 }
                 HintNode::List(_) => {
                     let inner = ty_vals.pop().expect("sig list");

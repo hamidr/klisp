@@ -12,6 +12,7 @@ use std::fmt;
 
 enum DisplayFrame<'a> {
     Close(&'static str),
+    SpaceThen(&'a CommandType),
     Tuple {
         items: std::slice::Iter<'a, CommandType>,
     },
@@ -33,6 +34,10 @@ impl fmt::Display for CommandType {
             };
             match frame {
                 DisplayFrame::Close(s) => f.write_str(s)?,
+                DisplayFrame::SpaceThen(next) => {
+                    f.write_str(" ")?;
+                    display_node(next, f, &mut walk)?;
+                }
                 DisplayFrame::Tuple { mut items } => {
                     let Some(item) = items.next() else {
                         f.write_str(")")?;
@@ -81,6 +86,12 @@ fn display_node<'a>(
         match node {
             CommandType::Scalar(b) => return write!(f, "{b}"),
             CommandType::Option(b) => return write!(f, "(option {b})"),
+            CommandType::Result(ok, err) => {
+                f.write_str("(result ")?;
+                walk.enter(DisplayFrame::Close(")"));
+                walk.enter(DisplayFrame::SpaceThen(err));
+                node = ok;
+            }
             CommandType::Opaque(name) => return f.write_str(name),
             CommandType::Any => return f.write_str("any"),
             CommandType::List(inner) => {
@@ -240,6 +251,9 @@ impl<'a> DebugNode<'a> {
             DebugNode::Cmd(cmd) => match cmd {
                 CommandType::Scalar(b) => tuple1("Scalar", DebugNode::Boundary(b)),
                 CommandType::Option(b) => tuple1("Option", DebugNode::Boundary(b)),
+                CommandType::Result(ok, err) => {
+                    tuple2("Result", DebugNode::Cmd(ok), DebugNode::Cmd(err))
+                }
                 CommandType::List(inner) => tuple1("List", DebugNode::Cmd(inner)),
                 CommandType::Map(k, v) => tuple2("Map", DebugNode::Key(k), DebugNode::Cmd(v)),
                 CommandType::Tuple(items) => tuple1("Tuple", DebugNode::List(items)),

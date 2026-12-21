@@ -279,6 +279,7 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
         Bool,
         Text,
         Bytes,
+        Dyn,
         Unit,
         Opaque(String),
         ScriptOpaque {
@@ -286,6 +287,7 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
             inner: Box<Mirror>,
         },
         Option(Box<Mirror>),
+        Result(Box<Mirror>, Box<Mirror>),
         List(Box<Mirror>),
         Tuple(Vec<Mirror>),
         Map(KeyType, Box<Mirror>),
@@ -306,6 +308,7 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
             BoundaryType::Bool => Mirror::Bool,
             BoundaryType::Text => Mirror::Text,
             BoundaryType::Bytes => Mirror::Bytes,
+            BoundaryType::Dyn => Mirror::Dyn,
             BoundaryType::Unit => Mirror::Unit,
             BoundaryType::Opaque(name) => Mirror::Opaque(name.clone()),
             BoundaryType::ScriptOpaque { name, inner } => Mirror::ScriptOpaque {
@@ -313,6 +316,9 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
                 inner: Box::new(to_mirror(inner)),
             },
             BoundaryType::Option(inner) => Mirror::Option(Box::new(to_mirror(inner))),
+            BoundaryType::Result(ok, err) => {
+                Mirror::Result(Box::new(to_mirror(ok)), Box::new(to_mirror(err)))
+            }
             BoundaryType::List(inner) => Mirror::List(Box::new(to_mirror(inner))),
             BoundaryType::Tuple(items) => Mirror::Tuple(items.iter().map(to_mirror).collect()),
             BoundaryType::Map(k, v) => Mirror::Map(k.clone(), Box::new(to_mirror(v))),

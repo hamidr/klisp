@@ -230,6 +230,7 @@ fn given_command_type_of_every_variant_when_debug_and_pretty_debug_formatted_the
     enum Mirror {
         Scalar(BoundaryType),
         Option(BoundaryType),
+        Result(Box<Mirror>, Box<Mirror>),
         List(Box<Mirror>),
         Map(KeyType, Box<Mirror>),
         Tuple(Vec<Mirror>),
@@ -243,6 +244,9 @@ fn given_command_type_of_every_variant_when_debug_and_pretty_debug_formatted_the
         match ct {
             CommandType::Scalar(b) => Mirror::Scalar(b.clone()),
             CommandType::Option(b) => Mirror::Option(b.clone()),
+            CommandType::Result(ok, err) => {
+                Mirror::Result(Box::new(to_mirror(ok)), Box::new(to_mirror(err)))
+            }
             CommandType::List(inner) => Mirror::List(Box::new(to_mirror(inner))),
             CommandType::Map(k, v) => Mirror::Map(k.clone(), Box::new(to_mirror(v))),
             CommandType::Tuple(items) => Mirror::Tuple(items.iter().map(to_mirror).collect()),

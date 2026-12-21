@@ -4073,7 +4073,10 @@ impl Checker<'_, '_, '_> {
                             stack.push(PatFrame::Enter(tail));
                             stack.push(PatFrame::Enter(head));
                         }
-                        PatNode::Some(inner) | PatNode::As(_, _, inner) => {
+                        PatNode::Some(inner)
+                        | PatNode::Ok(inner)
+                        | PatNode::Err(inner)
+                        | PatNode::As(_, _, inner) => {
                             stack.push(PatFrame::Exit(id));
                             stack.push(PatFrame::Enter(inner));
                         }
@@ -4155,6 +4158,16 @@ impl Checker<'_, '_, '_> {
                     PatNode::Some(_) => {
                         let it = vals.pop().expect("some inner");
                         vals.push(self.infer.arena.intern_option(it));
+                    }
+                    PatNode::Ok(_) => {
+                        let ok_ty = vals.pop().expect("ok inner");
+                        let err_ty = self.infer.fresh_id();
+                        vals.push(self.infer.arena.intern_result(ok_ty, err_ty));
+                    }
+                    PatNode::Err(_) => {
+                        let err_ty = vals.pop().expect("err inner");
+                        let ok_ty = self.infer.fresh_id();
+                        vals.push(self.infer.arena.intern_result(ok_ty, err_ty));
                     }
                     PatNode::As(name, origin, _) => {
                         let it = vals.pop().expect("as inner");
@@ -4403,6 +4416,16 @@ impl Checker<'_, '_, '_> {
                 let oa = self.infer.arena.intern_option(a);
                 self.infer.arena.intern_fn(&[a], oa, EffectRowId::PURE)
             }
+            Builtin::Ok => {
+                let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let res = self.infer.arena.intern_result(a, b);
+                self.infer.arena.intern_fn(&[a], res, EffectRowId::PURE)
+            }
+            Builtin::Err => {
+                let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let res = self.infer.arena.intern_result(a, b);
+                self.infer.arena.intern_fn(&[b], res, EffectRowId::PURE)
+            }
             Builtin::IsNil => {
                 let a = self.infer.fresh_id();
                 let oa = self.infer.arena.intern_option(a);
@@ -4595,6 +4618,23 @@ impl Checker<'_, '_, '_> {
                 self.infer
                     .arena
                     .intern_fn(&[TypeId::BYTES], ot, EffectRowId::PURE)
+            }
+            Builtin::DynKind => {
+                self.infer
+                    .arena
+                    .intern_fn(&[TypeId::DYN], TypeId::TEXT, EffectRowId::PURE)
+            }
+            Builtin::DynGet => {
+                let od = self.infer.arena.intern_option(TypeId::DYN);
+                self.infer
+                    .arena
+                    .intern_fn(&[TypeId::DYN, TypeId::TEXT], od, EffectRowId::PURE)
+            }
+            Builtin::DynAt => {
+                let od = self.infer.arena.intern_option(TypeId::DYN);
+                self.infer
+                    .arena
+                    .intern_fn(&[TypeId::DYN, TypeId::INT], od, EffectRowId::PURE)
             }
             Builtin::Fst => {
                 let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());

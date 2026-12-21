@@ -44,6 +44,8 @@ enum Ctor {
     Cons,
     Nil,
     Some,
+    Ok,
+    Err,
     Tuple(usize),
     Record(Vec<Arc<str>>),
     Variant { tag: Arc<str>, has_payload: bool },
@@ -58,7 +60,7 @@ impl Ctor {
             | Ctor::Char(_)
             | Ctor::EmptyList
             | Ctor::Nil => 0,
-            Ctor::Some => 1,
+            Ctor::Some | Ctor::Ok | Ctor::Err => 1,
             Ctor::Cons => 2,
             Ctor::Tuple(n) => *n,
             Ctor::Record(keys) => keys.len(),
@@ -76,7 +78,10 @@ pub(super) fn pat_contains_variant_ir(ir: &IrArena, root: PatId) -> bool {
                 stack.push(t);
                 stack.push(h);
             }
-            PatNode::Some(inner) | PatNode::As(_, _, inner) => stack.push(inner),
+            PatNode::Some(inner)
+            | PatNode::Ok(inner)
+            | PatNode::Err(inner)
+            | PatNode::As(_, _, inner) => stack.push(inner),
             PatNode::Tuple { start, len } | PatNode::Or { start, len } => {
                 for &p in ir.pat_slice(start, len) {
                     stack.push(p);
@@ -128,6 +133,8 @@ fn ctor_of(ir: &IrArena, arena: &TypeArena, pv: PatView, record_keys: &[Arc<str>
             PatNode::Cons(..) => Some(Ctor::Cons),
             PatNode::Nil => Some(Ctor::Nil),
             PatNode::Some(_) => Some(Ctor::Some),
+            PatNode::Ok(_) => Some(Ctor::Ok),
+            PatNode::Err(_) => Some(Ctor::Err),
             PatNode::Tuple { len, .. } => Some(Ctor::Tuple(len as usize)),
             PatNode::Record { .. } => Some(Ctor::Record(record_keys.to_vec())),
             PatNode::Variant { tag, payload, .. } => Some(Ctor::Variant {
@@ -149,6 +156,7 @@ fn complete_ctors(
     match arena.node(ty) {
         TypeNode::Bool => Some(vec![Ctor::Bool(true), Ctor::Bool(false)]),
         TypeNode::Option(_) => Some(vec![Ctor::Nil, Ctor::Some]),
+        TypeNode::Result(_, _) => Some(vec![Ctor::Ok, Ctor::Err]),
         TypeNode::List(_) => Some(vec![Ctor::EmptyList, Ctor::Cons]),
         TypeNode::Tuple { len, .. } => Some(vec![Ctor::Tuple(len as usize)]),
         TypeNode::Record { .. } => Some(vec![Ctor::Record(record_keys.to_vec())]),
@@ -189,6 +197,14 @@ fn ctor_sub_tys(
         },
         Ctor::Some => match arena.node(col_ty) {
             TypeNode::Option(inner) => vec![inner],
+            _ => vec![TypeId::UNIT],
+        },
+        Ctor::Ok => match arena.node(col_ty) {
+            TypeNode::Result(ok, _) => vec![ok],
+            _ => vec![TypeId::UNIT],
+        },
+        Ctor::Err => match arena.node(col_ty) {
+            TypeNode::Result(_, err) => vec![err],
             _ => vec![TypeId::UNIT],
         },
         Ctor::Tuple(n) => match arena.node(col_ty) {
@@ -273,7 +289,9 @@ fn specialize_row(
                 Some(out)
             }
             (PatNode::Nil, Ctor::Nil) => Some(tail.to_vec()),
-            (PatNode::Some(inner), Ctor::Some) => {
+            (PatNode::Some(inner), Ctor::Some)
+            | (PatNode::Ok(inner), Ctor::Ok)
+            | (PatNode::Err(inner), Ctor::Err) => {
                 let mut out = Vec::with_capacity(1 + tail.len());
                 out.push(PatView::Pat(inner));
                 out.extend_from_slice(tail);
@@ -605,6 +623,8 @@ fn single_pat_needs_type_check_ir(ir: &IrArena, pat: PatId) -> bool {
         PatNode::Var(_, _)
             | PatNode::Nil
             | PatNode::Some(_)
+            | PatNode::Ok(_)
+            | PatNode::Err(_)
             | PatNode::EmptyList
             | PatNode::Cons(_, _)
             | PatNode::Tuple { .. }
@@ -627,7 +647,7 @@ pub(super) fn pat_binds_vars_ir(ir: &IrArena, root: PatId) -> bool {
     while let Some(id) = stack.pop() {
         match ir.pat(id) {
             PatNode::Var(_, _) | PatNode::As(_, _, _) => return true,
-            PatNode::Some(inner) => stack.push(inner),
+            PatNode::Some(inner) | PatNode::Ok(inner) | PatNode::Err(inner) => stack.push(inner),
             PatNode::Cons(h, t) => {
                 stack.push(t);
                 stack.push(h);
@@ -667,6 +687,10 @@ pub(super) fn type_matches_fail_shape_id(
             (TypeNode::Var(_), _) => {}
             (TypeNode::Option(a), TypeNode::Option(b)) | (TypeNode::List(a), TypeNode::List(b)) => {
                 stack.push((a, b));
+            }
+            (TypeNode::Result(ok1, err1), TypeNode::Result(ok2, err2)) => {
+                stack.push((err1, err2));
+                stack.push((ok1, ok2));
             }
             (TypeNode::Tuple { start: s1, len: l1 }, TypeNode::Tuple { start: s2, len: l2 }) => {
                 if l1 != l2 {
