@@ -87,6 +87,57 @@ unsafe fn free_partial_results(out_results: &mut [*mut klisp_value], produced: u
     }
 }
 
+unsafe fn with_arg_slice<R>(
+    args: *const *const klisp_value,
+    len: usize,
+    run: impl FnOnce(&[Value]) -> R,
+) -> Result<R, klisp_error> {
+    if len == 0 {
+        let _ = unsafe { slice_arg(args, 0, "args") }?;
+        return Ok(run(&[]));
+    }
+    if len <= 4 {
+        let handles = unsafe { slice_arg(args, len, "args") }?;
+        for (index, &handle) in handles.iter().enumerate() {
+            if handle.is_null() {
+                return Err(klisp_error::invalid_argument(format!(
+                    "args[{index}] is null"
+                )));
+            }
+        }
+        return Ok(match handles {
+            [a] => run(slice::from_ref(unsafe { (&**a).value() })),
+            [a, b] => {
+                let buf = [
+                    unsafe { (&**a).value().clone() },
+                    unsafe { (&**b).value().clone() },
+                ];
+                run(&buf)
+            }
+            [a, b, c] => {
+                let buf = [
+                    unsafe { (&**a).value().clone() },
+                    unsafe { (&**b).value().clone() },
+                    unsafe { (&**c).value().clone() },
+                ];
+                run(&buf)
+            }
+            [a, b, c, d] => {
+                let buf = [
+                    unsafe { (&**a).value().clone() },
+                    unsafe { (&**b).value().clone() },
+                    unsafe { (&**c).value().clone() },
+                    unsafe { (&**d).value().clone() },
+                ];
+                run(&buf)
+            }
+            _ => unreachable!(),
+        });
+    }
+    let owned = unsafe { values_arg(args, len, "args") }?;
+    Ok(run(&owned))
+}
+
 unsafe fn apply_limits<R>(
     limits: *const klisp_limits,
     run: impl FnOnce(&klisp::Limits<'_>) -> R,
@@ -146,8 +197,9 @@ pub unsafe extern "C" fn klisp_compiled_fn_call(
             write_if_present(out_fuel_used, 0);
             fill(out_result, ptr::null_mut(), || {
                 let function = handle_arg(function, "function")?.function();
-                let args = values_arg(args, len, "args")?;
-                let outcome = apply_limits(limits, |l| function.call(&args, l));
+                let outcome = with_arg_slice(args, len, |arg_slice| {
+                    apply_limits(limits, |l| function.call(arg_slice, l))
+                })?;
                 write_if_present(out_fuel_used, outcome.fuel_used);
                 Ok(klisp_value::into_raw(outcome.result?))
             })

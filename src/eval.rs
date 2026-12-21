@@ -1311,7 +1311,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         if fuel_exhausted {
             return Err(Stop::Fuel);
         }
-        if (self.limits.cancel)() {
+        if self.has_cancel && (self.limits.cancel)() {
             return Err(Stop::Cancelled);
         }
         let val = match res {
