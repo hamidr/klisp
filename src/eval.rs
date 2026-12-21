@@ -596,8 +596,6 @@ pub(crate) enum VmStep {
         pending: PendingIo,
         frames: Vec<CallFrame>,
         stack: Vec<Value>,
-        #[allow(dead_code)]
-        pos: Pos,
     },
 }
 
@@ -1203,7 +1201,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                     },
                     frames: Vec::new(),
                     stack: Vec::new(),
-                    pos,
                 })
             }
             Value::Func(Func(Callable::PipeSource(ref name))) => {
@@ -1710,14 +1707,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                 pending,
                 frames: suspended_frames,
                 stack: suspended_stack,
-                pos,
             }) => {
                 self.depth = base_depth;
                 Ok(VmStep::Suspend {
                     pending,
                     frames: suspended_frames,
                     stack: suspended_stack,
-                    pos,
                 })
             }
             Err(stop) => {
@@ -2051,7 +2046,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                     },
                     frames: std::mem::take(frames),
                     stack: std::mem::take(stack),
-                    pos,
                 }))
             }
             other => {
@@ -2093,7 +2087,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                 pending: PendingIo::Pipe(terminal),
                 frames: std::mem::take(frames),
                 stack: std::mem::take(stack),
-                pos,
             }));
         }
         if let Some(res) = self.push_call(
@@ -3047,7 +3040,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                     pending: PendingIo::Command { name, args },
                     frames: std::mem::take(frames),
                     stack: std::mem::take(stack),
-                    pos,
                 }))
             }
             _ => unreachable!("PendingInlineCall only holds Builtin or Command"),
@@ -4214,7 +4206,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                                             pending: PendingIo::Command { name, args },
                                             frames: std::mem::take(frames),
                                             stack: std::mem::take(stack),
-                                            pos,
                                         }));
                                     }
                                     _ => {}
@@ -4853,7 +4844,6 @@ mod record_vm_tests {
             pending,
             frames,
             stack,
-            ..
         } = step
         else {
             panic!("expected VmStep::Suspend");

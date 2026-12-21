@@ -1637,7 +1637,6 @@ fn drive_vm_steps(
                 pending,
                 frames,
                 stack,
-                ..
             } => {
                 if cmd_index >= max_steps {
                     m.release_suspended_frames(&frames);

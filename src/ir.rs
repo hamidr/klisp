@@ -1175,10 +1175,10 @@ pub(crate) enum ResolvedAlias {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AliasMeta {
-    #[allow(dead_code)]
+    #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
     pub(crate) resolved: ResolvedAlias,
     pub(crate) has_open: bool,
-    #[allow(dead_code)]
+    #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
     pub(crate) first_forbidden: Option<&'static str>,
     #[cfg_attr(not(feature = "modules"), allow(dead_code))]
     pub(crate) is_concrete_boundary: bool,
@@ -1190,8 +1190,6 @@ pub(crate) struct AliasMeta {
 #[derive(Clone, Default)]
 pub(crate) struct ResolvedTypes {
     pub(crate) aliases: BTreeMap<StrId, AliasMeta>,
-    #[allow(dead_code)]
-    pub(crate) enum_types: BTreeMap<EnumId, TypeId>,
     pub(crate) script_opaque_inners: BTreeMap<StrId, TypeId>,
 }
 
@@ -1208,7 +1206,7 @@ impl ResolvedTypes {
         self.aliases.get(&name).is_some_and(|m| m.has_open)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn alias_closed_type(&self, name: StrId) -> Option<TypeId> {
         match self.aliases.get(&name)?.resolved {
             ResolvedAlias::Closed(id) => Some(id),
@@ -1337,7 +1335,6 @@ pub(crate) fn resolve_type_defs_on_arena(
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Result<ResolvedTypes, Diagnostic> {
     let mut states: BTreeMap<StrId, VisitState> = BTreeMap::new();
-    let mut enum_types: BTreeMap<EnumId, TypeId> = BTreeMap::new();
     let mut script_opaque_inners: BTreeMap<StrId, TypeId> = BTreeMap::new();
     let mut frames: Vec<DefResolveFrame> = Vec::new();
     let mut vals: Vec<HintEval> = Vec::new();
@@ -1658,7 +1655,6 @@ pub(crate) fn resolve_type_defs_on_arena(
                     });
                     let enum_name_id = arena.intern_arc_name(ir.str_arc(name));
                     let ty = arena.intern_enum_sorted(enum_name_id, &arena_variants);
-                    enum_types.insert(enum_id, ty);
                     let meta = AliasMeta {
                         resolved: ResolvedAlias::Closed(ty),
                         has_open: false,
@@ -2061,7 +2057,6 @@ pub(crate) fn resolve_type_defs_on_arena(
     }
     Ok(ResolvedTypes {
         aliases,
-        enum_types,
         script_opaque_inners,
     })
 }
