@@ -300,6 +300,7 @@ fn reference_eq(a: &Value, b: &Value) -> bool {
         (Value::Char(a), Value::Char(b)) => a == b,
         (Value::Text(a), Value::Text(b)) => a == b,
         (Value::Opaque(a), Value::Opaque(b)) => a == b,
+        (Value::Dyn(a), Value::Dyn(b)) => a == b,
         (Value::Unit, Value::Unit) => true,
         (Value::List(a), Value::List(b)) => all(a.as_slice(), b.as_slice()),
         (Value::Tuple(a), Value::Tuple(b)) => all(a, b),
@@ -319,6 +320,8 @@ fn reference_eq(a: &Value, b: &Value) -> bool {
         (Value::Set(a), Value::Set(b)) => a == b,
         (Value::Option(None), Value::Option(None)) => true,
         (Value::Option(Some(a)), Value::Option(Some(b))) => reference_eq(a, b),
+        (Value::Result(Ok(a)), Value::Result(Ok(b)))
+        | (Value::Result(Err(a)), Value::Result(Err(b))) => reference_eq(a, b),
         (Value::Variant(a), Value::Variant(b)) => {
             a.enum_name == b.enum_name
                 && a.tag == b.tag

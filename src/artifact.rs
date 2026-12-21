@@ -3448,6 +3448,14 @@ impl<'a> ValueWriter<'a> for ConstText {
                 }
                 ("]", true)
             }
+            Value::Result(Ok(_)) => {
+                out.push_str("[\"ok\" ");
+                ("]", false)
+            }
+            Value::Result(Err(_)) => {
+                out.push_str("[\"err\" ");
+                ("]", false)
+            }
             scalar => {
                 write_const_scalar(out, scalar);
                 return None;
@@ -3558,6 +3566,11 @@ fn write_const_scalar(out: &mut String, v: &Value) {
         }
         Value::Unit => out.push_str("[\"unit\"]"),
         Value::Option(None) => out.push_str("[\"nil\"]"),
+        Value::Dyn(d) => {
+            out.push_str("[\"dyn\" ");
+            write_str(out, &d.to_json());
+            out.push(']');
+        }
         _ => unreachable!("non-ground value in LoadConst"),
     }
 }
@@ -3630,6 +3643,28 @@ impl<'a, 'e> ValueReader<'a, 'e> for ConstText {
             ) => Value::Text(Arc::from(decode_esc(s)?)),
             ("unit", [_]) => Value::Unit,
             ("nil", [_]) => Value::nil(),
+            (
+                "dyn",
+                [_, Node {
+                    kind: NodeKind::Str(s),
+                    ..
+                }],
+            ) => {
+                let json = decode_esc(s)?;
+                let dyn_val = crate::dyn_val::DynVal::from_json(&json)
+                    .map_err(|e| ArtifactError::InvalidFormat(e.to_string()))?;
+                Value::dyn_val(dyn_val)
+            }
+            ("ok", [_, inner]) => {
+                walk.exit(Build::Ok);
+                walk.enter(Read::Node(inner));
+                return Ok(None);
+            }
+            ("err", [_, inner]) => {
+                walk.exit(Build::Err);
+                walk.enter(Read::Node(inner));
+                return Ok(None);
+            }
             (
                 "list" | "tuple" | "set" | "map" | "record",
                 [_, Node {
@@ -4723,12 +4758,14 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
 
 #[derive(Clone, Copy)]
 struct SnapshotDecoder<'t> {
+    source_limits: SourceLimits,
     max_pipe_operators: usize,
     thunks: &'t [LazyVal],
 }
 
 #[derive(Clone, Copy)]
 struct CachedSnapshotDecoder<'p, 't> {
+    source_limits: SourceLimits,
     max_pipe_operators: usize,
     decoded_pipes: &'p HashMap<usize, Arc<PipeVal>>,
     thunks: &'t [LazyVal],
@@ -4774,6 +4811,7 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
         .map(|_| LazyVal(Arc::new(Mutex::new(LazyState::Evaluated(Value::Unit)))))
         .collect();
     let decoder = SnapshotDecoder {
+        source_limits: limits,
         max_pipe_operators: limits.max_pipe_operators,
         thunks: &thunks,
     };
@@ -5479,6 +5517,7 @@ impl SnapshotDecoder<'_> {
             }
             if expanded {
                 let sub_decoder = CachedSnapshotDecoder {
+                    source_limits: self.source_limits,
                     max_pipe_operators: self.max_pipe_operators,
                     decoded_pipes: &decoded,
                     thunks: self.thunks,
@@ -5499,6 +5538,7 @@ impl SnapshotDecoder<'_> {
             }
         }
         let root_decoder = CachedSnapshotDecoder {
+            source_limits: self.source_limits,
             max_pipe_operators: self.max_pipe_operators,
             decoded_pipes: &decoded,
             thunks: self.thunks,
@@ -5900,6 +5940,10 @@ impl<'a, 'e> EdnDialect<'a, 'e> for SnapshotDecoder<'_> {
             _ => None,
         }
     }
+
+    fn source_limits(&self) -> SourceLimits {
+        self.source_limits
+    }
 }
 
 impl<'a, 'e> ValueReader<'a, 'e> for CachedSnapshotDecoder<'_, '_> {
@@ -5961,6 +6005,10 @@ impl<'a, 'e> EdnDialect<'a, 'e> for CachedSnapshotDecoder<'_, '_> {
             })),
             _ => None,
         }
+    }
+
+    fn source_limits(&self) -> SourceLimits {
+        self.source_limits
     }
 }
 

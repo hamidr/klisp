@@ -53,7 +53,7 @@ pub(crate) fn value_from_text(text: &str, limits: SourceLimits) -> Result<Value,
             "empty value text".to_string(),
         ));
     };
-    decode_value(root).map_err(ValueTextError::InvalidFormat)
+    decode_value_with(root, limits).map_err(ValueTextError::InvalidFormat)
 }
 
 /// A container a text walk is inside, resumed after each child: the
@@ -182,6 +182,13 @@ pub(crate) fn open_value_text<'a>(out: &mut String, v: &'a Value) -> Option<Leve
             write_opaque(out, opaque);
             return None;
         }
+        Value::Dyn(dyn_val) => {
+            out.push('#');
+            out.push_str(DYN_VALUE_TAG);
+            out.push(' ');
+            write_str(out, &dyn_val.to_json());
+            return None;
+        }
         Value::Set(s) => {
             out.push_str("#{");
             for (i, k) in s.iter().enumerate() {
@@ -195,6 +202,14 @@ pub(crate) fn open_value_text<'a>(out: &mut String, v: &'a Value) -> Option<Leve
         }
         Value::Option(Some(_)) => {
             out.push_str("(some ");
+            (")", false)
+        }
+        Value::Result(Ok(_)) => {
+            out.push_str("(ok ");
+            (")", false)
+        }
+        Value::Result(Err(_)) => {
+            out.push_str("(err ");
             (")", false)
         }
         Value::Variant(variant) => {
@@ -257,6 +272,8 @@ pub(crate) enum Build {
     Map(usize),
     Record(Vec<Arc<str>>),
     Some,
+    Ok,
+    Err,
     Variant {
         enum_name: String,
         tag: String,
@@ -336,9 +353,18 @@ pub(crate) trait EdnDialect<'a, 'e>: ValueReader<'a, 'e> {
         args: &'a [Node<'e>],
         walk: &mut DecodeWalk<'a, 'e>,
     ) -> Option<Result<Option<Value>, Self::Error>>;
+
+    /// Source limits applied when decoding embedded `#klisp/dyn` JSON payloads.
+    fn source_limits(&self) -> SourceLimits {
+        SourceLimits::default()
+    }
 }
 
-impl<'a, 'e> ValueReader<'a, 'e> for ValueText {
+struct ValueTextReader {
+    limits: SourceLimits,
+}
+
+impl<'a, 'e> ValueReader<'a, 'e> for ValueTextReader {
     type Error = String;
 
     fn invalid(&self, message: String) -> String {
@@ -354,9 +380,9 @@ impl<'a, 'e> ValueReader<'a, 'e> for ValueText {
     }
 }
 
-impl<'a, 'e> EdnDialect<'a, 'e> for ValueText {
+impl<'a, 'e> EdnDialect<'a, 'e> for ValueTextReader {
     const UNSUPPORTED_LIST: &'static str =
-        "list value must be (some <value>), (tuple <v1> <v2> ...), (hmap [k v ...]), or (variant <enum> <tag> [payload])";
+        "list value must be (some <value>), (ok <value>), (err <value>), (tuple <v1> <v2> ...), (hmap [k v ...]), or (variant <enum> <tag> [payload])";
     const UNSUPPORTED_VALUE: &'static str = "unsupported value form";
 
     fn head_form(
@@ -367,11 +393,21 @@ impl<'a, 'e> EdnDialect<'a, 'e> for ValueText {
     ) -> Option<Result<Option<Value>, String>> {
         None
     }
+
+    fn source_limits(&self) -> SourceLimits {
+        self.limits
+    }
 }
 
 /// Reads a value from its parsed value text form.
+#[cfg(test)]
 pub(crate) fn decode_value(node: &Node) -> Result<Value, String> {
-    decode_with(node, &ValueText)
+    decode_value_with(node, SourceLimits::default())
+}
+
+/// Reads a value from its parsed value text form under `limits`.
+pub(crate) fn decode_value_with(node: &Node, limits: SourceLimits) -> Result<Value, String> {
+    decode_with(node, &ValueTextReader { limits })
 }
 
 /// Reads `node` in `dialect`'s EDN value form when it has no children, or
@@ -425,6 +461,9 @@ pub(crate) fn read_edn_level<'a, 'e, D: EdnDialect<'a, 'e>>(
         NodeKind::Tagged(tag, _, inner) if *tag == BYTES_VALUE_TAG => {
             decode_bytes(inner).map_err(invalid)?
         }
+        NodeKind::Tagged(tag, _, inner) if *tag == DYN_VALUE_TAG => {
+            decode_dyn(inner, dialect.source_limits()).map_err(|e| dialect.invalid(e))?
+        }
         _ => return Err(invalid(D::UNSUPPORTED_VALUE)),
     };
     Ok(Some(value))
@@ -439,6 +478,14 @@ fn schedule_list_form<'a, 'e>(
     match children {
         [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {
             walk.exit(Build::Some);
+            walk.enter(Read::Node(inner));
+        }
+        [head, inner] if matches!(head.kind, NodeKind::Symbol("ok")) => {
+            walk.exit(Build::Ok);
+            walk.enter(Read::Node(inner));
+        }
+        [head, inner] if matches!(head.kind, NodeKind::Symbol("err")) => {
+            walk.exit(Build::Err);
             walk.enter(Read::Node(inner));
         }
         [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
@@ -548,6 +595,8 @@ impl Build {
                 Value::Record(Arc::new(record))
             }
             Build::Some => Value::Option(built.pop().map(Arc::new)),
+            Build::Ok => Value::ok(built.pop().unwrap_or_else(Value::nil)),
+            Build::Err => Value::err(built.pop().unwrap_or_else(Value::nil)),
             Build::Variant {
                 enum_name,
                 tag,
@@ -806,6 +855,7 @@ pub(crate) fn decode_opaque(inner: &Node<'_>) -> Result<Value, &'static str> {
 }
 
 pub(crate) const BYTES_VALUE_TAG: &str = "klisp/bytes";
+pub(crate) const DYN_VALUE_TAG: &str = "klisp/dyn";
 
 pub(crate) fn decode_bytes(inner: &Node<'_>) -> Result<Value, &'static str> {
     let NodeKind::Str(raw_b64) = &inner.kind else {
@@ -814,6 +864,16 @@ pub(crate) fn decode_bytes(inner: &Node<'_>) -> Result<Value, &'static str> {
     let b64 = unescape_str(raw_b64)?;
     let bytes = decode_base64(&b64)?;
     Ok(Value::bytes(bytes))
+}
+
+pub(crate) fn decode_dyn(inner: &Node<'_>, limits: SourceLimits) -> Result<Value, String> {
+    let NodeKind::Str(raw_json) = &inner.kind else {
+        return Err("dyn value must be #klisp/dyn \"<json>\"".to_string());
+    };
+    let json = unescape_str(raw_json).map_err(|e| e.to_string())?;
+    let dyn_val =
+        crate::dyn_val::DynVal::from_json_with(&json, limits).map_err(|e| e.to_string())?;
+    Ok(Value::dyn_val(dyn_val))
 }
 
 fn is_bare_record_key(key: &str) -> bool {

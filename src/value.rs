@@ -1,4 +1,5 @@
 use crate::builtins::Builtin;
+use crate::dyn_val::DynVal;
 use crate::traverse::{DropDrain, Event, Traversal};
 use imbl::{OrdMap, OrdSet};
 use std::cmp::Ordering;
@@ -1510,7 +1511,6 @@ impl PartialEq for LazyVal {
 /// drop(value);
 /// assert_eq!(&*kept, "ada");
 /// ```
-#[derive(Clone)]
 pub enum Value {
     Int(i64),
     Float(f64),
@@ -1528,6 +1528,8 @@ pub enum Value {
     Record(Arc<BTreeMap<Arc<str>, Value>>),
     Set(OrdSet<Key>),
     Option(Option<Arc<Value>>),
+    /// First-class polymorphic result value (`(ok v)` / `(err e)`).
+    Result(Result<Box<Value>, Box<Value>>),
     /// Nominal tagged union value (`Enum/Variant` or `(Enum/Variant payload)`).
     ///
     /// Constructed from scripts via `defdata` constructors (`Event/Pending`,
@@ -1539,8 +1541,66 @@ pub enum Value {
     Pipe(Pipe),
     /// Host-registered nominal bytes-backed opaque value.
     Opaque(Arc<OpaqueVal>),
+    /// Dynamic JSON-model tree value (`dyn`).
+    Dyn(Arc<DynVal>),
     /// Deferred pure memoized expression (`'expr`), transparently forced on strict use.
     Lazy(LazyVal),
+}
+
+impl Clone for Value {
+    fn clone(&self) -> Value {
+        match self {
+            Value::Int(n) => Value::Int(*n),
+            Value::Float(x) => Value::Float(*x),
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Text(s) => Value::Text(Arc::clone(s)),
+            Value::Bytes(b) => Value::Bytes(Arc::clone(b)),
+            Value::Char(c) => Value::Char(*c),
+            Value::Unit => Value::Unit,
+            Value::List(l) => Value::List(l.clone()),
+            Value::Tuple(t) => Value::Tuple(Arc::clone(t)),
+            Value::Map(m) => Value::Map(m.clone()),
+            Value::Record(r) => Value::Record(Arc::clone(r)),
+            Value::Set(s) => Value::Set(s.clone()),
+            Value::Option(o) => Value::Option(o.clone()),
+            Value::Variant(v) => Value::Variant(Arc::clone(v)),
+            Value::Func(f) => Value::Func(f.clone()),
+            Value::Pipe(p) => Value::Pipe(p.clone()),
+            Value::Opaque(o) => Value::Opaque(Arc::clone(o)),
+            Value::Dyn(d) => Value::Dyn(Arc::clone(d)),
+            Value::Lazy(l) => Value::Lazy(l.clone()),
+            Value::Result(_) => self.clone_result_iter(),
+        }
+    }
+}
+
+impl Value {
+    #[inline(never)]
+    fn clone_result_iter(&self) -> Value {
+        let mut tags: Vec<bool> = Vec::new();
+        let mut cur = self;
+        while let Value::Result(res) = cur {
+            match res {
+                Ok(inner) => {
+                    tags.push(true);
+                    cur = inner;
+                }
+                Err(inner) => {
+                    tags.push(false);
+                    cur = inner;
+                }
+            }
+        }
+        let mut acc = cur.clone();
+        while let Some(is_ok) = tags.pop() {
+            acc = if is_ok {
+                Value::ok(acc)
+            } else {
+                Value::err(acc)
+            };
+        }
+        acc
+    }
 }
 
 impl Value {
@@ -1595,6 +1655,21 @@ impl Value {
 
     pub fn nil() -> Value {
         Value::Option(None)
+    }
+
+    /// Builds a dynamic JSON-model value (`Value::Dyn`).
+    pub fn dyn_val(value: DynVal) -> Value {
+        Value::Dyn(Arc::new(value))
+    }
+
+    /// Builds an `Ok` result value (`(ok value)`).
+    pub fn ok(value: Value) -> Value {
+        Value::Result(Ok(Box::new(value)))
+    }
+
+    /// Builds an `Err` result value (`(err value)`).
+    pub fn err(value: Value) -> Value {
+        Value::Result(Err(Box::new(value)))
     }
 
     /// Builds a nominal tagged union value (`Enum/Variant` or `(Enum/Variant payload)`).
@@ -1743,10 +1818,12 @@ impl Value {
             Value::Record(_) => "record",
             Value::Set(_) => "set",
             Value::Option(_) => "option",
+            Value::Result(_) => "result",
             Value::Variant(_) => "variant",
             Value::Func(_) => "function",
             Value::Pipe(_) => "pipe",
             Value::Opaque(_) => "opaque",
+            Value::Dyn(_) => "dyn",
             Value::Lazy(_) => "lazy",
         }
     }
@@ -1861,6 +1938,7 @@ impl Value {
             Value::Text(s) => s.len(),
             Value::Bytes(b) => b.len(),
             Value::Opaque(o) => o.heap_bytes(),
+            Value::Dyn(d) => std::mem::size_of::<DynVal>().saturating_add(d.heap_bytes()),
             Value::List(l) => {
                 l.as_slice().iter().for_each(&mut size);
                 l.len().saturating_mul(word)
@@ -1902,6 +1980,10 @@ impl Value {
                 size(v);
                 word
             }
+            Value::Result(Ok(v) | Err(v)) => {
+                size(v);
+                word
+            }
             Value::Variant(variant) => {
                 let names = variant.enum_name.len().saturating_add(variant.tag.len());
                 variant.payload.as_ref().map_or(names, |payload| {
@@ -1939,6 +2021,9 @@ impl Value {
             Value::Map(m) => Some(Children::Entries(Box::new(m.iter()))),
             Value::Record(r) => Some(Children::Fields(Box::new(r.iter()))),
             Value::Option(Some(v)) => Some(Children::Items(std::slice::from_ref(&**v).iter())),
+            Value::Result(Ok(v) | Err(v)) => {
+                Some(Children::Items(std::slice::from_ref(v.as_ref()).iter()))
+            }
             Value::Variant(variant) => variant
                 .payload
                 .as_ref()
@@ -2055,6 +2140,7 @@ impl Value {
             Value::Variant(variant) => Arc::strong_count(variant) == 1,
             Value::Map(map) => !map.is_empty(),
             Value::Option(Some(inner)) => Arc::strong_count(inner) == 1,
+            Value::Result(_) => true,
             Value::Pipe(pipe) => Arc::strong_count(&pipe.0) == 1,
             Value::Lazy(lazy) => Arc::strong_count(&lazy.0) == 1,
             _ => false,
@@ -2085,6 +2171,12 @@ impl Value {
                 .and_then(Arc::into_inner)
                 .filter(|inner| !inner.holds_no_values())
                 .map(Orphans::Value),
+            Value::Result(res) => {
+                let inner = match res {
+                    Ok(b) | Err(b) => std::mem::replace(b.as_mut(), Value::Unit),
+                };
+                (!inner.holds_no_values()).then_some(Orphans::Value(inner))
+            }
             Value::Variant(variant) => Arc::get_mut(variant)
                 .and_then(|variant| variant.payload.take())
                 .filter(|payload| !payload.holds_no_values())
@@ -2204,6 +2296,7 @@ impl Value {
                 | Value::Option(None)
                 | Value::Bytes(_)
                 | Value::Opaque(_)
+                | Value::Dyn(_)
         )
     }
 }
@@ -2226,7 +2319,10 @@ pub trait ValueFolder {
     fn text(&mut self, v: &Arc<str>) -> Result<Self::Out, Self::Err>;
     fn bytes(&mut self, v: &Arc<[u8]>) -> Result<Self::Out, Self::Err>;
     fn opaque(&mut self, v: &Arc<OpaqueVal>) -> Result<Self::Out, Self::Err>;
+    fn dyn_val(&mut self, value: &DynVal) -> Result<Self::Out, Self::Err>;
     fn option(&mut self, inner: Option<Self::Out>) -> Result<Self::Out, Self::Err>;
+    fn result_ok(&mut self, inner: Self::Out) -> Result<Self::Out, Self::Err>;
+    fn result_err(&mut self, inner: Self::Out) -> Result<Self::Out, Self::Err>;
     fn list(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err>;
     fn tuple(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err>;
     fn map(&mut self, entries: Vec<(&Key, Self::Out)>) -> Result<Self::Out, Self::Err>;
@@ -2244,6 +2340,8 @@ pub trait ValueFolder {
 
 enum FoldExit<'a> {
     OptionSome,
+    ResultOk,
+    ResultErr,
     List(usize),
     Tuple(usize),
     Map(Vec<&'a Key>),
@@ -2270,9 +2368,18 @@ impl Value {
                     Value::Text(v) => outputs.push(folder.text(v)?),
                     Value::Bytes(v) => outputs.push(folder.bytes(v)?),
                     Value::Opaque(v) => outputs.push(folder.opaque(v)?),
+                    Value::Dyn(v) => outputs.push(folder.dyn_val(v)?),
                     Value::Option(None) => outputs.push(folder.option(None)?),
                     Value::Option(Some(inner)) => {
                         walk.exit(FoldExit::OptionSome);
+                        walk.enter(inner.as_ref());
+                    }
+                    Value::Result(Ok(inner)) => {
+                        walk.exit(FoldExit::ResultOk);
+                        walk.enter(inner.as_ref());
+                    }
+                    Value::Result(Err(inner)) => {
+                        walk.exit(FoldExit::ResultErr);
                         walk.enter(inner.as_ref());
                     }
                     Value::List(items) => {
@@ -2327,6 +2434,14 @@ impl Value {
                         FoldExit::OptionSome => {
                             let inner = outputs.pop().expect("option child output");
                             folder.option(Some(inner))?
+                        }
+                        FoldExit::ResultOk => {
+                            let inner = outputs.pop().expect("result ok child output");
+                            folder.result_ok(inner)?
+                        }
+                        FoldExit::ResultErr => {
+                            let inner = outputs.pop().expect("result err child output");
+                            folder.result_err(inner)?
                         }
                         FoldExit::List(n) => {
                             let items = outputs.split_off(outputs.len() - n);
@@ -2395,6 +2510,7 @@ fn shallow_eq(a: &Value, b: &Value) -> Option<bool> {
         (Value::Text(a), Value::Text(b)) => a == b,
         (Value::Bytes(a), Value::Bytes(b)) => a == b,
         (Value::Opaque(a), Value::Opaque(b)) => a == b,
+        (Value::Dyn(a), Value::Dyn(b)) => Arc::ptr_eq(a, b) || a == b,
         (Value::Unit, Value::Unit) | (Value::Option(None), Value::Option(None)) => true,
         (Value::Set(a), Value::Set(b)) => a == b,
         (Value::Map(a), Value::Map(b)) if a.ptr_eq(b) => true,
@@ -2403,6 +2519,8 @@ fn shallow_eq(a: &Value, b: &Value) -> Option<bool> {
         | (Value::Map(_), Value::Map(_))
         | (Value::Record(_), Value::Record(_))
         | (Value::Option(Some(_)), Value::Option(Some(_)))
+        | (Value::Result(Ok(_)), Value::Result(Ok(_)))
+        | (Value::Result(Err(_)), Value::Result(Err(_)))
         | (Value::Variant(_), Value::Variant(_)) => return None,
         _ => false,
     };
@@ -2445,6 +2563,8 @@ fn descend<'a>(a: &'a Value, b: &'a Value, walk: &mut EqWalk<'a>) -> bool {
             a.len() == b.len() && schedule_entries(a.iter(), b.iter(), walk)
         }
         (Value::Option(Some(a)), Value::Option(Some(b))) => schedule(a, b, walk),
+        (Value::Result(Ok(a)), Value::Result(Ok(b)))
+        | (Value::Result(Err(a)), Value::Result(Err(b))) => schedule(a, b, walk),
         (Value::Variant(a), Value::Variant(b)) => {
             a.enum_name == b.enum_name
                 && a.tag == b.tag
@@ -3056,8 +3176,17 @@ mod opaque_tests {
             fn opaque(&mut self, v: &Arc<OpaqueVal>) -> Result<Self::Out, Self::Err> {
                 Ok(format!("opaque:{}:{}", v.tag(), v.bytes().len()))
             }
+            fn dyn_val(&mut self, v: &DynVal) -> Result<Self::Out, Self::Err> {
+                Ok(format!("dyn:{}", v.kind_name()))
+            }
             fn option(&mut self, inner: Option<Self::Out>) -> Result<Self::Out, Self::Err> {
                 Ok(inner.unwrap_or_else(|| "none".to_string()))
+            }
+            fn result_ok(&mut self, inner: Self::Out) -> Result<Self::Out, Self::Err> {
+                Ok(format!("ok:{inner}"))
+            }
+            fn result_err(&mut self, inner: Self::Out) -> Result<Self::Out, Self::Err> {
+                Ok(format!("err:{inner}"))
             }
             fn list(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err> {
                 Ok(format!("[{}]", items.join(",")))
@@ -3283,8 +3412,17 @@ mod opaque_tests {
             fn opaque(&mut self, v: &Arc<OpaqueVal>) -> Result<String, ()> {
                 Ok(v.tag().to_string())
             }
+            fn dyn_val(&mut self, v: &DynVal) -> Result<String, ()> {
+                Ok(v.kind_name().to_string())
+            }
             fn option(&mut self, _: Option<String>) -> Result<String, ()> {
                 Ok("opt".into())
+            }
+            fn result_ok(&mut self, _: String) -> Result<String, ()> {
+                Ok("ok".into())
+            }
+            fn result_err(&mut self, _: String) -> Result<String, ()> {
+                Ok("err".into())
             }
             fn list(&mut self, _: Vec<String>) -> Result<String, ()> {
                 Ok("list".into())

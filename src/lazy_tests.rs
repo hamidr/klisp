@@ -478,7 +478,16 @@ fn given_unforced_lazy_when_folded_with_value_folder_then_routes_to_other() {
         fn opaque(&mut self, _: &Arc<crate::OpaqueVal>) -> Result<(), ()> {
             Ok(())
         }
+        fn dyn_val(&mut self, _: &crate::DynVal) -> Result<(), ()> {
+            Ok(())
+        }
         fn option(&mut self, _: Option<()>) -> Result<(), ()> {
+            Ok(())
+        }
+        fn result_ok(&mut self, _: ()) -> Result<(), ()> {
+            Ok(())
+        }
+        fn result_err(&mut self, _: ()) -> Result<(), ()> {
             Ok(())
         }
         fn list(&mut self, _: Vec<()>) -> Result<(), ()> {

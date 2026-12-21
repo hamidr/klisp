@@ -512,6 +512,8 @@ impl fmt::Display for OldDisplay<'_> {
             }
             Value::Option(None) => f.write_str("nil"),
             Value::Option(Some(v)) => write!(f, "(some {})", show(v)),
+            Value::Result(Ok(v)) => write!(f, "(ok {})", show(v)),
+            Value::Result(Err(v)) => write!(f, "(err {})", show(v)),
             Value::Variant(variant) => match &variant.payload {
                 None => write!(f, "{}/{}", variant.enum_name, variant.tag),
                 Some(v) => write!(f, "({}/{} {})", variant.enum_name, variant.tag, show(v)),
@@ -519,6 +521,7 @@ impl fmt::Display for OldDisplay<'_> {
             Value::Func(func) => write!(f, "{func:?}"),
             Value::Pipe(_) => f.write_str("#<pipe>"),
             Value::Opaque(o) => write!(f, "#<{}>", o.tag()),
+            Value::Dyn(d) => write!(f, "{d}"),
             Value::Bytes(b) => write!(f, "#<bytes len={}>", b.len()),
             Value::Lazy(_) => f.write_str("#<lazy>"),
         }
@@ -551,10 +554,18 @@ impl fmt::Debug for Old<'_> {
                 .debug_tuple("Option")
                 .field(&o.as_deref().map(Old))
                 .finish(),
+            Value::Result(r) => match r {
+                Ok(v) => f.debug_tuple("Result").field(&Ok::<_, ()>(Old(v))).finish(),
+                Err(v) => f
+                    .debug_tuple("Result")
+                    .field(&Err::<(), _>(Old(v)))
+                    .finish(),
+            },
             Value::Variant(v) => f.debug_tuple("Variant").field(&OldVariant(v)).finish(),
             Value::Func(func) => f.debug_tuple("Func").field(func).finish(),
             Value::Pipe(p) => f.debug_tuple("Pipe").field(p).finish(),
             Value::Opaque(o) => f.debug_tuple("Opaque").field(o).finish(),
+            Value::Dyn(d) => f.debug_tuple("Dyn").field(d).finish(),
             Value::Lazy(_) => f.write_str("Lazy"),
         }
     }
@@ -608,6 +619,9 @@ fn old_heap_bytes(value: &Value) -> usize {
     match value {
         Value::Text(s) => s.len(),
         Value::Opaque(o) => o.heap_bytes(),
+        Value::Dyn(d) => {
+            std::mem::size_of::<crate::dyn_val::DynVal>().saturating_add(d.heap_bytes())
+        }
         Value::List(l) => saturating_sum(l.as_slice().iter().map(|v| each(word, v))),
         Value::Tuple(items) => saturating_sum(items.iter().map(|v| each(word, v))),
         Value::Map(m) => saturating_sum(m.iter().map(|(k, v)| {
@@ -625,6 +639,7 @@ fn old_heap_bytes(value: &Value) -> usize {
             _ => word,
         })),
         Value::Option(Some(v)) => each(word, v),
+        Value::Result(Ok(v) | Err(v)) => each(word, v),
         Value::Variant(variant) => {
             let base = variant.enum_name.len().saturating_add(variant.tag.len());
             match &variant.payload {
@@ -650,8 +665,22 @@ fn old_write_value(out: &mut String, v: &Value) {
         Value::Unit => out.push_str("unit"),
         Value::Option(None) => out.push_str("nil"),
         Value::Opaque(o) => write_opaque(out, o),
+        Value::Dyn(d) => {
+            out.push_str("#klisp/dyn ");
+            write_str(out, &d.to_json());
+        }
         Value::Option(Some(inner)) => {
             out.push_str("(some ");
+            old_write_value(out, inner);
+            out.push(')');
+        }
+        Value::Result(Ok(inner)) => {
+            out.push_str("(ok ");
+            old_write_value(out, inner);
+            out.push(')');
+        }
+        Value::Result(Err(inner)) => {
+            out.push_str("(err ");
             old_write_value(out, inner);
             out.push(')');
         }
@@ -768,6 +797,12 @@ fn old_decode_list_form(children: &[Node]) -> Result<Value, String> {
         [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {
             Ok(Value::some(old_decode_value(inner)?))
         }
+        [head, inner] if matches!(head.kind, NodeKind::Symbol("ok")) => {
+            Ok(Value::ok(old_decode_value(inner)?))
+        }
+        [head, inner] if matches!(head.kind, NodeKind::Symbol("err")) => {
+            Ok(Value::err(old_decode_value(inner)?))
+        }
         [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => Ok(Value::tuple(
             old_decode_values(decode_tuple_items(items).map_err(str::to_string)?)?,
         )),
@@ -791,7 +826,7 @@ fn old_decode_list_form(children: &[Node]) -> Result<Value, String> {
             Ok(Value::variant_with_ordinal(enum_name, tag, ordinal, payload))
         }
         _ => Err(
-            "list value must be (some <value>), (tuple <v1> <v2> ...), (hmap [k v ...]), or (variant <enum> <tag> [payload])"
+            "list value must be (some <value>), (ok <value>), (err <value>), (tuple <v1> <v2> ...), (hmap [k v ...]), or (variant <enum> <tag> [payload])"
                 .to_string(),
         ),
     }
@@ -1066,12 +1101,27 @@ mod pipes {
             Ok(format!("o:{}", v.tag()))
         }
 
+        fn dyn_val(&mut self, value: &crate::DynVal) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(format!("dyn:{}", value.kind_name()))
+        }
+
         fn option(&mut self, inner: Option<Self::Out>) -> Result<Self::Out, Self::Err> {
             self.visits += 1;
             Ok(match inner {
                 None => "none".to_string(),
                 Some(s) => format!("some({s})"),
             })
+        }
+
+        fn result_ok(&mut self, inner: Self::Out) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(format!("ok({inner})"))
+        }
+
+        fn result_err(&mut self, inner: Self::Out) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(format!("err({inner})"))
         }
 
         fn list(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err> {
@@ -1216,8 +1266,17 @@ mod pipes {
             fn opaque(&mut self, _: &Arc<crate::OpaqueVal>) -> Result<usize, ()> {
                 Ok(0)
             }
+            fn dyn_val(&mut self, _: &crate::DynVal) -> Result<usize, ()> {
+                Ok(0)
+            }
             fn option(&mut self, inner: Option<usize>) -> Result<usize, ()> {
                 Ok(inner.map_or(1, |d| d + 1))
+            }
+            fn result_ok(&mut self, inner: usize) -> Result<usize, ()> {
+                Ok(inner + 1)
+            }
+            fn result_err(&mut self, inner: usize) -> Result<usize, ()> {
+                Ok(inner + 1)
             }
             fn list(&mut self, items: Vec<usize>) -> Result<usize, ()> {
                 Ok(items.into_iter().max().unwrap_or(0) + 1)

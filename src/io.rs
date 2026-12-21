@@ -944,7 +944,8 @@ fn is_any_command_value(v: &Value) -> bool {
         | Value::Char(_)
         | Value::Unit
         | Value::Option(None)
-        | Value::Set(_) => true,
+        | Value::Set(_)
+        | Value::Dyn(_) => true,
         Value::Func(_) | Value::Pipe(_) | Value::Lazy(_) => false,
         _ => is_any_command_value_compound(v),
     }
@@ -968,8 +969,10 @@ fn is_any_command_value_compound(v: &Value) -> bool {
             | Value::Char(_)
             | Value::Unit
             | Value::Option(None)
-            | Value::Set(_) => {}
+            | Value::Set(_)
+            | Value::Dyn(_) => {}
             Value::Option(Some(inner)) => walk.enter(inner),
+            Value::Result(Ok(inner) | Err(inner)) => walk.enter(inner),
             Value::List(list) => walk.enter_all(list.as_slice().iter()),
             Value::Tuple(vals) => {
                 if vals.len() < 2 {
@@ -1901,6 +1904,8 @@ enum JournalEncTask<'a> {
     BuildMap(Vec<crate::value::Key>),
     BuildRecord(Vec<Arc<str>>),
     BuildSome,
+    BuildOk,
+    BuildErr,
     BuildVariant(Arc<str>, Arc<str>),
     BuildClosure(u32, usize),
     BuildPipe {
@@ -2016,7 +2021,8 @@ fn run_journal_encode<'a>(first: JournalEncTask<'a>) -> Value {
                 | Value::Char(_)
                 | Value::Unit
                 | Value::Set(_)
-                | Value::Opaque(_) => out.push(v.clone()),
+                | Value::Opaque(_)
+                | Value::Dyn(_) => out.push(v.clone()),
                 Value::List(l) => {
                     let items = l.as_slice();
                     tasks.push(JournalEncTask::BuildList(items.len()));
@@ -2057,6 +2063,14 @@ fn run_journal_encode<'a>(first: JournalEncTask<'a>) -> Value {
                 Value::Option(None) => out.push(Value::nil()),
                 Value::Option(Some(inner)) => {
                     tasks.push(JournalEncTask::BuildSome);
+                    tasks.push(JournalEncTask::Val(inner));
+                }
+                Value::Result(Ok(inner)) => {
+                    tasks.push(JournalEncTask::BuildOk);
+                    tasks.push(JournalEncTask::Val(inner));
+                }
+                Value::Result(Err(inner)) => {
+                    tasks.push(JournalEncTask::BuildErr);
                     tasks.push(JournalEncTask::Val(inner));
                 }
                 Value::Variant(variant) => {
@@ -2170,6 +2184,14 @@ fn run_journal_encode<'a>(first: JournalEncTask<'a>) -> Value {
                 let inner = out.pop().expect("some inner");
                 out.push(Value::some(inner));
             }
+            JournalEncTask::BuildOk => {
+                let inner = out.pop().expect("ok inner");
+                out.push(Value::ok(inner));
+            }
+            JournalEncTask::BuildErr => {
+                let inner = out.pop().expect("err inner");
+                out.push(Value::err(inner));
+            }
             JournalEncTask::BuildVariant(enum_name, tag) => {
                 let payload = out.pop().expect("variant payload");
                 out.push(Value::variant(enum_name, tag, Some(payload)));
@@ -2281,8 +2303,10 @@ fn is_pure_data_value(root: &Value) -> bool {
             | Value::Unit
             | Value::Set(_)
             | Value::Opaque(_)
+            | Value::Dyn(_)
             | Value::Option(None) => {}
             Value::Option(Some(inner)) => stack.push(inner),
+            Value::Result(Ok(inner) | Err(inner)) => stack.push(inner),
             Value::List(l) => stack.extend(l.as_slice().iter()),
             Value::Tuple(items) => {
                 if items.len() < 2 {
@@ -2322,7 +2346,9 @@ fn matches_init_shape(init: &Value, v: &Value) -> bool {
             | (Value::List(_), Value::List(_))
             | (Value::Map(_), Value::Map(_))
             | (Value::Set(_), Value::Set(_))
-            | (Value::Option(_), Value::Option(_)) => {}
+            | (Value::Option(_), Value::Option(_))
+            | (Value::Dyn(_), Value::Dyn(_))
+            | (Value::Result(_), Value::Result(_)) => {}
             (Value::Tuple(ta), Value::Tuple(tb)) => {
                 if ta.len() != tb.len() {
                     return false;

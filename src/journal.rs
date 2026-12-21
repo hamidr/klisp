@@ -78,10 +78,10 @@ pub(crate) fn from_text_with(text: &str, limits: SourceLimits) -> Result<Journal
             JournalError::InvalidFormat("unexpected trailing data".to_string())
         }
     })?;
-    decode_root(form.root())
+    decode_root(form.root(), limits)
 }
 
-fn decode_root(node: Option<&Node>) -> Result<Journal, JournalError> {
+fn decode_root(node: Option<&Node>, limits: SourceLimits) -> Result<Journal, JournalError> {
     let Some(Node {
         kind: NodeKind::Map(pairs, _),
         ..
@@ -116,7 +116,7 @@ fn decode_root(node: Option<&Node>) -> Result<Journal, JournalError> {
     };
     let mut journal = Journal::new();
     for entry_node in entry_nodes {
-        match decode_entry(entry_node, ver)? {
+        match decode_entry(entry_node, ver, limits)? {
             DecodedEntry::Ok(cmd, args, result) => journal.push(cmd, args, result),
             DecodedEntry::Failed(cmd, args, val) => journal.push_failed(cmd, args, val),
         }
@@ -129,7 +129,11 @@ enum DecodedEntry {
     Failed(String, Vec<Value>, Value),
 }
 
-fn decode_entry(node: &Node, version: i64) -> Result<DecodedEntry, JournalError> {
+fn decode_entry(
+    node: &Node,
+    version: i64,
+    limits: SourceLimits,
+) -> Result<DecodedEntry, JournalError> {
     let NodeKind::Map(pairs, _) = &node.kind else {
         return Err(JournalError::InvalidFormat(
             "entry must be a map".to_string(),
@@ -155,7 +159,7 @@ fn decode_entry(node: &Node, version: i64) -> Result<DecodedEntry, JournalError>
     };
     let mut args = Vec::with_capacity(arg_nodes.len());
     for a in arg_nodes {
-        args.push(decode_value(a)?);
+        args.push(decode_value(a, limits)?);
     }
     let cmd = unescape_str(cmd).map_err(|e| JournalError::InvalidFormat(e.to_string()))?;
     if version == 1 {
@@ -170,7 +174,7 @@ fn decode_entry(node: &Node, version: i64) -> Result<DecodedEntry, JournalError>
             return Ok(DecodedEntry::Failed(cmd, args, Value::text(&msg)));
         }
     } else if let Some(failed_node) = find_field(pairs, "failed") {
-        let val = decode_value(failed_node)?;
+        let val = decode_value(failed_node, limits)?;
         return Ok(DecodedEntry::Failed(cmd, args, val));
     }
     let Some(res_node) = find_field(pairs, "result") else {
@@ -178,12 +182,12 @@ fn decode_entry(node: &Node, version: i64) -> Result<DecodedEntry, JournalError>
             "entry missing :result".to_string(),
         ));
     };
-    let result = decode_value(res_node)?;
+    let result = decode_value(res_node, limits)?;
     Ok(DecodedEntry::Ok(cmd, args, result))
 }
 
-fn decode_value(node: &Node) -> Result<Value, JournalError> {
-    crate::edn_codec::decode_value(node).map_err(JournalError::InvalidFormat)
+fn decode_value(node: &Node, limits: SourceLimits) -> Result<Value, JournalError> {
+    crate::edn_codec::decode_value_with(node, limits).map_err(JournalError::InvalidFormat)
 }
 
 #[cfg(test)]

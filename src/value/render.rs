@@ -6,6 +6,7 @@
 
 use super::{write_char, Child, Children, Key, ListVal, OpaqueVal, Value, VariantKey, VariantVal};
 use super::{Pipe, PipeHead, PipeStage, PipeVal, StageChain};
+use crate::dyn_val::DynVal;
 use crate::traverse::{DebugOut, Event, Traversal};
 use imbl::{OrdMap, OrdSet};
 use std::collections::BTreeMap;
@@ -117,6 +118,7 @@ fn display_level<'a>(
         Value::Func(func) => return write!(f, "{func:?}"),
         Value::Pipe(_) => return f.write_str("#<pipe>"),
         Value::Opaque(opaque) => return write!(f, "#<{}>", opaque.tag()),
+        Value::Dyn(dyn_val) => return write!(f, "{dyn_val}"),
         Value::Lazy(_) => return f.write_str("#<lazy>"),
         Value::Variant(variant) if variant.payload.is_none() => {
             return write!(f, "{}/{}", variant.enum_name, variant.tag);
@@ -127,6 +129,14 @@ fn display_level<'a>(
         }
         Value::Option(Some(_)) => {
             f.write_str("(some ")?;
+            Form::Wrapped
+        }
+        Value::Result(Ok(_)) => {
+            f.write_str("(ok ")?;
+            Form::Wrapped
+        }
+        Value::Result(Err(_)) => {
+            f.write_str("(err ")?;
             Form::Wrapped
         }
         Value::List(_) => {
@@ -217,6 +227,7 @@ enum Node<'a> {
     VariantKey(&'a VariantKey),
     KeyPayload(&'a Option<Key>),
     Shared(&'a Option<Arc<Value>>),
+    Result(&'a Result<Box<Value>, Box<Value>>),
     Payload(&'a Option<Value>),
     Variant(&'a VariantVal),
     Leaf(Leaf<'a>),
@@ -238,6 +249,7 @@ enum Leaf<'a> {
     Str(&'a Arc<str>),
     Bytes(&'a [u8]),
     Opaque(&'a OpaqueVal),
+    Dyn(&'a DynVal),
     Func(&'a super::Func),
     Pipe(&'a Pipe),
     MergeOf(usize),
@@ -390,6 +402,10 @@ impl<'a> Node<'a> {
                 Some(value) => tuple("Some", Node::Value(value)),
                 None => unit("None"),
             },
+            Node::Result(res) => match res {
+                Ok(value) => tuple("Ok", Node::Value(value)),
+                Err(value) => tuple("Err", Node::Value(value)),
+            },
             Node::Payload(option) => match option {
                 Some(value) => tuple("Some", Node::Value(value)),
                 None => unit("None"),
@@ -428,10 +444,12 @@ fn value_shape(value: &Value) -> Shape<'_> {
         Value::Record(fields) => tuple("Record", Node::Fields(fields)),
         Value::Set(keys) => tuple("Set", Node::Keys(keys)),
         Value::Option(option) => tuple("Option", Node::Shared(option)),
+        Value::Result(res) => tuple("Result", Node::Result(res)),
         Value::Variant(variant) => tuple("Variant", Node::Variant(variant)),
         Value::Func(func) => leaf("Func", Leaf::Func(func)),
         Value::Pipe(pipe) => leaf("Pipe", Leaf::Pipe(pipe)),
         Value::Opaque(opaque) => leaf("Opaque", Leaf::Opaque(opaque)),
+        Value::Dyn(dyn_val) => leaf("Dyn", Leaf::Dyn(dyn_val)),
         Value::Lazy(_) => unit("Lazy"),
     }
 }
@@ -537,6 +555,7 @@ fn write_leaf(out: &mut DebugOut<'_, '_>, leaf: Leaf<'_>) -> fmt::Result {
         Leaf::Str(s) => return out.flagged(&**s),
         Leaf::Bytes(b) => return out.flagged(&b),
         Leaf::Opaque(opaque) => return out.flagged(opaque),
+        Leaf::Dyn(dyn_val) => return out.flagged(dyn_val),
         Leaf::Func(func) => format!("{func:?}"),
         Leaf::Pipe(pipe) => format!("{pipe:?}"),
         Leaf::MergeOf(n) => format!("Merge({n} inputs)"),

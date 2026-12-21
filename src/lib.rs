@@ -7,6 +7,7 @@ mod builtins;
 mod bytecode;
 mod contract;
 mod diag;
+mod dyn_val;
 mod edn_codec;
 mod eval;
 #[cfg(doctest)]
@@ -41,6 +42,8 @@ mod compile_budget_tests;
 mod contract_tests;
 #[cfg(test)]
 mod core_tests;
+#[cfg(test)]
+mod dyn_val_tests;
 #[cfg(test)]
 mod effects_tests;
 #[cfg(test)]
@@ -107,6 +110,7 @@ pub use contract::{
     ReturnConstraint, SignatureContract,
 };
 pub use diag::{Diagnostic, DiagnosticKind};
+pub use dyn_val::{DynVal, JsonError};
 pub use edn_codec::ValueTextError;
 pub use host_pure::{HostCallContext, HostFuelExhausted, HostPureError, HostPureFn};
 pub use imbl::{OrdMap, OrdSet};

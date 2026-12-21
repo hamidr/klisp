@@ -1145,7 +1145,8 @@ pub(crate) fn is_boundary_value(v: &Value) -> bool {
         | Value::Text(_)
         | Value::Bytes(_)
         | Value::Unit
-        | Value::Option(None) => true,
+        | Value::Option(None)
+        | Value::Dyn(_) => true,
         Value::Opaque(o) => !o.tag().is_empty(),
         Value::Char(_) | Value::Func(_) | Value::Lazy(_) => false,
         Value::Pipe(_) => false,
@@ -1169,8 +1170,10 @@ fn is_boundary_value_compound(v: &Value) -> bool {
             | Value::Text(_)
             | Value::Bytes(_)
             | Value::Unit
-            | Value::Option(None) => {}
+            | Value::Option(None)
+            | Value::Dyn(_) => {}
             Value::Option(Some(inner)) => walk.enter(inner),
+            Value::Result(Ok(inner) | Err(inner)) => walk.enter(inner),
             Value::List(list) => walk.enter_all(list.as_slice().iter()),
             Value::Tuple(vals) => {
                 if vals.len() < 2 {

@@ -362,6 +362,8 @@ pub(crate) enum DeepTask {
     BuildMap(Vec<Key>),
     BuildRecord(Vec<Arc<str>>),
     BuildOptionSome,
+    BuildResultOk,
+    BuildResultErr,
     BuildVariant { enum_name: Arc<str>, tag: Arc<str> },
     BuildPipe { steps: Vec<PipeRebuild> },
 }
@@ -462,6 +464,7 @@ pub(crate) fn contains_lazy(val: &Value) -> bool {
         | Value::Unit
         | Value::Set(_)
         | Value::Option(None)
+        | Value::Dyn(_)
         | Value::Func(_) => false,
         Value::Lazy(_) => true,
         _ => contains_lazy_compound(val),
@@ -487,6 +490,7 @@ fn contains_lazy_compound(val: &Value) -> bool {
                 Value::Map(m) => walk.enter_all(m.values()),
                 Value::Record(r) => walk.enter_all(r.values()),
                 Value::Option(Some(inner)) => walk.enter(inner),
+                Value::Result(Ok(inner) | Err(inner)) => walk.enter(inner),
                 Value::Variant(v) => {
                     if let Some(p) = &v.payload {
                         walk.enter(p);
@@ -642,6 +646,7 @@ fn value_has_effectful_func(program: &Program, val: &Value) -> bool {
                 }
             }
             Value::Option(Some(v)) => walk.enter(v),
+            Value::Result(Ok(v) | Err(v)) => walk.enter(v),
             Value::Variant(v) => {
                 if let Some(p) = v.payload.as_ref() {
                     walk.enter(p);
@@ -2016,6 +2021,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                         break;
                     }
                 }
+                (Value::Dyn(x), Value::Dyn(y)) => {
+                    if x != y {
+                        equal = false;
+                        break;
+                    }
+                }
                 (Value::Unit, Value::Unit) | (Value::Option(None), Value::Option(None)) => {}
                 (Value::Set(x), Value::Set(y)) => {
                     if x != y {
@@ -2090,6 +2101,10 @@ impl<'p, 'l> Machine<'p, 'l> {
                 }
                 (Value::Option(Some(x)), Value::Option(Some(y))) => {
                     pairs.push((Value::clone(x), Value::clone(y)));
+                }
+                (Value::Result(Ok(x)), Value::Result(Ok(y)))
+                | (Value::Result(Err(x)), Value::Result(Err(y))) => {
+                    pairs.push(((**x).clone(), (**y).clone()));
                 }
                 (Value::Variant(x), Value::Variant(y)) => {
                     if x.enum_name != y.enum_name || x.tag != y.tag {
@@ -2237,6 +2252,20 @@ impl<'p, 'l> Machine<'p, 'l> {
                         tasks.push(DeepTask::BuildOptionSome);
                         tasks.push(DeepTask::Visit(Value::clone(inner)));
                     }
+                    Value::Result(Ok(inner)) if contains_lazy(inner) => {
+                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                            unreachable!();
+                        };
+                        tasks.push(DeepTask::BuildResultOk);
+                        tasks.push(DeepTask::Visit((**inner).clone()));
+                    }
+                    Value::Result(Err(inner)) if contains_lazy(inner) => {
+                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                            unreachable!();
+                        };
+                        tasks.push(DeepTask::BuildResultErr);
+                        tasks.push(DeepTask::Visit((**inner).clone()));
+                    }
                     Value::Variant(v) if v.payload.as_ref().is_some_and(contains_lazy) => {
                         let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
                             unreachable!();
@@ -2355,6 +2384,20 @@ impl<'p, 'l> Machine<'p, 'l> {
                     };
                     let v = outputs.pop().expect("DeepForce option child");
                     outputs.push(Value::some(v));
+                }
+                DeepTask::BuildResultOk => {
+                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                        unreachable!();
+                    };
+                    let v = outputs.pop().expect("DeepForce result ok child");
+                    outputs.push(Value::ok(v));
+                }
+                DeepTask::BuildResultErr => {
+                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                        unreachable!();
+                    };
+                    let v = outputs.pop().expect("DeepForce result err child");
+                    outputs.push(Value::err(v));
                 }
                 DeepTask::BuildVariant { enum_name, tag } => {
                     let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
@@ -3985,7 +4028,14 @@ fn value_own_bytes<'a>(v: &'a Value, walk: &mut Traversal<&'a Value, Infallible>
     match v {
         Value::Text(s) => base.saturating_add(s.len()),
         Value::Opaque(o) => base.saturating_add(o.heap_bytes()),
+        Value::Dyn(d) => base
+            .saturating_add(std::mem::size_of::<crate::dyn_val::DynVal>())
+            .saturating_add(d.heap_bytes()),
         Value::Option(Some(inner)) => {
+            walk.enter(inner);
+            base
+        }
+        Value::Result(Ok(inner) | Err(inner)) => {
             walk.enter(inner);
             base
         }
