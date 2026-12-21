@@ -761,7 +761,7 @@ pub(crate) fn eval_pure(
     limits: &Limits<'_>,
 ) -> crate::CallOutcome {
     let mut m = Machine::with_used(program, limits, 0);
-    let result = match m.call_top_slice(args) {
+    let result = match m.call_top(args.iter().cloned()) {
         Ok(val) => Ok(wrap_optional(val, ret_optional)),
         Err(stop) => Err(map_stop(stop)),
     };
@@ -939,31 +939,18 @@ impl<'p, 'l> Machine<'p, 'l> {
         Ok(Value::Pipe(crate::value::Pipe(Arc::new(stage))))
     }
 
-    pub(crate) fn call_top(&mut self, args: Vec<Value>) -> Result<Value, Stop> {
-        self.run_closure_iter(
+    pub(crate) fn call_top<I>(&mut self, args: I) -> Result<Value, Stop>
+    where
+        I: IntoIterator<Item = Value>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let mut scratch = ScratchGuard::take();
+        self.run_closure_in_scratch(
             self.program.entry_chunk,
             &[],
             args.into_iter(),
             Pos::default(),
-        )
-    }
-
-    pub(crate) fn call_top_slice(&mut self, args: &[Value]) -> Result<Value, Stop> {
-        let mut scratch = ScratchGuard::take();
-        self.call_top_slice_with_scratch(args, &mut scratch)
-    }
-
-    pub(crate) fn call_top_slice_with_scratch(
-        &mut self,
-        args: &[Value],
-        scratch: &mut ScratchGuard,
-    ) -> Result<Value, Stop> {
-        self.run_closure_in_scratch(
-            self.program.entry_chunk,
-            &[],
-            args.iter().cloned(),
-            Pos::default(),
-            scratch,
+            &mut scratch,
         )
     }
 
