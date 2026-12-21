@@ -4670,39 +4670,6 @@ klisp_status klisp_type_new_set_with_key(const klisp_type *key,
                                          klisp_error **out_error);
 
 /**
- * Builds `(map key_name value)` where keys are the host-registered nominal
- * opaque type named by the `key_name_len` UTF-8 bytes at `key_name` and values
- * have the borrowed type `value`. An empty or invalid UTF-8 name or a null
- * `value` returns `KLISP_STATUS_INVALID_ARGUMENT`.
- *
- * # Safety
- *
- * `key_name` is null or valid for reading `key_name_len` bytes. `value` is
- * null or a live type handle. `out_type` and `out_error` are null or valid
- * for one write each.
- */
-klisp_status klisp_type_new_map_opaque(const char *key_name,
-                                       size_t key_name_len,
-                                       const klisp_type *value,
-                                       klisp_type **out_type,
-                                       klisp_error **out_error);
-
-/**
- * Builds `(set key_name)` where elements are the host-registered nominal
- * opaque type named by the `key_name_len` UTF-8 bytes at `key_name`. An empty
- * or invalid UTF-8 name returns `KLISP_STATUS_INVALID_ARGUMENT`.
- *
- * # Safety
- *
- * `key_name` is null or valid for reading `key_name_len` bytes. `out_type`
- * and `out_error` are null or valid for one write each.
- */
-klisp_status klisp_type_new_set_opaque(const char *key_name,
-                                       size_t key_name_len,
-                                       klisp_type **out_type,
-                                       klisp_error **out_error);
-
-/**
  * Builds `(set key)` of the scalar kind `key`. A `key` other than
  * `KLISP_KEY_KIND_INT`, `_BOOL` or `_TEXT` returns
  * `KLISP_STATUS_INVALID_ARGUMENT`.

@@ -1100,20 +1100,6 @@ class Type
     });
   }
 
-  /// Builds `(map key_name value)` keyed by the host opaque type `key_name`.
-  static ::klisp::result<Type> map_opaque(std::string_view key_name, const Type &value) {
-    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
-      return klisp_type_new_map_opaque(key_name.data(), key_name.size(), value.raw(), out, error);
-    });
-  }
-
-  /// Builds `(set key_name)` of elements of the host opaque type `key_name`.
-  static ::klisp::result<Type> set_opaque(std::string_view key_name) {
-    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
-      return klisp_type_new_set_opaque(key_name.data(), key_name.size(), out, error);
-    });
-  }
-
   /// Builds `(pipe element)`.
   static ::klisp::result<Type> pipe(const Type &element) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {

@@ -1,7 +1,5 @@
 use std::ffi::c_char;
 
-use klisp::KeyType;
-
 use crate::args::{names_arg, non_empty, slice_arg, text_arg};
 use crate::error::klisp_error;
 use crate::status::klisp_status;
@@ -363,58 +361,6 @@ pub unsafe extern "C" fn klisp_type_new_set_with_key(
                 .to_key_type()
                 .map_err(klisp_error::invalid_argument)?;
             Ok(TypeNode::Set(key))
-        })
-    }
-}
-
-/// Builds `(map key_name value)` where keys are the host-registered nominal
-/// opaque type named by the `key_name_len` UTF-8 bytes at `key_name` and values
-/// have the borrowed type `value`. An empty or invalid UTF-8 name or a null
-/// `value` returns `KLISP_STATUS_INVALID_ARGUMENT`.
-///
-/// # Safety
-///
-/// `key_name` is null or valid for reading `key_name_len` bytes. `value` is
-/// null or a live type handle. `out_type` and `out_error` are null or valid
-/// for one write each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_type_new_map_opaque(
-    key_name: *const c_char,
-    key_name_len: usize,
-    value: *const klisp_type,
-    out_type: *mut *mut klisp_type,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        type_status(out_type, out_error, || {
-            let key_name = non_empty(text_arg(key_name, key_name_len, "key name")?, "key name")?;
-            Ok(TypeNode::Map(
-                KeyType::opaque(key_name),
-                Box::new(type_arg(value, "value")?),
-            ))
-        })
-    }
-}
-
-/// Builds `(set key_name)` where elements are the host-registered nominal
-/// opaque type named by the `key_name_len` UTF-8 bytes at `key_name`. An empty
-/// or invalid UTF-8 name returns `KLISP_STATUS_INVALID_ARGUMENT`.
-///
-/// # Safety
-///
-/// `key_name` is null or valid for reading `key_name_len` bytes. `out_type`
-/// and `out_error` are null or valid for one write each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_type_new_set_opaque(
-    key_name: *const c_char,
-    key_name_len: usize,
-    out_type: *mut *mut klisp_type,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        type_status(out_type, out_error, || {
-            let key_name = non_empty(text_arg(key_name, key_name_len, "key name")?, "key name")?;
-            Ok(TypeNode::Set(KeyType::opaque(key_name)))
         })
     }
 }

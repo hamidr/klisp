@@ -234,10 +234,9 @@ pub use types_get::{
 pub use types_new::{
     klisp_type_new_any, klisp_type_new_any_record, klisp_type_new_bool, klisp_type_new_bytes,
     klisp_type_new_dyn, klisp_type_new_enum, klisp_type_new_float, klisp_type_new_int,
-    klisp_type_new_list, klisp_type_new_map, klisp_type_new_map_opaque,
-    klisp_type_new_map_with_key, klisp_type_new_opaque, klisp_type_new_open_record,
-    klisp_type_new_option, klisp_type_new_pipe, klisp_type_new_record, klisp_type_new_result,
-    klisp_type_new_script_opaque, klisp_type_new_set, klisp_type_new_set_opaque,
+    klisp_type_new_list, klisp_type_new_map, klisp_type_new_map_with_key, klisp_type_new_opaque,
+    klisp_type_new_open_record, klisp_type_new_option, klisp_type_new_pipe, klisp_type_new_record,
+    klisp_type_new_result, klisp_type_new_script_opaque, klisp_type_new_set,
     klisp_type_new_set_with_key, klisp_type_new_text, klisp_type_new_tuple, klisp_type_new_unit,
 };
 pub use value::{

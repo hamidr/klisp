@@ -14,8 +14,8 @@ use klisp_capi::{
     klisp_signature_get_return, klisp_string_free, klisp_string_get_text, klisp_type,
     klisp_type_free, klisp_type_get_key_kind, klisp_type_get_key_opaque_name, klisp_type_get_kind,
     klisp_type_get_opaque_name, klisp_type_get_value, klisp_type_new_int, klisp_type_new_map,
-    klisp_type_new_map_opaque, klisp_type_new_opaque, klisp_type_new_set,
-    klisp_type_new_set_opaque, klisp_type_to_text, klisp_value, klisp_value_free,
+    klisp_type_new_map_with_key, klisp_type_new_opaque, klisp_type_new_set,
+    klisp_type_new_set_with_key, klisp_type_to_text, klisp_value, klisp_value_free,
     klisp_value_get_entry, klisp_value_get_item, klisp_value_get_kind, klisp_value_get_opaque,
     klisp_value_new_int, klisp_value_new_map, klisp_value_new_opaque, klisp_value_new_set,
 };
@@ -137,9 +137,15 @@ fn given_opaque_map_and_set_types_when_created_then_key_kind_and_opaque_name_rou
     );
 
     let (kptr, klen) = c_str("Uuid");
+    let mut key_ty = ptr::null_mut();
+    assert_eq!(
+        unsafe { klisp_type_new_opaque(kptr, klen, &mut key_ty, &mut err) },
+        KLISP_STATUS_OK
+    );
+
     let mut map_ty = ptr::null_mut();
     assert_eq!(
-        unsafe { klisp_type_new_map_opaque(kptr, klen, int_ty, &mut map_ty, &mut err) },
+        unsafe { klisp_type_new_map_with_key(key_ty, int_ty, &mut map_ty, &mut err) },
         KLISP_STATUS_OK
     );
     assert_eq!(unsafe { klisp_type_get_kind(map_ty) }, KLISP_TYPE_KIND_MAP);
@@ -169,9 +175,10 @@ fn given_opaque_map_and_set_types_when_created_then_key_kind_and_opaque_name_rou
 
     let mut set_ty = ptr::null_mut();
     assert_eq!(
-        unsafe { klisp_type_new_set_opaque(kptr, klen, &mut set_ty, &mut err) },
+        unsafe { klisp_type_new_set_with_key(key_ty, &mut set_ty, &mut err) },
         KLISP_STATUS_OK
     );
+    unsafe { klisp_type_free(key_ty) };
     assert_eq!(unsafe { klisp_type_get_kind(set_ty) }, KLISP_TYPE_KIND_SET);
     assert_eq!(unsafe { type_text(set_ty) }, "(set Uuid)");
 
