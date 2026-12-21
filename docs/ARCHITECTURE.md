@@ -67,20 +67,21 @@ io.rs           (StepResult, Journal replay, IoCache continuation snapshots, Pip
   onto `lazyflow` `Pipe<Value>` streams on Tokio (ADR-009, ADR-011, ADR-014,
   ADR-030).
 - **`klisp-capi/`**: separate workspace crate exposing a C11 ABI
-  (`include/klisp.h`), header-only C++17 RAII wrapper (`include/klisp.hpp`),
+  (`include/klisp.h`), header-only C++20 RAII wrapper (`include/klisp.hpp`),
   and CMake package with `KLISP_ABI_VERSION` and panic guards, including `io`,
   `macros`, and `pipe` blueprints/callbacks with zero Tokio dependency
-  (ADR-031, ADR-033, ADR-034).
+  (ADR-031, ADR-033, ADR-034, ADR-053 .. ADR-056).
 - **`klisp-spec/`**: specification test runner for `.klisp` spec suites
   (ADR-023).
 
 ## Feature Boundaries
 
 - Core (zero features) includes pure functions (`declare` / `declare_with` ->
-  `CompiledFn::call`), `io` host commands / `Journal` / `IoCache` / `step` /
-  `step_cached`, `(pipe T)` stream blueprints and `apply_func` /
-  `step_func`, and `defsyntax` pattern macros / `STANDARD_PRELUDE` (ADR-034).
-  `CompiledFn::expanded()` (ADR-002, ADR-010, ADR-015).
+  `CompiledFn::call`, `call_batch`, `call_batch_all`), `io` host commands /
+  `Journal` / `IoCache` / `step` / `step_cached`, `(pipe T)` stream blueprints
+  and `apply_func` / `step_func`, and `defsyntax` pattern macros /
+  `STANDARD_PRELUDE` (ADR-034, ADR-056). `CompiledFn::expanded()` (ADR-002,
+  ADR-010, ADR-015).
 - `include` and `fs-loader` add `(include "name")` via host callbacks or
   root-confined filesystem loading (ADR-003).
 - `modules` adds multi-function `declare_module` with mutual recursion and
@@ -210,8 +211,10 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 | `typer.rs` | Iterative Hindley-Milner type inference, unification, `SignatureContract` / `EffectPolicy` checks, exhaustiveness/exit-path checks. |
 | `signature.rs` | `BoundaryType` and `Signature` validation, iterative `Drop`/`Display`, and formatting. |
 | `builtins.rs` | Builtin registry, signatures, and runtime implementations. |
-| `bytecode.rs` | Stack bytecode instruction set (`Op::MakeVariant`, `Op::CallHostPure`, `PatRule::Variant`, etc.) and iterative IR-to-bytecode compiler with `u16::MAX` local-slot enforcement. |
-| `eval.rs` | Stack bytecode VM, call frames, tail calls, synchronous `CallHostPure` dispatch, and delimited continuation capture. |
+| `bytecode.rs` | Compact 16-byte `Copy` stack bytecode instruction set (`Op`) with per-chunk `ChunkPools` side tables and iterative IR-to-bytecode compiler with `u16::MAX` local-slot enforcement. |
+| `eval.rs` | Stack bytecode VM, shared flat pure fast path (`call`, `call_batch`, `call_batch_all`), call frames, tail calls, synchronous `CallHostPure` dispatch, and delimited continuation capture. |
+| `dyn_val.rs` | `Arc`-shared `DynVal` JSON-like dynamic values with iterative `Drop`/`Eq` and RFC 8259 JSON parser/serializer under `SourceLimits` (ADR-055). |
+| `decode.rs` | Compile-time `DynSchema`, symmetric runtime `decode`/`encode`, and `HostDynCodec` bindings for opaque types (ADR-055). |
 | `budget.rs` | `Budget`, `Limits`, `Unlimited`, `BudgetExceeded`, and compiler arena charging. |
 | `value.rs` | Runtime `Value` (iterative `Drop`/`Eq`/`Display`), `Key`, `ListVal`, `Func`, `PipeVal`, `PipeStage`, `PipeTerminal`. |
 | `traverse.rs` | Shared iterative work-list traversal helpers for bounded-stack walks. |

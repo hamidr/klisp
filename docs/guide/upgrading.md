@@ -3,6 +3,58 @@
 This guide lists breaking changes across `klisp`, `klisp-capi`, and
 `klisp-lazyflow` releases and how to migrate host code.
 
+## Upgrading to `0.16.0` (unreleased)
+
+### `klisp`
+
+- **Database and high-throughput host capabilities (ADR-050 .. ADR-056)**:
+  - Host bytes-backed opaque types (ADR-050) and file-scoped visibility /
+    opaque metadata `^:private`, `^:opaque`, `^:key`, `^:ord` (ADR-051).
+  - First-class `bytes` type, `bytes/*` builtins, `Key::Bytes`, and
+    `#klisp/bytes` EDN codec (ADR-052).
+  - Host-defined IO capability tags (`CommandSig::with_io_capability`,
+    `Dialect::io_capability`, `! #{cap}` in `defsig`, and
+    `IoPolicy::AllowedCapabilities`; ADR-054). `Effects` now carries
+    `io_untagged: bool` and `io_caps: BTreeSet<String>` alongside `io: bool`.
+  - First-class `dyn`, `(result T E)`, symmetric `decode` / `encode`,
+    `dyn/*` navigation, and `Dialect::opaque_dyn_codec` (ADR-055).
+  - Direct flat VM fast path for pure `CompiledFn::call` and reusable-VM
+    `CompiledFn::call_batch` / `call_batch_all` (ADR-056), backed by compact
+    16-byte `Copy` `Op` instructions with per-chunk `ChunkPools`.
+- **Breaking removals and representation changes**:
+  - Removed the single-item `CompiledFn::step_batch` / `StepBatchResult` shim
+    (use `step` or `step_cached`).
+  - Removed the legacy journal v1 decoder, `JournalEntry.error`, and
+    `Journal::push_error` (use `Journal::push_failed` with typed `Value`
+    failures).
+  - Removed the `step` fallback from `CompiledFn::call`: pure functions run
+    directly on the flat VM fast path, and `io`-effect functions return
+    `CallError::Body`.
+  - `DynVal::Array` and `DynVal::Object` now store `Arc<Vec<Arc<DynVal>>>` and
+    `Arc<BTreeMap<Arc<str>, Arc<DynVal>>>` so `dyn/get` and `dyn/at` run in
+    O(1) without deep-cloning subtrees. Prefer `DynVal::array` /
+    `DynVal::object` constructors or wrap child elements in `Arc::new`.
+
+### `klisp-capi`
+
+- **ABI version bumped to `16`**: `KLISP_ABI_VERSION` is now `16`, adding
+  `bytes` (ADR-052), pure host functions and dialect-bound artifact loading
+  (ADR-053), IO capability tags (ADR-054), `dyn` / `result` / opaque dyn
+  codecs (ADR-055), and `klisp_compiled_fn_call_batch` /
+  `klisp_compiled_fn_call_batch_all` (ADR-056).
+- **Breaking removals**:
+  - Removed `klisp_compiled_fn_step_batch`,
+    `klisp_compiled_fn_step_batch_cached`, `klisp_step_batch_result*`, and the
+    matching `klisp.hpp` `step_batch` wrappers (use `klisp_compiled_fn_step` /
+    `step_cached`).
+  - Removed `klisp_journal_push_error`, `klisp_journal_push_pipe_error`, and
+    the matching `klisp.hpp` wrappers (use `klisp_journal_push_failed` /
+    `Journal::push_failed`).
+  - Removed superseded `klisp_type_new_map_opaque`,
+    `klisp_type_new_set_opaque`, and `Type::map_opaque` / `Type::set_opaque`
+    (use `klisp_type_new_map_with_key` / `klisp_type_new_set_with_key` and
+    `Type::map(KeyType::...)` / `Type::set(KeyType::...)`).
+
 ## Upgrading to `0.15.0`
 
 ### `klisp`

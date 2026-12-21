@@ -252,8 +252,9 @@ assert_eq!(type_err.pos.map(|p| p.line), Some(2));
 `CompiledFn` exposes:
 
 - `name() -> &str` and `signature() -> &Signature` (where `Signature::effects`
-  is an `Effects { io: bool, fails: Vec<BoundaryType> }` with
-  `Effects::is_pure()` and `Signature::effects_text()`)
+  is an `Effects { io: bool, io_untagged: bool, io_caps: BTreeSet<String>,
+  fails: Vec<BoundaryType> }` with `Effects::is_pure()` and
+  `Signature::effects_text()`)
 - `meta() -> &BTreeMap<String, Value>`: compile-time literal metadata attached
   by a top-level `(syntax/meta {:k lit ...} (fn ...))` wrapper (empty when
   absent). Keyword keys are stored without the leading `:`, keyword values are
@@ -265,8 +266,9 @@ assert_eq!(type_err.pos.map(|p| p.line), Some(2));
   `Err(CallError::Failed(Value))`; runtime errors (`Arity`, `ArgType`, `Fuel`,
   `Cancelled`, `Memory`, `Steps`, `ResultType`, `Journal`, `Body`) stay
   separate `CallError` variants outside effect rows and cannot be caught by
-  `recover` or intercepted by `finally`. Pure functions take a direct VM fast
-  path without `Journal`/`IoCache` setup.
+  `recover` or intercepted by `finally`. Pure functions execute directly on the
+  shared flat VM fast path without `Journal`/`IoCache` setup or `step`
+  fallback.
 - `call_batch(rows, limits) -> BatchCallOutcome` (fail-fast, returning
   `Result<Vec<Value>, BatchRowError>` and `total_fuel_used`) and
   `call_batch_all(rows, limits) -> Vec<CallOutcome>` (continue-on-error):

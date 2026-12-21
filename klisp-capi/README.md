@@ -45,6 +45,18 @@ for embedding `klisp` in non-Rust hosts (ADR-031).
   `const klisp_value *const *` argument arrays, plus `CompiledFn::call_batch` /
   `call_batch_all` in `klisp.hpp`.
 
+## Breaking removals in ABI 16
+
+- Removed single-item `klisp_compiled_fn_step_batch`,
+  `klisp_compiled_fn_step_batch_cached`, and `klisp_step_batch_result*` (use
+  `klisp_compiled_fn_step` / `step_cached`).
+- Removed legacy `klisp_journal_push_error` and `klisp_journal_push_pipe_error`
+  (use `klisp_journal_push_failed` with a typed `klisp_value`).
+- Removed superseded `klisp_type_new_map_opaque` and
+  `klisp_type_new_set_opaque` (use `klisp_type_new_map_with_key` /
+  `klisp_type_new_set_with_key`, or `Type::map(KeyType::...)` /
+  `Type::set(KeyType::...)` in `klisp.hpp`).
+
 ## Thread stack size
 
 In release builds, `klisp-capi` guarantees stack-safe compilation, codec reads,
