@@ -34,6 +34,8 @@ mod anon_fn_tests;
 #[cfg(test)]
 mod as_pat_tests;
 #[cfg(test)]
+mod batch_call_tests;
+#[cfg(test)]
 mod builtin_tests;
 #[cfg(test)]
 mod call_tests;
@@ -1197,6 +1199,20 @@ pub struct CallOutcome {
     pub fuel_used: u64,
 }
 
+/// Row index and runtime error for a failing row in [`CompiledFn::call_batch`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchRowError {
+    pub row: usize,
+    pub error: CallError,
+}
+
+/// Result and accumulated fuel for a [`CompiledFn::call_batch`] invocation.
+#[derive(Debug)]
+pub struct BatchCallOutcome {
+    pub result: Result<Vec<Value>, BatchRowError>,
+    pub total_fuel_used: u64,
+}
+
 /// Every builtin function name this build resolves, such as `+`, `car`,
 /// `set/conj` or `pipe/map` (`pipe`): only the names the
 /// enabled Cargo features compile in. Prelude macros and host commands are
@@ -1549,30 +1565,95 @@ impl CompiledFn {
         )
     }
 
+    fn io_function_error() -> CallError {
+        CallError::Body {
+            reason: "IO function must be run with step".to_string(),
+            pos: Pos::default(),
+            source: None,
+        }
+    }
+
     /// Calls a pure function with `args` under the fuel, stack, cancellation,
     /// and memory `limits`.
     pub fn call(&self, args: &[Value], limits: &Limits<'_>) -> CallOutcome {
-        {
-            let outcome = self.step(args, &Journal::new(), &ChainLimits::new(*limits));
-            let result = match outcome.result {
-                Ok(StepResult::Done(v)) => Ok(v),
-                Ok(StepResult::Command { .. }) => Err(CallError::Body {
-                    reason: "IO function must be run with step".to_string(),
-                    pos: Pos::default(),
-                    source: None,
-                }),
-                Ok(StepResult::Pipe { .. }) => Err(CallError::Body {
-                    reason: "IO function must be run with step".to_string(),
-                    pos: Pos::default(),
-                    source: None,
-                }),
-                Err(e) => Err(e),
-            };
-            CallOutcome {
-                result,
-                fuel_used: outcome.fuel_used,
+        if !self.signature.effects.io {
+            if let Err(e) = self.check_args(args) {
+                return CallOutcome {
+                    result: Err(e),
+                    fuel_used: 0,
+                };
             }
+            return eval::eval_pure(&self.program, args, self.signature.ret_optional, limits);
         }
+        let outcome = self.step(args, &Journal::new(), &ChainLimits::new(*limits));
+        let result = match outcome.result {
+            Ok(StepResult::Done(v)) => Ok(v),
+            Ok(StepResult::Command { .. }) | Ok(StepResult::Pipe { .. }) => {
+                Err(Self::io_function_error())
+            }
+            Err(e) => Err(e),
+        };
+        CallOutcome {
+            result,
+            fuel_used: outcome.fuel_used,
+        }
+    }
+
+    /// Evaluates a pure function over a batch of argument rows on a single
+    /// reusable VM, stopping at the first failing row.
+    ///
+    /// Fuel and memory limits reset between rows; the cancellation callback in
+    /// `limits` applies across the batch. IO functions are rejected immediately
+    /// at row `0` with `total_fuel_used == 0`.
+    pub fn call_batch<R: AsRef<[Value]>>(
+        &self,
+        rows: &[R],
+        limits: &Limits<'_>,
+    ) -> BatchCallOutcome {
+        if self.signature.effects.io {
+            return BatchCallOutcome {
+                result: Err(BatchRowError {
+                    row: 0,
+                    error: Self::io_function_error(),
+                }),
+                total_fuel_used: 0,
+            };
+        }
+        eval::eval_pure_batch(
+            &self.program,
+            rows,
+            self.signature.ret_optional,
+            limits,
+            |args| self.check_args(args),
+        )
+    }
+
+    /// Evaluates a pure function over every row in `rows` on a single reusable
+    /// VM, returning one [`CallOutcome`] per row without stopping on errors.
+    ///
+    /// Fuel and memory limits reset between rows; the cancellation callback in
+    /// `limits` applies across the batch. If this function has IO effects,
+    /// every row returns an IO body error with `fuel_used == 0`.
+    pub fn call_batch_all<R: AsRef<[Value]>>(
+        &self,
+        rows: &[R],
+        limits: &Limits<'_>,
+    ) -> Vec<CallOutcome> {
+        if self.signature.effects.io {
+            return (0..rows.len())
+                .map(|_| CallOutcome {
+                    result: Err(Self::io_function_error()),
+                    fuel_used: 0,
+                })
+                .collect();
+        }
+        eval::eval_pure_batch_all(
+            &self.program,
+            rows,
+            self.signature.ret_optional,
+            limits,
+            |args| self.check_args(args),
+        )
     }
 
     /// Invokes a captured pure [`Func`] with `args` under per-element `limits`.
@@ -1581,18 +1662,7 @@ impl CompiledFn {
         let res = m.apply(&Value::Func(func.clone()), args.to_vec(), Pos::default());
         let fuel_used = m.used;
         m.release_all();
-        let result = match res {
-            Ok(v) => Ok(v),
-            Err(eval::Stop::Fuel) => Err(CallError::Fuel),
-            Err(eval::Stop::Cancelled) => Err(CallError::Cancelled),
-            Err(eval::Stop::Memory) => Err(CallError::Memory),
-            Err(eval::Stop::Failed(val)) => Err(CallError::Failed(val)),
-            Err(eval::Stop::Body(reason, pos, source)) => Err(CallError::Body {
-                reason,
-                pos,
-                source: source.map(|s| s.to_string()),
-            }),
-        };
+        let result = res.map_err(eval::map_stop);
         CallOutcome { result, fuel_used }
     }
 

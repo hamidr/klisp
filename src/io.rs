@@ -1,6 +1,6 @@
 use crate::ast::Pos;
 use crate::budget::Limits;
-use crate::eval::{CallFrame, Machine, PendingIo, Program, Stop, VmStep};
+use crate::eval::{map_stop, wrap_optional, CallFrame, Machine, PendingIo, Program, Stop, VmStep};
 use crate::journal::JournalError;
 use crate::signature::{is_boundary_value, BoundaryType, KeyType};
 use crate::traverse::{DropDrain, Event, Traversal};
@@ -1685,28 +1685,6 @@ fn finish_pure(val: Value, ret_optional: bool, journal: &Journal) -> Result<Step
         });
     }
     Ok(StepResult::Done(wrap_optional(val, ret_optional)))
-}
-
-fn wrap_optional(v: Value, ret_optional: bool) -> Value {
-    if ret_optional && !matches!(v, Value::Option(_)) {
-        Value::some(v)
-    } else {
-        v
-    }
-}
-
-fn map_stop(stop: Stop) -> CallError {
-    match stop {
-        Stop::Fuel => CallError::Fuel,
-        Stop::Cancelled => CallError::Cancelled,
-        Stop::Memory => CallError::Memory,
-        Stop::Failed(val) => CallError::Failed(val),
-        Stop::Body(reason, pos, source) => CallError::Body {
-            reason,
-            pos,
-            source: source.map(|s| s.to_string()),
-        },
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

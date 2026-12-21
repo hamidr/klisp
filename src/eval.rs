@@ -71,6 +71,12 @@ impl ScratchGuard {
                 locals: Vec::new(),
             })
     }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.stack.clear();
+        self.locals.clear();
+    }
 }
 
 impl Drop for ScratchGuard {
@@ -726,6 +732,147 @@ pub(crate) struct Machine<'p, 'l> {
     spare_locals: Vec<Value>,
 }
 
+pub(crate) fn wrap_optional(v: Value, ret_optional: bool) -> Value {
+    if ret_optional && !matches!(v, Value::Option(_)) {
+        Value::some(v)
+    } else {
+        v
+    }
+}
+
+pub(crate) fn map_stop(stop: Stop) -> crate::CallError {
+    match stop {
+        Stop::Fuel => crate::CallError::Fuel,
+        Stop::Cancelled => crate::CallError::Cancelled,
+        Stop::Memory => crate::CallError::Memory,
+        Stop::Failed(val) => crate::CallError::Failed(val),
+        Stop::Body(reason, pos, source) => crate::CallError::Body {
+            reason,
+            pos,
+            source: source.map(|s| s.to_string()),
+        },
+    }
+}
+
+pub(crate) fn eval_pure(
+    program: &Program,
+    args: &[Value],
+    ret_optional: bool,
+    limits: &Limits<'_>,
+) -> crate::CallOutcome {
+    let mut m = Machine::with_used(program, limits, 0);
+    let result = match m.call_top_slice(args) {
+        Ok(val) => Ok(wrap_optional(val, ret_optional)),
+        Err(stop) => Err(map_stop(stop)),
+    };
+    let fuel_used = m.used;
+    m.release_all();
+    crate::CallOutcome { result, fuel_used }
+}
+
+pub(crate) fn eval_pure_batch<R: AsRef<[Value]>>(
+    program: &Program,
+    rows: &[R],
+    ret_optional: bool,
+    limits: &Limits<'_>,
+    mut check_args: impl FnMut(&[Value]) -> Result<(), crate::CallError>,
+) -> crate::BatchCallOutcome {
+    if rows.is_empty() {
+        return crate::BatchCallOutcome {
+            result: Ok(Vec::new()),
+            total_fuel_used: 0,
+        };
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mut total_fuel_used = 0u64;
+    let mut m = Machine::with_used(program, limits, 0);
+    let mut scratch = ScratchGuard::take();
+    for (row, args_ref) in rows.iter().enumerate() {
+        if (limits.cancel)() {
+            m.reset_for_next_row();
+            scratch.clear();
+            return crate::BatchCallOutcome {
+                result: Err(crate::BatchRowError {
+                    row,
+                    error: crate::CallError::Cancelled,
+                }),
+                total_fuel_used,
+            };
+        }
+        let args = args_ref.as_ref();
+        if let Err(error) = check_args(args) {
+            m.reset_for_next_row();
+            scratch.clear();
+            return crate::BatchCallOutcome {
+                result: Err(crate::BatchRowError { row, error }),
+                total_fuel_used,
+            };
+        }
+        let row_res = m.call_top_slice_with_scratch(args, &mut scratch);
+        total_fuel_used = total_fuel_used.saturating_add(m.used);
+        m.reset_for_next_row();
+        scratch.clear();
+        match row_res {
+            Ok(val) => out.push(wrap_optional(val, ret_optional)),
+            Err(stop) => {
+                return crate::BatchCallOutcome {
+                    result: Err(crate::BatchRowError {
+                        row,
+                        error: map_stop(stop),
+                    }),
+                    total_fuel_used,
+                };
+            }
+        }
+    }
+    crate::BatchCallOutcome {
+        result: Ok(out),
+        total_fuel_used,
+    }
+}
+
+pub(crate) fn eval_pure_batch_all<R: AsRef<[Value]>>(
+    program: &Program,
+    rows: &[R],
+    ret_optional: bool,
+    limits: &Limits<'_>,
+    mut check_args: impl FnMut(&[Value]) -> Result<(), crate::CallError>,
+) -> Vec<crate::CallOutcome> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mut m = Machine::with_used(program, limits, 0);
+    let mut scratch = ScratchGuard::take();
+    for args_ref in rows {
+        if (limits.cancel)() {
+            out.push(crate::CallOutcome {
+                result: Err(crate::CallError::Cancelled),
+                fuel_used: 0,
+            });
+            continue;
+        }
+        let args = args_ref.as_ref();
+        if let Err(error) = check_args(args) {
+            out.push(crate::CallOutcome {
+                result: Err(error),
+                fuel_used: 0,
+            });
+            continue;
+        }
+        let row_res = m.call_top_slice_with_scratch(args, &mut scratch);
+        let fuel_used = m.used;
+        m.reset_for_next_row();
+        scratch.clear();
+        let result = match row_res {
+            Ok(val) => Ok(wrap_optional(val, ret_optional)),
+            Err(stop) => Err(map_stop(stop)),
+        };
+        out.push(crate::CallOutcome { result, fuel_used });
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) fn run(program: &Program, args: Vec<Value>, fuel: u64) -> (Result<Value, Stop>, u64) {
     run_with(program, args, &Limits::unbounded(fuel))
@@ -776,6 +923,13 @@ impl<'p, 'l> Machine<'p, 'l> {
         self.charged = 0;
     }
 
+    pub(crate) fn reset_for_next_row(&mut self) {
+        self.release_all();
+        self.used = 0;
+        self.depth = 0;
+        self.spare_locals.clear();
+    }
+
     pub(crate) fn pipe_stage(&self, stage: crate::value::PipeVal, pos: Pos) -> Result<Value, Stop> {
         if let Err(msg) = stage.check_operator_limit(self.limits.max_pipe_operators) {
             return body_error(msg, pos);
@@ -789,6 +943,25 @@ impl<'p, 'l> Machine<'p, 'l> {
             &[],
             args.into_iter(),
             Pos::default(),
+        )
+    }
+
+    pub(crate) fn call_top_slice(&mut self, args: &[Value]) -> Result<Value, Stop> {
+        let mut scratch = ScratchGuard::take();
+        self.call_top_slice_with_scratch(args, &mut scratch)
+    }
+
+    fn call_top_slice_with_scratch(
+        &mut self,
+        args: &[Value],
+        scratch: &mut ScratchGuard,
+    ) -> Result<Value, Stop> {
+        self.run_closure_in_scratch(
+            self.program.entry_chunk,
+            &[],
+            args.iter().cloned(),
+            Pos::default(),
+            scratch,
         )
     }
 
@@ -1240,10 +1413,21 @@ impl<'p, 'l> Machine<'p, 'l> {
         args: impl ExactSizeIterator<Item = Value>,
         pos: Pos,
     ) -> Result<Value, Stop> {
+        let mut scratch = ScratchGuard::take();
+        self.run_closure_in_scratch(chunk_id, captures, args, pos, &mut scratch)
+    }
+
+    fn run_closure_in_scratch(
+        &mut self,
+        chunk_id: u32,
+        captures: &[Value],
+        args: impl ExactSizeIterator<Item = Value>,
+        pos: Pos,
+        scratch: &mut ScratchGuard,
+    ) -> Result<Value, Stop> {
         if self.depth >= self.limits.max_depth {
             return body_error("recursion too deep", pos);
         }
-        let mut scratch = ScratchGuard::take();
         let locals = if self.spare_locals.capacity() >= scratch.locals.capacity() {
             std::mem::take(&mut self.spare_locals)
         } else {
@@ -1259,6 +1443,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         for f in scratch.frames.drain(..) {
             self.release_frame_owned(f);
         }
+        scratch.stack.clear();
         if self.spare_locals.capacity() > scratch.locals.capacity() {
             scratch.locals = std::mem::take(&mut self.spare_locals);
         }
