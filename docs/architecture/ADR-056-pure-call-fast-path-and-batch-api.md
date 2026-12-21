@@ -1,7 +1,7 @@
 ---
 id: ADR-056
 title: Pure CompiledFn::call fast path and reusable-VM batch call API
-status: accepted
+status: implementing
 date: 2026-12-21
 status_date: 2026-12-21
 summary: Bypass step/Journal in pure CompiledFn::call and add Rust + klisp-capi batch call APIs with >=30% 10k-row speedup
