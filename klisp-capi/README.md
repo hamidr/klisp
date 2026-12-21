@@ -12,6 +12,26 @@ for embedding `klisp` in non-Rust hosts (ADR-031).
   and returns a `klisp_status` code.
 - `klisp_features()` reports the compiled feature bitmask (`KLISP_FEATURE_BIT_*`).
 
+## Key capabilities in ABI 16
+
+- **Byte buffers (`bytes`, ADR-052):** `KLISP_TYPE_KIND_BYTES`,
+  `KLISP_KEY_KIND_BYTES`, `KLISP_VALUE_KIND_BYTES`, `klisp_type_new_bytes`,
+  `klisp_value_new_bytes`, `klisp_value_get_bytes`, and `Value::bytes` /
+  `Value::as_bytes` / `Type::bytes` in `klisp.hpp`.
+- **Pure host functions and dialect-bound artifacts (ADR-053):**
+  `klisp_dialect_builder_add_pure_fn` with opaque `klisp_pure_call_ctx`
+  (`set_value`, `set_error`, `charge_fuel`, `fuel_remaining`, `charge_memory`,
+  `is_cancelled`), unconditional `klisp_user_data_free_fn`, and
+  `klisp_compiled_fn_from_artifact_text_with_dialect*` (with `PureCallCtx`,
+  `DialectBuilder::add_pure_fn`, and
+  `CompiledFn::from_artifact_text_with_dialect*` in `klisp.hpp`).
+- **Host-defined IO capability tags (ADR-054):**
+  `klisp_dialect_builder_add_command_with_capabilities`,
+  `klisp_signature_get_io_untagged`, `klisp_signature_get_io_capability_count`,
+  and `klisp_signature_get_io_capability` (with `DialectBuilder::command`
+  capabilities overload and `Signature::io_untagged` / `io_capability_*` in
+  `klisp.hpp`); `klisp_signature_get_io` stays `true` for any IO.
+
 ## Thread stack size
 
 In release builds, `klisp-capi` guarantees stack-safe compilation, codec reads,

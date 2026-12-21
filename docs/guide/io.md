@@ -158,6 +158,28 @@ assert_eq!(
 );
 ```
 
+## Host-defined IO capability tags
+
+Hosts can tag commands with domain capability names (such as `"db/read"`,
+`"db/write"`, or `"net"`) via `CommandSig::with_io_capability` /
+`with_io_capabilities` (and declare standalone capability names via
+`Dialect::io_capability`):
+
+- Untagged commands and pipe terminals (`pipe/collect`, `pipe/fold`, etc.)
+  default fail-closed to untagged `io` (`Effects.io_untagged == true`).
+- Tagged commands populate `Effects.io_caps` (`BTreeSet<String>`); calling both
+  a tagged command and an untagged command keeps `io_untagged == true`.
+- `Effects.io` remains `true` whenever `io_untagged || !io_caps.is_empty()`.
+- `defsig` enforces capability subsets (`! #{db/read}` accepts pure code and
+  `db/read` commands, rejecting `db/write`, untagged `io`, and unknown effect
+  names; `! #{io}` accepts any IO).
+- `SignatureContract` enforces fail-closed allowlists via
+  `IoPolicy::AllowedCapabilities(BTreeSet<String>)`, allowing pure functions
+  and IO functions where `!io_untagged && io_caps.is_subset(allowed)`.
+- `Dialect::specialized_command` (ADR-045) can assign distinct capability tags
+  per call site (for example, `"db/read"` for `SELECT` and `"db/write"` for
+  `DELETE`).
+
 ## Stepping modes
 
 `CompiledFn` offers three drivers, all bounded by `ChainLimits`:

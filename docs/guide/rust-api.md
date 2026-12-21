@@ -173,9 +173,15 @@ limits. Builder methods:
     `(option T)` for those four scalar types).
   - `with_effects(EffectPolicy)`: defaults to `EffectPolicy::new()` (allowing
     all effects; `EffectPolicy::pure()` forbids all three) with builders
-    `with_io(IoPolicy::{Forbid, Allow, Require})`,
+    `with_io(IoPolicy::{Forbid, Allow, Require, AllowedCapabilities(BTreeSet<String>)})`,
     `with_fails(FailPolicy::{Forbid, Allow, Allowed(Vec<BoundaryType>)})`, and
     `with_pipes(PipePolicy::{Forbid, Allow})`.
+    `IoPolicy::AllowedCapabilities` is fail-closed: it allows pure functions
+    and IO functions where `!effects.io_untagged` and every capability in
+    `effects.io_caps` is in the allowlist.
+- `io_capability(name)` / `CommandSig::with_io_capability(name)`: registers
+  host-defined IO capability tags (validated as klisp symbols; rejected on
+  `pipe_source` and `pure_fn`).
   Parameter and return constraints unify during type inference so mismatches
   report source-precise `Diagnostic` positions at the offending expression;
   effect policies check after effect-row generalization.
@@ -294,9 +300,9 @@ parsing in `clojure-reader` and voids this bound.
 
 ## Values and types
 
-- `Value`: runtime values (`Int`, `Float`, `Bool`, `Text`, `Unit`, `Nil`,
-  `Some`, `List`, `Tuple`, `Record`, `Variant` via `Value::variant`, `Map`,
-  `Set`, `Func`, `Pipe`, etc.).
+- `Value`: runtime values (`Int`, `Float`, `Bool`, `Text`, `Bytes`, `Unit`,
+  `Nil`, `Some`, `List`, `Tuple`, `Record`, `Variant` via `Value::variant`,
+  `Opaque`, `Map`, `Set`, `Func`, `Pipe`, etc.).
 - `Value::to_edn_text() -> String`,
   `Value::from_edn_text(text) -> Result<Value, ValueTextError>` and
   `Value::from_edn_text_with(text, limits)`: the EDN text form of a value,
@@ -304,7 +310,9 @@ parsing in `clojure-reader` and voids this bound.
   hosts and journals share one form. Records are `{:field v}` (or `{}` when
   empty), maps `(hmap k v ...)` (or `(hmap)` when empty), sets `#{...}`,
   options `nil` and `(some v)`, tuples `(tuple a b)`, variants
-  `(variant "Enum" "Tag" payload)` and unit `unit`. Functions and pipes are
+  `(variant "Enum" "Tag" payload)`, byte buffers `#klisp/bytes "<base64>"`,
+  host opaque values `#klisp/opaque ["Tag" "<base64>"]`, and unit `unit`.
+  Functions and pipes are
   written as `nil`; non-finite floats are refused on read. Reading takes
   exactly one value form and refuses oversized (`SourceLimits::max_bytes`),
   malformed, or non-value text with a `#[non_exhaustive]` `ValueTextError`.
@@ -312,10 +320,11 @@ parsing in `clojure-reader` and voids this bound.
   `65,535` (`u16::MAX`) simultaneous local slots; sequential scopes reuse slots,
   and exceeding the limit returns a compile-time `Diagnostic`.
 - `BoundaryType`: boundary types for `Signature` (`Int`, `Float`, `Bool`,
-  `Text`, `Unit`, `Option`, `List`, `Tuple`, `Map`, `Set`, closed `Record`,
-  parameter-position `OpenRecord`, nominal tagged union `Enum` via
-  `BoundaryType::enum_type`, and feature-gated `Pipe`).
-- `KeyType`: scalar key types (`Int`, `Bool`, `Text`) for `BoundaryType::Map`,
+  `Text`, `Bytes`, `Unit`, `Option`, `List`, `Tuple`, `Map`, `Set`, closed
+  `Record`, parameter-position `OpenRecord`, nominal tagged union `Enum` via
+  `BoundaryType::enum_type`, host `Opaque`, script `ScriptOpaque`, and `Pipe`).
+- `KeyType`: scalar and nominal key types (`Int`, `Bool`, `Text`, `Bytes`,
+  `Opaque`, `ScriptOpaque`, `Enum`) for `BoundaryType::Map`,
   `BoundaryType::Set`, and `CommandType::Map`.
 - `CommandType` (`io`): command parameter and return types (`Scalar`,
   `CommandType::unit()`, `CommandType::enum_type(name, variants)`, closed
@@ -339,7 +348,10 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
 - `CompiledFn::from_artifact_text(text) -> Result<CompiledFn, ArtifactError>`
 - `CompiledFn::from_artifact_text_with(text, limits) -> Result<CompiledFn, ArtifactError>`
 - `CompiledFn::from_artifact_text_with_dialect(dialect, text) -> Result<CompiledFn, ArtifactError>`
-- `CompiledFn::from_artifact_text_with_dialect_and_limits(dialect, text, limits) -> Result<CompiledFn, ArtifactError>`
+- `CompiledFn::from_artifact_text_with_dialect_and_limits(dialect, text, limits) -> Result<CompiledFn, ArtifactError>`:
+  bind pure host functions and host opaque types from `dialect` and verify that
+  recorded command signatures (including IO capability tags) still match
+  `dialect`.
 - `artifact_expanded_text(text)` / `artifact_expanded_text_with(text, limits)`:
   extract the embedded macro-free expanded source from an artifact without
   decoding bytecode, allowing hosts to recompile stored artifacts across

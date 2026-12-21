@@ -14,6 +14,7 @@ boundary types:
 - `float`: finite 64-bit floating point (`f64`, NaN and infinity rejected)
 - `bool`: boolean (`true` / `false`)
 - `text`: UTF-8 string
+- `bytes`: immutable raw byte buffer (`^bytes`, `Key`/`Ord`, `#<bytes len=N>` display)
 - `unit`: zero-payload unit value (`unit` literal, `^unit` hint)
 - Homogeneous lists (`(list T)`), fixed-arity tuples (`(tuple T1 T2 ...)`),
   typed maps (`(map K V)`), typed sets (`(set K)`), closed structural records
@@ -23,7 +24,7 @@ boundary types:
   (`BoundaryType::Enum`, formatted by enum name such as `Event`)
 - Optional values (`(option T)` and top-level optional returns `T?` via `nil`
   and `(some x)`)
-- Effect rows (`! {io}`, `! {fail E}`) on function signatures
+- Effect rows (`! {io}`, `! {db/read}`, `! {fail E}`) on function signatures
 - `(pipe T)` stream blueprints
 
 ### Internal types
@@ -512,6 +513,26 @@ assert_eq!(out.result.unwrap(), Value::text("\t\r\n\\\""));
 assert!(declare("bad_escape", r#"(fn [] "\u0041")"#).is_err());
 ```
 
+## Byte buffers (`bytes`)
+
+`bytes` is a first-class immutable binary buffer (`Value::Bytes(Arc<[u8]>)`)
+with `=`, lexicographic `<`, `>`, `<=`, `>=`, `map`/`set` key support,
+`#<bytes len=N>` display, and `#klisp/bytes "<base64>"` EDN serialization under
+`SourceLimits`. All allocating operations charge the VM memory budget.
+
+Core `bytes/*` builtins:
+
+- `(bytes/len b)` -> `int`
+- `(bytes/get b i)` -> `(option int)` (`0..=255`, or `nil` if out of range)
+- `(bytes/slice b start end)` -> `bytes` (copies into a fresh buffer; raises a
+  body error if `start < 0`, `end < start`, or `end > len`)
+- `(bytes/concat a b)` -> `bytes`
+- `(bytes/from-list xs)` -> `bytes` (raises a body error if any element is
+  outside `0..=255`)
+- `(bytes/to-list b)` -> `(list int)`
+- `(bytes/from-utf8 s)` -> `bytes`
+- `(bytes/to-utf8 b)` -> `(option text)` (`nil` on invalid UTF-8)
+
 ## Maps and sets
 
 Immutable maps (`(hmap k1 v1 ...)` and `(hmap)`, backed by persistent
@@ -663,8 +684,14 @@ assert_eq!(out.result.unwrap(), Value::Int(10));
 
 klisp tracks three fixed effects in inferred effect rows:
 
-- **`io`**: performed by calling registered host commands and
-  answered only by the host.
+- **`io` and host-defined IO capabilities**: performed by calling registered
+  host commands and answered only by the host. Commands tagged by the host with
+  capability names (such as `db/read` or `db/write`) infer those capabilities
+  directly as first-class effects (`! {db/read}`, `! {db/read, db/write}`),
+  while untagged commands and pipe terminals infer unrestricted `io` (`! {io}`).
+  In `defsig`, `! #{db/read}` restricts the body to `db/read` (rejecting
+  `db/write`, untagged `io`, and unknown effect names), while `! #{io}` accepts
+  any host IO.
 - **`fail E`**: raised by `(fail expr)` for any boundary-typed value `E`
   (`defdata` tagged unions are recommended for structured domain errors, and
   `text` is also valid). Unhandled failures reach the host as
