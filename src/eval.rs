@@ -761,7 +761,8 @@ pub(crate) fn eval_pure(
     limits: &Limits<'_>,
 ) -> crate::CallOutcome {
     let mut m = Machine::with_used(program, limits, 0);
-    let result = match m.call_top(args.iter().cloned()) {
+    let mut scratch = ScratchGuard::take();
+    let result = match m.call_top_batch_row(args, &mut scratch) {
         Ok(val) => Ok(wrap_optional(val, ret_optional)),
         Err(stop) => Err(map_stop(stop)),
     };
@@ -1005,7 +1006,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         loop {
             self.spend(1)?;
             let op = &code[pc];
-            let pos = positions[pc];
             match op {
                 Op::LoadInt(n) => {
                     pc += 1;
@@ -1053,6 +1053,48 @@ impl<'p, 'l> Machine<'p, 'l> {
                     let v = stack.pop().expect("operand on stack");
                     locals[usize::from(*slot)] = v;
                 }
+                Op::MakeRecord(keys) => {
+                    let count = keys.len();
+                    if self.has_budget {
+                        let key_bytes: usize = keys.iter().map(|k| k.len()).sum();
+                        if let Err(stop) = self.alloc_record(count, key_bytes) {
+                            stack.clear();
+                            return Err(Self::attach_chunk_source(chunk, stop));
+                        }
+                    }
+                    let split = stack.len() - count;
+                    let mut rec = BTreeMap::new();
+                    for (k, v) in keys.iter().zip(stack.drain(split..)) {
+                        rec.insert(Arc::clone(k), v);
+                    }
+                    stack.push(Value::Record(Arc::new(rec)));
+                    pc += 1;
+                }
+                Op::MakeTuple(n) => {
+                    let count = usize::from(*n);
+                    if self.has_budget {
+                        if let Err(stop) = self.alloc_values(count) {
+                            stack.clear();
+                            return Err(Self::attach_chunk_source(chunk, stop));
+                        }
+                    }
+                    let split = stack.len() - count;
+                    let items = stack.split_off(split);
+                    stack.push(Value::tuple(items));
+                    pc += 1;
+                }
+                Op::GetField(field) => {
+                    if let Some(Value::Record(rec)) = stack.last() {
+                        if let Some(val) = rec.get(field) {
+                            let val = val.clone();
+                            *stack.last_mut().expect("record on stack") = val;
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    self.used -= 1;
+                    return self.finish_batch_row_in_vm(chunk_id, pc, scratch);
+                }
                 Op::Jump(target) => {
                     pc = *target as usize;
                 }
@@ -1069,7 +1111,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                 Op::CallBuiltin(b, argc) => {
                     let count = usize::from(*argc);
                     let split = stack.len() - count;
-                    if let Some(res) = self.try_builtin_slice(*b, &stack[split..], pos) {
+                    if let Some(res) = self.try_builtin_slice(*b, &stack[split..], positions[pc]) {
                         match res {
                             Ok(val) => {
                                 if count > 0 {
@@ -1093,12 +1135,39 @@ impl<'p, 'l> Machine<'p, 'l> {
                 Op::TailCallBuiltin(b, argc) if !self.may_create_lazy => {
                     let count = usize::from(*argc);
                     let split = stack.len() - count;
-                    if let Some(res) = self.try_builtin_slice(*b, &stack[split..], pos) {
+                    if let Some(res) = self.try_builtin_slice(*b, &stack[split..], positions[pc]) {
                         stack.clear();
                         return res.map_err(|stop| Self::attach_chunk_source(chunk, stop));
                     }
                     self.used -= 1;
                     return self.finish_batch_row_in_vm(chunk_id, pc, scratch);
+                }
+                Op::CallHostPure(idx, argc) if !self.may_create_lazy => {
+                    let count = usize::from(*argc);
+                    let split = stack.len() - count;
+                    match self.call_host_pure(usize::from(*idx), &stack[split..], positions[pc]) {
+                        Ok(val) => {
+                            if count > 0 {
+                                stack[split] = val;
+                                stack.truncate(split + 1);
+                            } else {
+                                stack.push(val);
+                            }
+                            pc += 1;
+                        }
+                        Err(stop) => {
+                            stack.clear();
+                            return Err(Self::attach_chunk_source(chunk, stop));
+                        }
+                    }
+                }
+                Op::TailCallHostPure(idx, argc) if !self.may_create_lazy => {
+                    let count = usize::from(*argc);
+                    let split = stack.len() - count;
+                    let res =
+                        self.call_host_pure(usize::from(*idx), &stack[split..], positions[pc]);
+                    stack.clear();
+                    return res.map_err(|stop| Self::attach_chunk_source(chunk, stop));
                 }
                 Op::Return if !self.may_create_lazy => {
                     let res = stack.pop().expect("return value on stack");
