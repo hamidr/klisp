@@ -1,6 +1,6 @@
 use std::ptr;
 
-use klisp::{BatchStepResult, Command, IndexedCommand, StepResult, Value};
+use klisp::{Command, StepResult, Value};
 
 use super::*;
 use crate::compiled_fn::tests::{Failure, borrowed, produced};
@@ -24,10 +24,6 @@ impl Issued {
             args: args.to_vec(),
         }
     }
-
-    fn of(indexed: IndexedCommand) -> Issued {
-        Issued::new(indexed.index, &indexed.command.name, &indexed.command.args)
-    }
 }
 
 /// A step outcome as read through the C API.
@@ -42,28 +38,9 @@ impl Step {
         match result {
             StepResult::Done(value) => Step::Done(value),
             StepResult::Command { index, command } => {
-                Step::Command(Issued::of(IndexedCommand { index, command }))
+                Step::Command(Issued::new(index, &command.name, &command.args))
             }
             other => panic!("unexpected step result {other:?}"),
-        }
-    }
-}
-
-/// A batch step outcome as read through the C API.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Batch {
-    Done(Value),
-    Commands(Vec<Issued>),
-}
-
-impl Batch {
-    pub(crate) fn of(result: BatchStepResult) -> Batch {
-        match result {
-            BatchStepResult::Done(value) => Batch::Done(value),
-            BatchStepResult::Commands(commands) => {
-                Batch::Commands(commands.into_iter().map(Issued::of).collect())
-            }
-            other => panic!("unexpected batch step result {other:?}"),
         }
     }
 }
@@ -124,69 +101,14 @@ pub(crate) fn read_step(outcome: *mut klisp_step_outcome) -> Step {
     read
 }
 
-fn read_batch_command(outcome: *const klisp_batch_step_outcome, index: usize) -> Issued {
-    let count = count_out(|out, error| unsafe {
-        klisp_batch_step_outcome_get_command_arg_count(outcome, index, out, error)
-    });
-    Issued {
-        index: count_out(|out, error| unsafe {
-            klisp_batch_step_outcome_get_command_index(outcome, index, out, error)
-        })
-        .unwrap(),
-        name: borrowed(|view, len, error| unsafe {
-            klisp_batch_step_outcome_get_command_name(outcome, index, view, len, error)
-        }),
-        args: (0..count.unwrap())
-            .map(|arg| {
-                value_out(|out, error| unsafe {
-                    klisp_batch_step_outcome_get_command_arg(outcome, index, arg, out, error)
-                })
-                .unwrap()
-            })
-            .collect(),
-    }
-}
-
-/// Reads a batch step outcome through the accessors its kind allows, then
-/// frees it.
-pub(crate) fn read_batch(outcome: *mut klisp_batch_step_outcome) -> Batch {
-    let read = match unsafe { klisp_batch_step_outcome_get_kind(outcome) } {
-        KLISP_STEP_KIND_DONE => Batch::Done(
-            value_out(|out, error| unsafe {
-                klisp_batch_step_outcome_get_value(outcome, out, error)
-            })
-            .unwrap(),
-        ),
-        KLISP_STEP_KIND_COMMANDS => {
-            let count = count_out(|out, error| unsafe {
-                klisp_batch_step_outcome_get_command_count(outcome, out, error)
-            });
-            Batch::Commands(
-                (0..count.unwrap())
-                    .map(|index| read_batch_command(outcome, index))
-                    .collect(),
-            )
-        }
-        kind => panic!("unexpected batch step kind {kind}"),
-    };
-    unsafe { klisp_batch_step_outcome_free(outcome) };
-    read
-}
-
-fn command(index: usize, name: &str, args: &[Value]) -> IndexedCommand {
-    IndexedCommand {
-        index,
+fn pending() -> StepResult {
+    StepResult::Command {
+        index: 2,
         command: Command {
-            name: name.to_string(),
-            args: args.to_vec(),
+            name: "db/get".to_string(),
+            args: vec![Value::Int(1), Value::text("x")],
         },
     }
-}
-
-fn pending() -> StepResult {
-    let IndexedCommand { index, command } =
-        command(2, "db/get", &[Value::Int(1), Value::text("x")]);
-    StepResult::Command { index, command }
 }
 
 fn refusal(failure: Result<impl std::fmt::Debug, Failure>) -> String {
@@ -204,27 +126,12 @@ fn given_each_step_result_when_read_through_the_accessors_then_it_equals_rusts()
 }
 
 #[test]
-fn given_each_batch_result_when_read_through_the_accessors_then_it_equals_rusts() {
-    let commands = vec![
-        command(0, "fetch", &[Value::text("a")]),
-        command(1, "tick", &[]),
-    ];
-    for result in [
-        BatchStepResult::Done(Value::text("ok")),
-        BatchStepResult::Commands(commands),
-    ] {
-        let read = read_batch(klisp_batch_step_outcome::into_raw(result.clone()));
-        assert_eq!(read, Batch::of(result));
-    }
-}
-
-#[test]
 fn given_the_step_kinds_then_they_are_distinct_with_invalid_zero_and_unknown_apart() {
     let mut kinds = vec![
         KLISP_STEP_KIND_INVALID,
         KLISP_STEP_KIND_DONE,
         KLISP_STEP_KIND_COMMAND,
-        KLISP_STEP_KIND_COMMANDS,
+        KLISP_STEP_KIND_PIPE,
         KLISP_STEP_KIND_UNKNOWN,
     ];
     assert_eq!((KLISP_STEP_KIND_INVALID, KLISP_STEP_KIND_UNKNOWN), (0, 255));
@@ -272,23 +179,6 @@ fn given_a_command_outcome_when_its_value_is_read_then_it_is_refused() {
 }
 
 #[test]
-fn given_a_done_batch_when_its_commands_are_read_then_they_are_refused() {
-    let outcome = klisp_batch_step_outcome::into_raw(BatchStepResult::Done(Value::Unit));
-    let message = refusal(count_out(|out, error| unsafe {
-        klisp_batch_step_outcome_get_command_count(outcome, out, error)
-    }));
-    assert_eq!(message, "the outcome holds no command");
-    unsafe { klisp_batch_step_outcome_free(outcome) };
-    let outcome =
-        klisp_batch_step_outcome::into_raw(BatchStepResult::Commands(vec![command(0, "t", &[])]));
-    let message = refusal(value_out(|out, error| unsafe {
-        klisp_batch_step_outcome_get_value(outcome, out, error)
-    }));
-    assert_eq!(message, "the outcome is not done");
-    unsafe { klisp_batch_step_outcome_free(outcome) };
-}
-
-#[test]
 fn given_an_index_past_the_end_when_read_then_it_is_refused() {
     let step = klisp_step_outcome::into_raw(pending());
     let message = refusal(value_out(|out, error| unsafe {
@@ -296,42 +186,12 @@ fn given_an_index_past_the_end_when_read_then_it_is_refused() {
     }));
     assert_eq!(message, "index 2 is out of range for length 2");
     unsafe { klisp_step_outcome_free(step) };
-    let batch = klisp_batch_step_outcome::into_raw(BatchStepResult::Commands(vec![command(
-        0,
-        "t",
-        &[Value::Unit],
-    )]));
-    let messages = [
-        refusal(count_out(|out, error| unsafe {
-            klisp_batch_step_outcome_get_command_index(batch, 1, out, error)
-        })),
-        refusal(count_out(|out, error| unsafe {
-            klisp_batch_step_outcome_get_command_arg_count(batch, 1, out, error)
-        })),
-        refusal(value_out(|out, error| unsafe {
-            klisp_batch_step_outcome_get_command_arg(batch, 1, 0, out, error)
-        })),
-    ];
-    assert!(
-        messages
-            .iter()
-            .all(|message| message == "index 1 is out of range for length 1")
-    );
-    let message = refusal(value_out(|out, error| unsafe {
-        klisp_batch_step_outcome_get_command_arg(batch, 0, 1, out, error)
-    }));
-    assert_eq!(message, "index 1 is out of range for length 1");
-    unsafe { klisp_batch_step_outcome_free(batch) };
 }
 
 #[test]
 fn given_null_outcomes_then_kind_is_invalid_reads_are_refused_and_free_is_a_no_op() {
     assert_eq!(
         unsafe { klisp_step_outcome_get_kind(ptr::null()) },
-        KLISP_STEP_KIND_INVALID
-    );
-    assert_eq!(
-        unsafe { klisp_batch_step_outcome_get_kind(ptr::null()) },
         KLISP_STEP_KIND_INVALID
     );
     let messages = [
@@ -341,16 +201,9 @@ fn given_null_outcomes_then_kind_is_invalid_reads_are_refused_and_free_is_a_no_o
         refusal(count_out(|out, error| unsafe {
             klisp_step_outcome_get_command_index(ptr::null(), out, error)
         })),
-        refusal(value_out(|out, error| unsafe {
-            klisp_batch_step_outcome_get_value(ptr::null(), out, error)
-        })),
-        refusal(count_out(|out, error| unsafe {
-            klisp_batch_step_outcome_get_command_count(ptr::null(), out, error)
-        })),
     ];
     assert!(messages.iter().all(|message| message == "outcome is null"));
     unsafe { klisp_step_outcome_free(ptr::null_mut()) };
-    unsafe { klisp_batch_step_outcome_free(ptr::null_mut()) };
 }
 
 #[test]

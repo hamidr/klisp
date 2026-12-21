@@ -120,11 +120,9 @@ pub use dyn_val::{DynVal, JsonError};
 pub use edn_codec::ValueTextError;
 pub use host_pure::{HostCallContext, HostFuelExhausted, HostPureError, HostPureFn};
 pub use imbl::{OrdMap, OrdSet};
-pub use io::IndexedPipe;
 pub use io::{
-    BatchStepOutcome, BatchStepResult, ChainLimits, Command, CommandSig, CommandSpecializer,
-    CommandType, IndexedCommand, IoCache, Journal, JournalEntry, LiteralArg, SpecializedCall,
-    StepOutcome, StepResult, DEFAULT_MAX_STEPS,
+    ChainLimits, Command, CommandSig, CommandSpecializer, CommandType, IoCache, Journal,
+    JournalEntry, LiteralArg, SpecializedCall, StepOutcome, StepResult, DEFAULT_MAX_STEPS,
 };
 pub use journal::JournalError;
 pub use macros::{ExpansionLimits, DEFAULT_MAX_EXPANSION_DEPTH, DEFAULT_MAX_EXPANSION_NODES};
@@ -1537,30 +1535,6 @@ impl CompiledFn {
             self.signature.effects.io,
             journal,
             cache,
-            limits,
-        )
-    }
-
-    /// Evaluates an IO function by replaying `journal` and collecting the batch
-    /// of all unrecorded frontier IO commands.
-    pub fn step_batch(
-        &self,
-        args: &[Value],
-        journal: &Journal,
-        limits: &ChainLimits<'_>,
-    ) -> BatchStepOutcome {
-        if let Err(e) = self.check_args(args) {
-            return BatchStepOutcome {
-                result: Err(e),
-                fuel_used: 0,
-            };
-        }
-        io::drive_step_batch(
-            &self.program,
-            args.to_vec(),
-            self.signature.ret_optional,
-            self.signature.effects.io,
-            journal,
             limits,
         )
     }

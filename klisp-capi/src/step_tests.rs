@@ -19,7 +19,7 @@ use crate::journal::tests::{Handles, Owned as JournalHandle, done};
 use crate::journal::{klisp_journal_from_text, klisp_journal_push, klisp_journal_push_error};
 use crate::limits::tests::OwnedLimits;
 use crate::status::{KLISP_STATUS_CALL_ERROR, KLISP_STATUS_INVALID_ARGUMENT};
-use crate::step_outcome::tests::{Batch, Issued, Step, read_batch, read_step};
+use crate::step_outcome::tests::{Issued, Step, read_step};
 use crate::type_node::TypeNode;
 use crate::types::klisp_type;
 use crate::types::tests::{Ty, owned_text};
@@ -192,26 +192,6 @@ fn step_cached(
     )
 }
 
-fn step_batch(compiled: &Compiled, args: &[Value], journal: &JournalHandle) -> Stepped<Batch> {
-    let args = Handles::of(args);
-    stepped(
-        |out, fuel_used, error| unsafe {
-            klisp_compiled_fn_step_batch(
-                compiled.0,
-                args.ptr(),
-                args.len(),
-                journal.0,
-                ptr::null(),
-                0,
-                out,
-                fuel_used,
-                error,
-            )
-        },
-        read_batch,
-    )
-}
-
 fn rust_step(
     function: &CompiledFn,
     args: &[Value],
@@ -220,11 +200,6 @@ fn rust_step(
 ) -> Stepped<Step> {
     let outcome = function.step(args, journal, limits);
     Stepped::of(outcome.result, outcome.fuel_used, Step::of)
-}
-
-fn rust_step_batch(function: &CompiledFn, args: &[Value], journal: &Journal) -> Stepped<Batch> {
-    let outcome = function.step_batch(args, journal, &unbounded(0));
-    Stepped::of(outcome.result, outcome.fuel_used, Batch::of)
 }
 
 fn push(journal: &JournalHandle, name: &str, args: &[Value], result: Value) {
@@ -266,60 +241,6 @@ fn issued(stepped: &Stepped<Step>) -> &Issued {
         Ok(Step::Command(issued)) => issued,
         other => panic!("expected a command, got {other:?}"),
     }
-}
-
-#[test]
-fn given_enrich_order_when_step_batch_runs_then_the_frontier_and_fuel_equal_rusts() {
-    let enrich = host_fn("enrich_order", ENRICH_ORDER);
-    let journal = JournalHandle::new();
-    let batch = step_batch(&enrich, &enrich_args(), &journal);
-    assert_eq!(
-        batch,
-        rust_step_batch(rust(&enrich), &enrich_args(), &Journal::new())
-    );
-    assert!(batch.fuel_used > 0);
-    assert_eq!(
-        batch.result,
-        Ok(Batch::Commands(vec![Issued::new(
-            0,
-            "fetch_profile",
-            &[Value::text("usr-42")]
-        )]))
-    );
-}
-
-#[test]
-fn given_a_full_journal_when_step_batch_runs_then_it_is_done_as_in_rust() {
-    let enrich = host_fn("enrich_order", ENRICH_ORDER);
-    let (journal, mut rust_journal) = (JournalHandle::new(), Journal::new());
-    push(
-        &journal,
-        "fetch_profile",
-        &[Value::text("usr-42")],
-        Value::text("gold"),
-    );
-    push(
-        &journal,
-        "fetch_risk_band",
-        &[Value::Int(1001)],
-        Value::text("low"),
-    );
-    rust_journal.push(
-        "fetch_profile",
-        vec![Value::text("usr-42")],
-        Value::text("gold"),
-    );
-    rust_journal.push(
-        "fetch_risk_band",
-        vec![Value::Int(1001)],
-        Value::text("low"),
-    );
-    let batch = step_batch(&enrich, &enrich_args(), &journal);
-    assert_eq!(
-        batch,
-        rust_step_batch(rust(&enrich), &enrich_args(), &rust_journal)
-    );
-    assert_eq!(batch.result, Ok(Batch::Done(Value::text("gold:low"))));
 }
 
 /// A suspended checkout as host_app saves it: artifact, journal and cache
@@ -624,10 +545,6 @@ fn given_a_pure_function_when_stepped_then_each_step_call_is_done_as_in_rust() {
     assert_eq!(reference.result, Ok(Step::Done(Value::Int(42))));
     assert_eq!(step(&double, &args, &journal, ptr::null(), 0), reference);
     assert_eq!(step_cached(&double, &args, &journal, &cache, 0), reference);
-    assert_eq!(
-        step_batch(&double, &args, &journal),
-        rust_step_batch(rust(&double), &args, &Journal::new())
-    );
 }
 
 #[test]
@@ -731,7 +648,7 @@ fn given_null_arguments_when_stepped_then_each_is_refused_with_no_fuel() {
     );
     let null_args = stepped(
         |out, fuel_used, error| unsafe {
-            klisp_compiled_fn_step_batch(
+            klisp_compiled_fn_step(
                 enrich.0,
                 ptr::null(),
                 2,
@@ -743,11 +660,11 @@ fn given_null_arguments_when_stepped_then_each_is_refused_with_no_fuel() {
                 error,
             )
         },
-        read_batch,
+        read_step,
     );
     let null_journal = stepped(
         |out, fuel_used, error| unsafe {
-            klisp_compiled_fn_step_batch(
+            klisp_compiled_fn_step(
                 enrich.0,
                 args.ptr(),
                 2,
@@ -759,7 +676,7 @@ fn given_null_arguments_when_stepped_then_each_is_refused_with_no_fuel() {
                 error,
             )
         },
-        read_batch,
+        read_step,
     );
     let null_cache = stepped(
         |out, fuel_used, error| unsafe {

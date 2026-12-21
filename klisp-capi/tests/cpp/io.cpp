@@ -9,8 +9,6 @@
 #include <vector>
 
 
-using klisp::BatchStepOutcome;
-using klisp::BatchStepResult;
 using klisp::CallError;
 using klisp::CompiledFn;
 using klisp::DialectBuilder;
@@ -32,7 +30,6 @@ static_assert(std::is_nothrow_move_assignable_v<Journal>);
 static_assert(std::is_nothrow_move_constructible_v<IoCache>);
 static_assert(std::is_nothrow_move_assignable_v<IoCache>);
 static_assert(!std::is_convertible_v<int, StepOutcome>);
-static_assert(!std::is_convertible_v<int, BatchStepOutcome>);
 
 static constexpr std::string_view enrich_order_source = R"((fn [^text user_id ^int order_id]
   (let [tier (fetch_profile user_id)
@@ -167,28 +164,6 @@ static void given_bad_or_oversized_cache_text_when_read_then_it_fails_with_an_ar
   CHECK(IoCache::from_text("{:bad").error().kind() == ErrorKind::Artifact);
   auto oversized = IoCache::from_text_with(empty, empty.size() - 1);
   CHECK(oversized.error().kind() == ErrorKind::Artifact);
-}
-
-static void given_enrich_order_when_step_batch_runs_then_the_frontier_is_fetch_profile() {
-  BatchStepOutcome outcome = enrich_order().step_batch(enrich_args(), OK(Journal::create()));
-  CHECK(outcome.fuel_used > 0);
-  BatchStepResult batch = OK(std::move(outcome.result));
-  CHECK(batch.kind == StepKind::Commands);
-  CHECK(!batch.value);
-  CHECK(batch.commands.size() == 1);
-  CHECK(batch.commands[0].index == 0);
-  CHECK(batch.commands[0].command.name == "fetch_profile");
-  CHECK(same(batch.commands[0].command.args, {text("usr-42")}));
-}
-
-static void given_a_full_journal_when_step_batch_runs_then_it_is_done() {
-  Journal journal = OK(Journal::create());
-  OK(journal.push("fetch_profile", {text("usr-42")}, text("gold")));
-  OK(journal.push("fetch_risk_band", {integer(1001)}, text("low")));
-  BatchStepResult batch = OK(enrich_order().step_batch(enrich_args(), journal).result);
-  CHECK(batch.kind == StepKind::Done);
-  CHECK(batch.commands.empty());
-  CHECK(is_text(batch.value, "gold:low"));
 }
 
 struct Outbox {
@@ -337,14 +312,6 @@ static void given_a_cached_chain_whose_fuel_runs_out_on_its_last_step_then_that_
   });
 }
 
-static void given_a_batch_chain_whose_fuel_runs_out_on_its_last_step_then_that_step_fails_with_fuel() {
-  CompiledFn enrich = enrich_order();
-  Walked walked = walk_enrich(enrich);
-  check_fuel_spent_bounds_the_last_step(walked.spent, [&](const Limits &limits) {
-    return enrich.step_batch(enrich_args(), walked.journal, limits, walked.spent);
-  });
-}
-
 static void given_a_journal_naming_another_command_when_stepped_then_it_fails_with_journal() {
   Journal journal = OK(Journal::create());
   OK(journal.push("fetch_risk_band", {integer(1001)}, text("low")));
@@ -360,8 +327,6 @@ static void given_max_steps_below_the_commands_needed_when_stepped_then_it_fails
   OK(limits.set_max_steps(1));
   StepOutcome capped = enrich_order().step(enrich_args(), journal, limits);
   CHECK(capped.result.error().call_error() == CallError::Steps);
-  BatchStepOutcome batch = enrich_order().step_batch(enrich_args(), journal, limits);
-  CHECK(batch.result.error().call_error() == CallError::Steps);
 }
 
 static void given_a_command_error_with_no_recover_when_stepped_then_the_fail_escapes_with_its_value() {
@@ -381,9 +346,6 @@ static void given_a_pure_function_when_stepped_then_every_step_kind_is_done_at_o
   CHECK(stepped.kind == StepKind::Done);
   CHECK(OK(stepped.value->as_int()) == 42);
   CHECK(OK(OK(twice.step_cached(args, journal, cache).result).value->as_int()) == 42);
-  BatchStepResult batch = OK(twice.step_batch(args, journal).result);
-  CHECK(batch.kind == StepKind::Done);
-  CHECK(OK(batch.value->as_int()) == 42);
   OK(journal.push("fetch_profile", {text("a")}, text("b")));
   CHECK(twice.step(args, journal).result.error().call_error() == CallError::Journal);
 }
@@ -418,11 +380,8 @@ static void given_moved_from_handles_when_used_then_each_call_is_refused_without
   StepOutcome no_cache = enrich.step_cached(enrich_args(), kept, cache);
   CHECK(no_cache.result.error().kind() == ErrorKind::InvalidArgument);
   CHECK(no_cache.result.error().message() == "cache is null");
-  BatchStepOutcome no_batch_journal = enrich.step_batch(enrich_args(), journal);
-  CHECK(no_batch_journal.result.error().kind() == ErrorKind::InvalidArgument);
   CompiledFn moved = std::move(enrich);
   CHECK(enrich.step(enrich_args(), kept).result.error().kind() == ErrorKind::InvalidArgument);
-  CHECK(enrich.step_batch(enrich_args(), kept).fuel_used == 0);
   Value gone = text("usr-42");
   Value taken = std::move(gone);
   CHECK(moved.step({gone, integer(1001)}, kept).result.error().kind() ==
@@ -439,15 +398,12 @@ int main() {
   RUN(given_a_filled_journal_when_written_to_text_and_read_back_then_it_is_unchanged);
   RUN(given_bad_or_oversized_journal_text_when_read_then_it_fails_with_a_journal_error);
   RUN(given_bad_or_oversized_cache_text_when_read_then_it_fails_with_an_artifact_error);
-  RUN(given_enrich_order_when_step_batch_runs_then_the_frontier_is_fetch_profile);
-  RUN(given_a_full_journal_when_step_batch_runs_then_it_is_done);
   RUN(given_a_checkout_suspended_to_text_when_resumed_after_a_charge_then_it_is_paid);
   RUN(given_a_checkout_suspended_to_text_when_the_charge_fails_then_recover_queues_a_retry);
   RUN(given_a_filled_cache_restored_from_text_when_resumed_then_it_uses_less_fuel_than_a_replay);
   RUN(given_a_function_needing_two_commands_when_stepped_one_at_a_time_then_it_is_done);
   RUN(given_a_chain_whose_fuel_runs_out_on_its_last_step_then_that_step_fails_with_fuel);
   RUN(given_a_cached_chain_whose_fuel_runs_out_on_its_last_step_then_that_step_fails_with_fuel);
-  RUN(given_a_batch_chain_whose_fuel_runs_out_on_its_last_step_then_that_step_fails_with_fuel);
   RUN(given_a_journal_naming_another_command_when_stepped_then_it_fails_with_journal);
   RUN(given_max_steps_below_the_commands_needed_when_stepped_then_it_fails_with_steps);
   RUN(given_a_command_error_with_no_recover_when_stepped_then_the_fail_escapes_with_its_value);

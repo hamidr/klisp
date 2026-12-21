@@ -1526,7 +1526,6 @@ class Journal;
 class Dialect;
 class IoCache;
 struct StepOutcome;
-struct BatchStepOutcome;
 
 /// A type-checked function compiled to bytecode (`klisp_compiled_fn`).
 /// Immutable and shareable across threads; copying adds a reference.
@@ -1633,13 +1632,6 @@ class CompiledFn
   [[nodiscard]] StepOutcome step_cached(const std::vector<Value> &args, const Journal &journal,
                                         IoCache &cache, const Limits &limits = Limits(),
                                         std::uint64_t fuel_spent = 0) const;
-
-  /// `step` that stops at the frontier of commands `journal` does not record
-  /// and returns them together; the host pushes their entries in index order.
-  [[nodiscard]] BatchStepOutcome step_batch(const std::vector<Value> &args,
-                                            const Journal &journal,
-                                            const Limits &limits = Limits(),
-                                            std::uint64_t fuel_spent = 0) const;
 
   /// Returns true when `func` has a non-empty effect row (`io` or `fail`).
   result<bool> func_has_effects(const Func &func) const;
@@ -2813,12 +2805,8 @@ enum class StepKind : std::int32_t {
   Done = KLISP_STEP_KIND_DONE,
   /// A `step` or `step_cached` waits on the one `command`.
   Command = KLISP_STEP_KIND_COMMAND,
-  /// A `step_batch` waits on the frontier `commands`.
-  Commands = KLISP_STEP_KIND_COMMANDS,
   /// A `step` or `step_cached` waits on the one `pipe` terminal.
   Pipe = KLISP_STEP_KIND_PIPE,
-  /// A `step_batch` waits on the `pipes` terminals.
-  Pipes = KLISP_STEP_KIND_PIPES,
   /// An outcome this header does not name, from a newer klisp.
   Unknown = KLISP_STEP_KIND_UNKNOWN,
 };
@@ -2847,27 +2835,10 @@ struct StepResult {
   std::optional<IndexedPipe> pipe;
 };
 
-/// What one `step_batch` produced, copied out of the C outcome.
-struct BatchStepResult {
-  StepKind kind = StepKind::Invalid;
-  /// Set when `kind` is `StepKind::Done`.
-  std::optional<Value> value;
-  /// The frontier in klisp's order when `kind` is `StepKind::Commands`.
-  std::vector<IndexedCommand> commands;
-  /// Yielded pipe terminals when `kind` is `StepKind::Pipes`.
-  std::vector<IndexedPipe> pipes;
-};
-
 /// The result of one `step` or `step_cached` and the fuel it used (0 when
 /// refused before running), to add to the chain's `fuel_spent`.
 struct [[nodiscard]] StepOutcome {
   ::klisp::result<StepResult> result;
-  std::uint64_t fuel_used = 0;
-};
-
-/// The result of one `step_batch` and the fuel it used.
-struct [[nodiscard]] BatchStepOutcome {
-  ::klisp::result<BatchStepResult> result;
   std::uint64_t fuel_used = 0;
 };
 
@@ -2953,75 +2924,6 @@ inline result<StepResult> read_step(klisp_step_outcome *raw) {
   return step;
 }
 
-inline result<BatchStepResult> read_batch(klisp_batch_step_outcome *raw) {
-  unique_handle<klisp_batch_step_outcome, klisp_batch_step_outcome_free> owned(raw);
-  const klisp_batch_step_outcome *outcome = owned.get();
-  BatchStepResult batch;
-  batch.kind = static_cast<StepKind>(klisp_batch_step_outcome_get_kind(outcome));
-  if (batch.kind == StepKind::Done) {
-    result<Value> value = make<Value>([&](klisp_value **out, klisp_error **error) {
-      return klisp_batch_step_outcome_get_value(outcome, out, error);
-    });
-    if (!value) {
-      return unexpected<Error>(std::move(value).error());
-    }
-    batch.value = std::move(value).value();
-  } else if (batch.kind == StepKind::Commands) {
-    result<std::size_t> count = read<std::size_t>([&](std::size_t *out, klisp_error **error) {
-      return klisp_batch_step_outcome_get_command_count(outcome, out, error);
-    });
-    if (!count) {
-      return unexpected<Error>(std::move(count).error());
-    }
-    batch.commands.reserve(*count);
-    for (std::size_t i = 0; i < *count; ++i) {
-      result<IndexedCommand> command = read_indexed(
-          [&](std::size_t *out, klisp_error **error) {
-            return klisp_batch_step_outcome_get_command_index(outcome, i, out, error);
-          },
-          [&](const char **text, std::size_t *len, klisp_error **error) {
-            return klisp_batch_step_outcome_get_command_name(outcome, i, text, len, error);
-          },
-          [&](std::size_t *out, klisp_error **error) {
-            return klisp_batch_step_outcome_get_command_arg_count(outcome, i, out, error);
-          },
-          [&](std::size_t arg, klisp_value **out, klisp_error **error) {
-            return klisp_batch_step_outcome_get_command_arg(outcome, i, arg, out, error);
-          });
-      if (!command) {
-        return unexpected<Error>(std::move(command).error());
-      }
-      batch.commands.push_back(std::move(command).value());
-    }
-  }
-  else if (batch.kind == StepKind::Pipes) {
-    result<std::size_t> count = read<std::size_t>([&](std::size_t *out, klisp_error **error) {
-      return klisp_batch_step_outcome_get_pipe_count(outcome, out, error);
-    });
-    if (!count) {
-      return unexpected<Error>(std::move(count).error());
-    }
-    batch.pipes.reserve(*count);
-    for (std::size_t i = 0; i < *count; ++i) {
-      result<std::size_t> index = read<std::size_t>([&](std::size_t *out, klisp_error **error) {
-        return klisp_batch_step_outcome_get_pipe_index(outcome, i, out, error);
-      });
-      if (!index) {
-        return unexpected<Error>(std::move(index).error());
-      }
-      result<PipeTerminal> terminal =
-          make<PipeTerminal>([&](klisp_pipe_terminal **out, klisp_error **error) {
-            return klisp_batch_step_outcome_get_pipe_terminal(outcome, i, out, error);
-          });
-      if (!terminal) {
-        return unexpected<Error>(std::move(terminal).error());
-      }
-      batch.pipes.push_back(IndexedPipe{*index, std::move(terminal).value()});
-    }
-  }
-  return batch;
-}
-
 /// Runs `call(&out, &fuel_used, &error)` for a C step function and reads its
 /// outcome handle with `read`.
 template <class Outcome, class Raw, class Call, class Read>
@@ -3060,18 +2962,6 @@ inline StepOutcome CompiledFn::step_cached(const std::vector<Value> &args, const
                                              fuel_used, error);
       },
       detail::read_step);
-}
-
-inline BatchStepOutcome CompiledFn::step_batch(const std::vector<Value> &args,
-                                               const Journal &journal, const Limits &limits,
-                                               std::uint64_t fuel_spent) const {
-  auto handles = detail::raws(args);
-  return detail::run_step<BatchStepOutcome, klisp_batch_step_outcome>(
-      [&](klisp_batch_step_outcome **out, std::uint64_t *fuel_used, klisp_error **error) {
-        return klisp_compiled_fn_step_batch(raw(), handles.data(), handles.size(), journal.raw(),
-                                            limits.raw(), fuel_spent, out, fuel_used, error);
-      },
-      detail::read_batch);
 }
 
 inline result<Value> Value::pipe(const Pipe &pipe) {

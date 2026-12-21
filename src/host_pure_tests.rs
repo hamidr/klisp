@@ -810,7 +810,7 @@ fn given_pure_fn_returning_wrong_value_type_when_called_then_rejected_with_call_
 }
 
 #[test]
-fn given_pure_fn_when_executed_via_step_step_cached_and_step_batch_then_runs_synchronously() {
+fn given_pure_fn_when_executed_via_step_and_step_cached_then_runs_synchronously() {
     let dialect = Dialect::new().pure_fn(
         text_len_sig(),
         |args: &[Value], _ctx: &mut HostCallContext<'_>| match args {
@@ -833,12 +833,6 @@ fn given_pure_fn_when_executed_via_step_step_cached_and_step_batch_then_runs_syn
     assert_eq!(
         f.step_cached(&arg, &journal, &mut cache, &chain).result,
         Ok(StepResult::Done(Value::Int(15)))
-    );
-
-    let batch = f.step_batch(&arg, &journal, &chain);
-    assert_eq!(
-        batch.result,
-        Ok(crate::BatchStepResult::Done(Value::Int(15)))
     );
 }
 

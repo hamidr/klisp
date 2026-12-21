@@ -182,13 +182,11 @@ Hosts can tag commands with domain capability names (such as `"db/read"`,
 
 ## Stepping modes
 
-`CompiledFn` offers three drivers, all bounded by `ChainLimits`:
+`CompiledFn` offers two drivers, both bounded by `ChainLimits`:
 
 - `step(&args, &journal, &limits)`: stateless replay from the journal.
 - `step_cached(&args, &journal, &mut cache, &limits)`: resumes directly from
   VM continuation snapshots in `IoCache`, avoiding full replay.
-- `step_batch(&args, &journal, &limits)`: returns `BatchStepResult::Commands`
-  with ready commands so the host can drive execution.
 
 Both `Journal::to_text` and `IoCache::to_text` emit plain, inspectable text.
 Hosts storing large snapshots can compress them (for example with gzip or zstd)

@@ -192,24 +192,16 @@ pub use status::{
     KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
     KLISP_STATUS_VALUE_TEXT_ERROR, klisp_status,
 };
-pub use step::{
-    klisp_compiled_fn_step, klisp_compiled_fn_step_batch, klisp_compiled_fn_step_cached,
+pub use step::{klisp_compiled_fn_step, klisp_compiled_fn_step_cached};
+pub use step_outcome::{
+    KLISP_STEP_KIND_COMMAND, KLISP_STEP_KIND_DONE, KLISP_STEP_KIND_INVALID,
+    KLISP_STEP_KIND_UNKNOWN, klisp_step_kind, klisp_step_outcome, klisp_step_outcome_free,
+    klisp_step_outcome_get_command_arg, klisp_step_outcome_get_command_arg_count,
+    klisp_step_outcome_get_command_index, klisp_step_outcome_get_command_name,
+    klisp_step_outcome_get_kind, klisp_step_outcome_get_value,
 };
 pub use step_outcome::{
-    KLISP_STEP_KIND_COMMAND, KLISP_STEP_KIND_COMMANDS, KLISP_STEP_KIND_DONE,
-    KLISP_STEP_KIND_INVALID, KLISP_STEP_KIND_UNKNOWN, klisp_batch_step_outcome,
-    klisp_batch_step_outcome_free, klisp_batch_step_outcome_get_command_arg,
-    klisp_batch_step_outcome_get_command_arg_count, klisp_batch_step_outcome_get_command_count,
-    klisp_batch_step_outcome_get_command_index, klisp_batch_step_outcome_get_command_name,
-    klisp_batch_step_outcome_get_kind, klisp_batch_step_outcome_get_value, klisp_step_kind,
-    klisp_step_outcome, klisp_step_outcome_free, klisp_step_outcome_get_command_arg,
-    klisp_step_outcome_get_command_arg_count, klisp_step_outcome_get_command_index,
-    klisp_step_outcome_get_command_name, klisp_step_outcome_get_kind, klisp_step_outcome_get_value,
-};
-pub use step_outcome::{
-    KLISP_STEP_KIND_PIPE, KLISP_STEP_KIND_PIPES, klisp_batch_step_outcome_get_pipe_count,
-    klisp_batch_step_outcome_get_pipe_index, klisp_batch_step_outcome_get_pipe_terminal,
-    klisp_step_outcome_get_pipe_index, klisp_step_outcome_get_pipe_terminal,
+    KLISP_STEP_KIND_PIPE, klisp_step_outcome_get_pipe_index, klisp_step_outcome_get_pipe_terminal,
 };
 pub use string::{klisp_string, klisp_string_free, klisp_string_get_text};
 pub use string_list::{

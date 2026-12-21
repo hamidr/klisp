@@ -322,24 +322,24 @@ static void print_edn(const klisp_value *value) {
   klisp_string_free(edn);
 }
 
-static void print_batch_command(const klisp_batch_step_outcome *outcome, size_t command) {
+static void print_step_command(const klisp_step_outcome *outcome) {
   size_t index = 0;
   const char *name = NULL;
   size_t name_len = 0;
   size_t count = 0;
   size_t i = 0;
   klisp_error *error = NULL;
-  expect_ok(klisp_batch_step_outcome_get_command_index(outcome, command, &index, &error), &error,
-            "klisp_batch_step_outcome_get_command_index");
-  expect_ok(klisp_batch_step_outcome_get_command_name(outcome, command, &name, &name_len, &error),
-            &error, "klisp_batch_step_outcome_get_command_name");
-  expect_ok(klisp_batch_step_outcome_get_command_arg_count(outcome, command, &count, &error),
-            &error, "klisp_batch_step_outcome_get_command_arg_count");
+  expect_ok(klisp_step_outcome_get_command_index(outcome, &index, &error), &error,
+            "klisp_step_outcome_get_command_index");
+  expect_ok(klisp_step_outcome_get_command_name(outcome, &name, &name_len, &error), &error,
+            "klisp_step_outcome_get_command_name");
+  expect_ok(klisp_step_outcome_get_command_arg_count(outcome, &count, &error), &error,
+            "klisp_step_outcome_get_command_arg_count");
   printf("   - step %zu: (%.*s", index, (int)name_len, name);
   for (i = 0; i < count; ++i) {
     klisp_value *arg = NULL;
-    expect_ok(klisp_batch_step_outcome_get_command_arg(outcome, command, i, &arg, &error), &error,
-              "klisp_batch_step_outcome_get_command_arg");
+    expect_ok(klisp_step_outcome_get_command_arg(outcome, i, &arg, &error), &error,
+              "klisp_step_outcome_get_command_arg");
     print_edn(arg);
     klisp_value_free(arg);
   }
@@ -352,24 +352,18 @@ static void print_enrichment_batch(const klisp_compiled_fn *action, const char *
   klisp_value *order_value = int_value(order_id);
   const klisp_value *args[2];
   klisp_journal *journal = NULL;
-  klisp_batch_step_outcome *outcome = NULL;
+  klisp_step_outcome *outcome = NULL;
   klisp_error *error = NULL;
-  size_t count = 0;
-  size_t i = 0;
   args[0] = user_value;
   args[1] = order_value;
   expect_ok(klisp_journal_new(&journal, &error), &error, "klisp_journal_new");
-  expect_ok(klisp_compiled_fn_step_batch(action, args, 2, journal, NULL, 0, &outcome, NULL, &error),
-            &error, "klisp_compiled_fn_step_batch");
+  expect_ok(klisp_compiled_fn_step(action, args, 2, journal, NULL, 0, &outcome, NULL, &error),
+            &error, "klisp_compiled_fn_step");
   printf("3. Frontier command batch for `enrich_order`:\n");
-  if (klisp_batch_step_outcome_get_kind(outcome) == KLISP_STEP_KIND_COMMANDS) {
-    expect_ok(klisp_batch_step_outcome_get_command_count(outcome, &count, &error), &error,
-              "klisp_batch_step_outcome_get_command_count");
-    for (i = 0; i < count; ++i) {
-      print_batch_command(outcome, i);
-    }
+  if (klisp_step_outcome_get_kind(outcome) == KLISP_STEP_KIND_COMMAND) {
+    print_step_command(outcome);
   }
-  klisp_batch_step_outcome_free(outcome);
+  klisp_step_outcome_free(outcome);
   klisp_journal_free(journal);
   klisp_value_free(user_value);
   klisp_value_free(order_value);

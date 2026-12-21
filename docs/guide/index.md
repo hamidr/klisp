@@ -46,7 +46,7 @@ cargo run --example repl --features modules,fs-loader
 ```
 
 Run the end-to-end host application example (combining `Dialect`, `include`,
-`defsyntax`, `declare_module`, resource budgets, `step_batch`, and durable
+`defsyntax`, `declare_module`, resource budgets, `step`, and durable
 workflow resumption):
 
 ```sh

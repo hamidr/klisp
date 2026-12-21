@@ -165,16 +165,16 @@ Policy evaluate_order_policy(const klisp::Module &module, std::int64_t amount, b
   return Policy{expect(approved.as_bool(), "approved as bool"), expect(net.as_int(), "net as int")};
 }
 
-std::vector<klisp::IndexedCommand> collect_enrichment_batch(const klisp::CompiledFn &action,
-                                                            std::string_view user_id,
-                                                            std::int64_t order_id) {
+std::optional<klisp::IndexedCommand> collect_enrichment_batch(const klisp::CompiledFn &action,
+                                                              std::string_view user_id,
+                                                              std::int64_t order_id) {
   klisp::Journal journal = expect(klisp::Journal::create(), "Journal::create");
-  klisp::BatchStepResult batch =
-      expect(action.step_batch({text(user_id), integer(order_id)}, journal).result, "step_batch");
-  if (batch.kind != klisp::StepKind::Commands) {
-    return {};
+  klisp::StepResult step =
+      expect(action.step({text(user_id), integer(order_id)}, journal).result, "step");
+  if (step.kind != klisp::StepKind::Command) {
+    return std::nullopt;
   }
-  return std::move(batch.commands);
+  return std::move(step.command);
 }
 
 struct DurableOutbox {
@@ -286,9 +286,10 @@ void run_demo() {
 
   klisp::CompiledFn enrich = expect(module.get("enrich_order"), "get enrich_order");
   std::printf("3. Frontier command batch for `enrich_order`:\n");
-  for (const klisp::IndexedCommand &cmd : collect_enrichment_batch(enrich, "usr-42", 1001)) {
-    std::printf("   - step %zu: (%s%s)\n", cmd.index, cmd.command.name.c_str(),
-                edn_args(cmd.command.args).c_str());
+  if (std::optional<klisp::IndexedCommand> cmd =
+          collect_enrichment_batch(enrich, "usr-42", 1001)) {
+    std::printf("   - step %zu: (%s%s)\n", cmd->index, cmd->command.name.c_str(),
+                edn_args(cmd->command.args).c_str());
   }
 
   klisp::CompiledFn checkout = expect(module.get("process_checkout"), "get process_checkout");

@@ -6,9 +6,9 @@
 #[cfg(all(feature = "modules", feature = "include"))]
 pub mod app {
     use klisp::{
-        declare_module, BatchStepResult, BoundaryType, Budget, BudgetExceeded, CallError,
-        ChainLimits, CommandSig, CommandType, CompiledFn, Diagnostic, Dialect, IndexedCommand,
-        IoCache, Journal, Limits, Module, StepResult, Value, DEFAULT_FUEL,
+        declare_module, BoundaryType, Budget, BudgetExceeded, CallError, ChainLimits, Command,
+        CommandSig, CommandType, CompiledFn, Diagnostic, Dialect, IoCache, Journal, Limits, Module,
+        StepResult, Value, DEFAULT_FUEL,
     };
     use std::cell::Cell;
 
@@ -157,14 +157,13 @@ pub mod app {
         action_fn: &CompiledFn,
         user_id: &str,
         order_id: i64,
-    ) -> Result<Vec<IndexedCommand>, CallError> {
+    ) -> Result<Option<(usize, Command)>, CallError> {
         let args = [Value::text(user_id), Value::Int(order_id)];
         let limits = ChainLimits::unbounded(DEFAULT_FUEL);
-        let outcome = action_fn.step_batch(&args, &Journal::new(), &limits);
+        let outcome = action_fn.step(&args, &Journal::new(), &limits);
         match outcome.result? {
-            BatchStepResult::Commands(cmds) => Ok(cmds),
-            BatchStepResult::Done(_) => Ok(Vec::new()),
-            _ => Ok(Vec::new()),
+            StepResult::Command { index, command } => Ok(Some((index, command))),
+            _ => Ok(None),
         }
     }
 
@@ -287,14 +286,14 @@ pub mod app {
         );
 
         let enrich = module.get("enrich_order").expect("enrich_order");
-        let batch = collect_enrichment_batch(enrich, "usr-42", 1001).expect("batch");
+        let first = collect_enrichment_batch(enrich, "usr-42", 1001).expect("step");
         out += "3. Frontier command batch for `enrich_order`:\n";
-        for cmd in &batch {
+        if let Some((index, cmd)) = &first {
             out += &format!(
                 "   - step {}: ({}{})\n",
-                cmd.index,
-                cmd.command.name,
-                render_args(&cmd.command.args)
+                index,
+                cmd.name,
+                render_args(&cmd.args)
             );
         }
 
@@ -359,14 +358,15 @@ mod tests {
     }
 
     #[test]
-    fn given_enrichment_action_when_step_batch_runs_then_first_frontier_command_is_emitted() {
+    fn given_enrichment_action_when_step_runs_then_first_command_is_emitted() {
         let module = compile_host_module();
         let enrich = module.get("enrich_order").expect("enrich_order action");
-        let batch = collect_enrichment_batch(enrich, "usr-42", 1001).expect("batch step");
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].index, 0);
-        assert_eq!(batch[0].command.name, "fetch_profile");
-        assert_eq!(batch[0].command.args, vec![Value::text("usr-42")]);
+        let (index, command) = collect_enrichment_batch(enrich, "usr-42", 1001)
+            .expect("step")
+            .expect("command");
+        assert_eq!(index, 0);
+        assert_eq!(command.name, "fetch_profile");
+        assert_eq!(command.args, vec![Value::text("usr-42")]);
     }
 
     #[test]

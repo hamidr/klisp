@@ -11,7 +11,7 @@ use crate::journal::klisp_journal;
 use crate::limits::klisp_limits;
 use crate::out::{fill, write_if_present};
 use crate::status::klisp_status;
-use crate::step_outcome::{klisp_batch_step_outcome, klisp_step_outcome};
+use crate::step_outcome::klisp_step_outcome;
 use crate::value::{klisp_value, values_arg};
 
 /// Runs one step's `body` under the status guard. `*out_fuel_used` is
@@ -172,44 +172,6 @@ pub unsafe extern "C" fn klisp_compiled_fn_step_cached(
                 function.step_cached(&args, journal, cache, limits)
             });
             let result = outcome.result.map(klisp_step_outcome::into_raw);
-            Ok((result, outcome.fuel_used))
-        })
-    }
-}
-
-/// `klisp_compiled_fn_step` that stops at the frontier of io commands the
-/// journal does not record and returns them as one batch
-/// (`CompiledFn::step_batch`): the outcome is `KLISP_STEP_KIND_DONE` or
-/// `KLISP_STEP_KIND_COMMANDS`, written to `*out_outcome` as a new handle
-/// the caller frees with `klisp_batch_step_outcome_free`. The host runs
-/// the commands and pushes their entries in journal index order. Fuel and
-/// failures are those of `klisp_compiled_fn_step`.
-///
-/// # Safety
-///
-/// As for `klisp_compiled_fn_step`.
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_compiled_fn_step_batch(
-    function: *const klisp_compiled_fn,
-    args: *const *const klisp_value,
-    len: usize,
-    journal: *const klisp_journal,
-    limits: *const klisp_limits,
-    fuel_spent: u64,
-    out_outcome: *mut *mut klisp_batch_step_outcome,
-    out_fuel_used: *mut u64,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        step_status(out_outcome, out_fuel_used, out_error, || {
-            let function = handle_arg(function, "function")?.function();
-            let args = values_arg(args, len, "args")?;
-            let journal = handle_arg(journal, "journal")?.journal();
-            let outcome = chained(limits, fuel_spent, |limits| {
-                function.step_batch(&args, journal, limits)
-            });
-            let result = outcome.result.map(klisp_batch_step_outcome::into_raw);
             Ok((result, outcome.fuel_used))
         })
     }

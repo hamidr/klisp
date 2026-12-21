@@ -272,7 +272,7 @@ assert_eq!(type_err.pos.map(|p| p.line), Some(2));
   `call_batch_all(rows, limits) -> Vec<CallOutcome>` (continue-on-error):
   evaluate a pure function across a batch of rows on one reusable VM, resetting
   fuel and memory per row while checking `limits.cancel` across the batch.
-- `step`, `step_cached`, `step_batch` (`io`): drive `io`-effect workflows under
+- `step`, `step_cached` (`io`): drive `io`-effect workflows under
   `ChainLimits` with `Journal` and `IoCache`. Hosts record successful command
   results with `Journal::push(command, args, value)`, typed failures (such as
   `defdata` `Value::Variant` values or pipe-stage failures) with

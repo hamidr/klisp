@@ -283,15 +283,6 @@ fn exercise_fn(f: &CompiledFn, args: &[Value], c: &mut Cursor<'_>) {
         let snap = cache.to_text();
         cache_rt = IoCache::from_text(&snap).expect("IoCache round-trip must succeed");
 
-        let b1 = f.step_batch(args, &journal, &limits);
-        let b2 = f_rt.step_batch(args, &j_rt, &limits);
-        assert!(
-            same_outcome(&b1.result, &b2.result),
-            "step_batch replay diverged: {:?} vs {:?}",
-            b1.result,
-            b2.result
-        );
-
         match out_plain.result {
             Ok(StepResult::Command { command, .. }) => {
                 if !answer_command(&mut journal, &command.name, command.args, c) {

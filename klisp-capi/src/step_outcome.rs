@@ -1,8 +1,7 @@
 use std::ffi::c_char;
 use std::ptr;
 
-use klisp::IndexedPipe;
-use klisp::{BatchStepResult, IndexedCommand, StepResult, Value};
+use klisp::{Command, PipeTerminal, StepResult, Value};
 
 use crate::error::klisp_error;
 use crate::guard::value_guard;
@@ -25,30 +24,21 @@ pub const KLISP_STEP_KIND_DONE: klisp_step_kind = 1;
 /// on: its journal index, name and arguments.
 pub const KLISP_STEP_KIND_COMMAND: klisp_step_kind = 2;
 
-/// A `klisp_batch_step_outcome` holding the frontier of io commands the
-/// function waits on, each with its journal index, name and arguments.
-pub const KLISP_STEP_KIND_COMMANDS: klisp_step_kind = 3;
-
 /// A `klisp_step_outcome` holding a yielded pipe terminal (`pipe` feature):
 /// read its journal index and terminal with `klisp_step_outcome_get_pipe_*`.
 pub const KLISP_STEP_KIND_PIPE: klisp_step_kind = 4;
-
-/// A `klisp_batch_step_outcome` holding yielded pipe terminals (`pipe`
-/// feature): read count, indices and terminals with
-/// `klisp_batch_step_outcome_get_pipe_*`.
-pub const KLISP_STEP_KIND_PIPES: klisp_step_kind = 5;
 
 /// An outcome this header does not name, from a newer klisp. Its value
 /// stays apart from the named kinds so new ones never collide.
 pub const KLISP_STEP_KIND_UNKNOWN: klisp_step_kind = 255;
 
-/// The shared body of both outcome handles: a done value, or the commands
-/// (or pipe terminals when `pipe` is enabled) the function waits on.
+/// The body of a step outcome handle: a done value, or the command / pipe
+/// terminal the function waits on.
 struct Outcome {
     kind: klisp_step_kind,
     done: Option<Value>,
-    commands: Vec<IndexedCommand>,
-    pipes: Vec<IndexedPipe>,
+    command: Option<(usize, Command)>,
+    pipe: Option<(usize, PipeTerminal)>,
 }
 
 impl Outcome {
@@ -56,26 +46,35 @@ impl Outcome {
         Outcome {
             kind: KLISP_STEP_KIND_DONE,
             done: Some(value),
-            commands: Vec::new(),
-            pipes: Vec::new(),
+            command: None,
+            pipe: None,
         }
     }
 
-    fn waiting(kind: klisp_step_kind, commands: Vec<IndexedCommand>) -> Outcome {
+    fn waiting(index: usize, command: Command) -> Outcome {
         Outcome {
-            kind,
+            kind: KLISP_STEP_KIND_COMMAND,
             done: None,
-            commands,
-            pipes: Vec::new(),
+            command: Some((index, command)),
+            pipe: None,
         }
     }
 
-    fn waiting_pipes(kind: klisp_step_kind, pipes: Vec<IndexedPipe>) -> Outcome {
+    fn waiting_pipe(index: usize, terminal: PipeTerminal) -> Outcome {
         Outcome {
-            kind,
+            kind: KLISP_STEP_KIND_PIPE,
             done: None,
-            commands: Vec::new(),
-            pipes,
+            command: None,
+            pipe: Some((index, terminal)),
+        }
+    }
+
+    fn unknown() -> Outcome {
+        Outcome {
+            kind: KLISP_STEP_KIND_UNKNOWN,
+            done: None,
+            command: None,
+            pipe: None,
         }
     }
 
@@ -86,37 +85,28 @@ impl Outcome {
             .ok_or_else(|| klisp_error::invalid_argument("the outcome is not done"))
     }
 
-    fn commands(&self) -> Result<&[IndexedCommand], klisp_error> {
-        match self.kind {
-            KLISP_STEP_KIND_COMMAND | KLISP_STEP_KIND_COMMANDS => Ok(&self.commands),
+    fn command(&self) -> Result<(usize, &Command), klisp_error> {
+        match &self.command {
+            Some((index, command)) if self.kind == KLISP_STEP_KIND_COMMAND => Ok((*index, command)),
             _ => Err(klisp_error::invalid_argument(
                 "the outcome holds no command",
             )),
         }
     }
 
-    fn command(&self, index: usize) -> Result<&IndexedCommand, klisp_error> {
-        let commands = self.commands()?;
-        at(commands.get(index), index, commands.len())
+    fn arg(&self, arg: usize) -> Result<*mut klisp_value, klisp_error> {
+        let (_, command) = self.command()?;
+        at(command.args.get(arg), arg, command.args.len())
+            .map(|value| klisp_value::into_raw(value.clone()))
     }
 
-    fn arg(&self, index: usize, arg: usize) -> Result<*mut klisp_value, klisp_error> {
-        let args = &self.command(index)?.command.args;
-        at(args.get(arg), arg, args.len()).map(|value| klisp_value::into_raw(value.clone()))
-    }
-
-    fn pipes(&self) -> Result<&[IndexedPipe], klisp_error> {
-        match self.kind {
-            KLISP_STEP_KIND_PIPE | KLISP_STEP_KIND_PIPES => Ok(&self.pipes),
+    fn pipe(&self) -> Result<(usize, &PipeTerminal), klisp_error> {
+        match &self.pipe {
+            Some((index, terminal)) if self.kind == KLISP_STEP_KIND_PIPE => Ok((*index, terminal)),
             _ => Err(klisp_error::invalid_argument(
                 "the outcome holds no pipe terminal",
             )),
         }
-    }
-
-    fn pipe(&self, index: usize) -> Result<&IndexedPipe, klisp_error> {
-        let pipes = self.pipes()?;
-        at(pipes.get(index), index, pipes.len())
     }
 }
 
@@ -136,42 +126,12 @@ impl klisp_step_outcome {
     pub(crate) fn into_raw(result: StepResult) -> *mut klisp_step_outcome {
         let outcome = match result {
             StepResult::Done(value) => Outcome::done(value),
-            StepResult::Command { index, command } => Outcome::waiting(
-                KLISP_STEP_KIND_COMMAND,
-                vec![IndexedCommand { index, command }],
-            ),
-            StepResult::Pipe { index, terminal } => {
-                Outcome::waiting_pipes(KLISP_STEP_KIND_PIPE, vec![IndexedPipe { index, terminal }])
-            }
+            StepResult::Command { index, command } => Outcome::waiting(index, command),
+            StepResult::Pipe { index, terminal } => Outcome::waiting_pipe(index, terminal),
             #[allow(unreachable_patterns)]
-            _ => Outcome::waiting(KLISP_STEP_KIND_UNKNOWN, Vec::new()),
+            _ => Outcome::unknown(),
         };
         Box::into_raw(Box::new(klisp_step_outcome { outcome }))
-    }
-}
-
-/// What one `klisp_compiled_fn_step_batch` produced
-/// (`klisp::BatchStepResult`, `io` feature): the function's result
-/// (`KLISP_STEP_KIND_DONE`) or the frontier of io commands it waits on
-/// (`KLISP_STEP_KIND_COMMANDS`). Same ownership and thread rules as
-/// `klisp_step_outcome`; free it with `klisp_batch_step_outcome_free`.
-#[allow(non_camel_case_types)]
-pub struct klisp_batch_step_outcome {
-    outcome: Outcome,
-}
-
-impl klisp_batch_step_outcome {
-    pub(crate) fn into_raw(result: BatchStepResult) -> *mut klisp_batch_step_outcome {
-        let outcome = match result {
-            BatchStepResult::Done(value) => Outcome::done(value),
-            BatchStepResult::Commands(commands) => {
-                Outcome::waiting(KLISP_STEP_KIND_COMMANDS, commands)
-            }
-            BatchStepResult::Pipes(pipes) => Outcome::waiting_pipes(KLISP_STEP_KIND_PIPES, pipes),
-            #[allow(unreachable_patterns)]
-            _ => Outcome::waiting(KLISP_STEP_KIND_UNKNOWN, Vec::new()),
-        };
-        Box::into_raw(Box::new(klisp_batch_step_outcome { outcome }))
     }
 }
 
@@ -210,8 +170,7 @@ pub unsafe extern "C" fn klisp_step_outcome_get_kind(
 /// caller frees it with `klisp_value_free`. An outcome that is not
 /// `KLISP_STEP_KIND_DONE` returns `KLISP_STATUS_INVALID_ARGUMENT`.
 ///
-/// Like every `klisp_step_outcome_get_*` and
-/// `klisp_batch_step_outcome_get_*` accessor: a null argument returns
+/// Like every `klisp_step_outcome_get_*` accessor: a null argument returns
 /// `KLISP_STATUS_INVALID_ARGUMENT`, a failure writes `NULL` or 0 to the
 /// non-null outputs, and `*out_error` receives a new `klisp_error` on
 /// failure and `NULL` on success when `out_error` is not null. The command
@@ -254,7 +213,7 @@ pub unsafe extern "C" fn klisp_step_outcome_get_command_index(
 ) -> klisp_status {
     unsafe {
         read(outcome, "outcome", out_index, 0, out_error, |held| {
-            held.outcome.command(0).map(|indexed| indexed.index)
+            held.outcome.command().map(|(index, _)| index)
         })
     }
 }
@@ -276,9 +235,7 @@ pub unsafe extern "C" fn klisp_step_outcome_get_command_name(
 ) -> klisp_status {
     unsafe {
         read_text(outcome, "outcome", out_text, out_len, out_error, |held| {
-            held.outcome
-                .command(0)
-                .map(|indexed| indexed.command.name.as_str())
+            held.outcome.command().map(|(_, cmd)| cmd.name.as_str())
         })
     }
 }
@@ -297,9 +254,7 @@ pub unsafe extern "C" fn klisp_step_outcome_get_command_arg_count(
 ) -> klisp_status {
     unsafe {
         read(outcome, "outcome", out_count, 0, out_error, |held| {
-            held.outcome
-                .command(0)
-                .map(|indexed| indexed.command.args.len())
+            held.outcome.command().map(|(_, cmd)| cmd.args.len())
         })
     }
 }
@@ -326,182 +281,7 @@ pub unsafe extern "C" fn klisp_step_outcome_get_command_arg(
             out_value,
             ptr::null_mut(),
             out_error,
-            |held| held.outcome.arg(0, arg),
-        )
-    }
-}
-
-/// Frees a batch step outcome and the views borrowed from it. Null is a
-/// no-op.
-///
-/// # Safety
-///
-/// `outcome` is null or a handle from this library that is not freed again
-/// and not used after this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_batch_step_outcome_free(outcome: *mut klisp_batch_step_outcome) {
-    value_guard((), || {
-        if !outcome.is_null() {
-            drop(unsafe { Box::from_raw(outcome) });
-        }
-    })
-}
-
-/// The kind of `outcome`: `KLISP_STEP_KIND_DONE` or
-/// `KLISP_STEP_KIND_COMMANDS`, or `KLISP_STEP_KIND_INVALID` when `outcome`
-/// is null.
-///
-/// # Safety
-///
-/// `outcome` is null or a live batch step outcome handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_batch_step_outcome_get_kind(
-    outcome: *const klisp_batch_step_outcome,
-) -> klisp_step_kind {
-    value_guard(KLISP_STEP_KIND_INVALID, || {
-        unsafe { outcome.as_ref() }.map_or(KLISP_STEP_KIND_INVALID, |held| held.outcome.kind)
-    })
-}
-
-/// Writes a new handle to the function's result to `*out_value`, as
-/// `klisp_step_outcome_get_value` does.
-///
-/// # Safety
-///
-/// `outcome` is null or a live batch step outcome handle. `out_value` and
-/// `out_error` are null or valid for one write each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_batch_step_outcome_get_value(
-    outcome: *const klisp_batch_step_outcome,
-    out_value: *mut *mut klisp_value,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        read(
-            outcome,
-            "outcome",
-            out_value,
-            ptr::null_mut(),
-            out_error,
-            |held| held.outcome.value(),
-        )
-    }
-}
-
-/// Writes the number of commands in the frontier to `*out_count`; the
-/// command accessors take an index below it, in klisp's order.
-///
-/// # Safety
-///
-/// `outcome` is null or a live batch step outcome handle. `out_count` and
-/// `out_error` are null or valid for one write each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_batch_step_outcome_get_command_count(
-    outcome: *const klisp_batch_step_outcome,
-    out_count: *mut usize,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        read(outcome, "outcome", out_count, 0, out_error, |held| {
-            held.outcome.commands().map(<[IndexedCommand]>::len)
-        })
-    }
-}
-
-/// Writes the journal index of command `index` of the frontier to
-/// `*out_index`. An `index` past the end returns
-/// `KLISP_STATUS_INVALID_ARGUMENT`.
-///
-/// # Safety
-///
-/// `outcome` is null or a live batch step outcome handle. `out_index` and
-/// `out_error` are null or valid for one write each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_batch_step_outcome_get_command_index(
-    outcome: *const klisp_batch_step_outcome,
-    index: usize,
-    out_index: *mut usize,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        read(outcome, "outcome", out_index, 0, out_error, |held| {
-            held.outcome.command(index).map(|indexed| indexed.index)
-        })
-    }
-}
-
-/// Writes a view of the name of command `index` of the frontier to
-/// `*out_text` and its byte length to `*out_len`, borrowed as
-/// `klisp_step_outcome_get_command_name` describes.
-///
-/// # Safety
-///
-/// `outcome` is null or a live batch step outcome handle. Each output is
-/// null or valid for one write.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_batch_step_outcome_get_command_name(
-    outcome: *const klisp_batch_step_outcome,
-    index: usize,
-    out_text: *mut *const c_char,
-    out_len: *mut usize,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        read_text(outcome, "outcome", out_text, out_len, out_error, |held| {
-            held.outcome
-                .command(index)
-                .map(|indexed| indexed.command.name.as_str())
-        })
-    }
-}
-
-/// Writes the number of arguments of command `index` of the frontier to
-/// `*out_count`.
-///
-/// # Safety
-///
-/// `outcome` is null or a live batch step outcome handle. `out_count` and
-/// `out_error` are null or valid for one write each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_batch_step_outcome_get_command_arg_count(
-    outcome: *const klisp_batch_step_outcome,
-    index: usize,
-    out_count: *mut usize,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        read(outcome, "outcome", out_count, 0, out_error, |held| {
-            held.outcome
-                .command(index)
-                .map(|indexed| indexed.command.args.len())
-        })
-    }
-}
-
-/// Writes a new handle to argument `arg` of command `index` of the
-/// frontier to `*out_value`; the caller frees it with `klisp_value_free`.
-/// Either index past its end returns `KLISP_STATUS_INVALID_ARGUMENT`.
-///
-/// # Safety
-///
-/// `outcome` is null or a live batch step outcome handle. `out_value` and
-/// `out_error` are null or valid for one write each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_batch_step_outcome_get_command_arg(
-    outcome: *const klisp_batch_step_outcome,
-    index: usize,
-    arg: usize,
-    out_value: *mut *mut klisp_value,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        read(
-            outcome,
-            "outcome",
-            out_value,
-            ptr::null_mut(),
-            out_error,
-            |held| held.outcome.arg(index, arg),
+            |held| held.outcome.arg(arg),
         )
     }
 }
@@ -521,7 +301,7 @@ pub unsafe extern "C" fn klisp_step_outcome_get_pipe_index(
 ) -> klisp_status {
     unsafe {
         read(outcome, "outcome", out_index, 0, out_error, |held| {
-            held.outcome.pipe(0).map(|indexed| indexed.index)
+            held.outcome.pipe().map(|(index, _)| index)
         })
     }
 }
@@ -549,79 +329,8 @@ pub unsafe extern "C" fn klisp_step_outcome_get_pipe_terminal(
             out_error,
             |held| {
                 held.outcome
-                    .pipe(0)
-                    .map(|indexed| klisp_pipe_terminal::into_raw(indexed.terminal.clone()))
-            },
-        )
-    }
-}
-
-/// Writes the number of pipe terminals in a `KLISP_STEP_KIND_PIPES` batch
-/// outcome to `*out_count` (`pipe` feature).
-///
-/// # Safety
-///
-/// `outcome` is null or a live batch step outcome handle. `out_count` and
-/// `out_error` are null or valid for one write each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_batch_step_outcome_get_pipe_count(
-    outcome: *const klisp_batch_step_outcome,
-    out_count: *mut usize,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        read(outcome, "outcome", out_count, 0, out_error, |held| {
-            held.outcome.pipes().map(<[IndexedPipe]>::len)
-        })
-    }
-}
-
-/// Writes the journal index of pipe terminal `index` in a batch outcome to
-/// `*out_index` (`pipe` feature).
-///
-/// # Safety
-///
-/// `outcome` is null or a live batch step outcome handle. `out_index` and
-/// `out_error` are null or valid for one write each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_batch_step_outcome_get_pipe_index(
-    outcome: *const klisp_batch_step_outcome,
-    index: usize,
-    out_index: *mut usize,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        read(outcome, "outcome", out_index, 0, out_error, |held| {
-            held.outcome.pipe(index).map(|indexed| indexed.index)
-        })
-    }
-}
-
-/// Writes a new handle to pipe terminal `index` in a batch outcome to
-/// `*out_terminal`; free with `klisp_pipe_terminal_free` (`pipe` feature).
-///
-/// # Safety
-///
-/// `outcome` is null or a live batch step outcome handle. `out_terminal` and
-/// `out_error` are null or valid for one write each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_batch_step_outcome_get_pipe_terminal(
-    outcome: *const klisp_batch_step_outcome,
-    index: usize,
-    out_terminal: *mut *mut klisp_pipe_terminal,
-    out_error: *mut *mut klisp_error,
-) -> klisp_status {
-    unsafe {
-        read(
-            outcome,
-            "outcome",
-            out_terminal,
-            ptr::null_mut(),
-            out_error,
-            |held| {
-                held.outcome
-                    .pipe(index)
-                    .map(|indexed| klisp_pipe_terminal::into_raw(indexed.terminal.clone()))
+                    .pipe()
+                    .map(|(_, terminal)| klisp_pipe_terminal::into_raw(terminal.clone()))
             },
         )
     }

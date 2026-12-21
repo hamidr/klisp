@@ -44,15 +44,13 @@ use crate::pipe_exec::{
     klisp_compiled_fn_apply_func, klisp_compiled_fn_func_has_effects, klisp_compiled_fn_step_func,
 };
 use crate::status::{KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_OK};
-use crate::step::{klisp_compiled_fn_step, klisp_compiled_fn_step_batch};
+use crate::step::klisp_compiled_fn_step;
 use crate::step_outcome::{
-    KLISP_STEP_KIND_COMMAND, KLISP_STEP_KIND_DONE, KLISP_STEP_KIND_PIPE, KLISP_STEP_KIND_PIPES,
-    klisp_batch_step_outcome, klisp_batch_step_outcome_free, klisp_batch_step_outcome_get_kind,
-    klisp_batch_step_outcome_get_pipe_count, klisp_batch_step_outcome_get_pipe_index,
-    klisp_batch_step_outcome_get_pipe_terminal, klisp_step_outcome, klisp_step_outcome_free,
-    klisp_step_outcome_get_command_arg, klisp_step_outcome_get_command_name,
-    klisp_step_outcome_get_kind, klisp_step_outcome_get_pipe_index,
-    klisp_step_outcome_get_pipe_terminal, klisp_step_outcome_get_value,
+    KLISP_STEP_KIND_COMMAND, KLISP_STEP_KIND_DONE, KLISP_STEP_KIND_PIPE, klisp_step_outcome,
+    klisp_step_outcome_free, klisp_step_outcome_get_command_arg,
+    klisp_step_outcome_get_command_name, klisp_step_outcome_get_kind,
+    klisp_step_outcome_get_pipe_index, klisp_step_outcome_get_pipe_terminal,
+    klisp_step_outcome_get_value,
 };
 use crate::string::{klisp_string, klisp_string_free, klisp_string_get_text};
 use crate::types::{
@@ -456,41 +454,32 @@ fn given_an_effectful_stage_callback_when_stepped_with_step_func_and_recovered_t
             KLISP_STATUS_OK
         );
 
-        let mut batch_out: *mut klisp_batch_step_outcome = ptr::null_mut();
+        let mut step_out: *mut klisp_step_outcome = ptr::null_mut();
         assert_eq!(
-            klisp_compiled_fn_step_batch(
+            klisp_compiled_fn_step(
                 func,
                 ptr::null(),
                 0,
                 outer_journal,
                 ptr::null(),
                 0,
-                &mut batch_out,
+                &mut step_out,
                 ptr::null_mut(),
                 ptr::null_mut(),
             ),
             KLISP_STATUS_OK
         );
-        assert_eq!(
-            klisp_batch_step_outcome_get_kind(batch_out),
-            KLISP_STEP_KIND_PIPES
-        );
-        let mut pipe_count = 0;
-        assert_eq!(
-            klisp_batch_step_outcome_get_pipe_count(batch_out, &mut pipe_count, ptr::null_mut()),
-            KLISP_STATUS_OK
-        );
-        assert_eq!(pipe_count, 1);
+        assert_eq!(klisp_step_outcome_get_kind(step_out), KLISP_STEP_KIND_PIPE);
         let mut pipe_idx = 99;
         assert_eq!(
-            klisp_batch_step_outcome_get_pipe_index(batch_out, 0, &mut pipe_idx, ptr::null_mut()),
+            klisp_step_outcome_get_pipe_index(step_out, &mut pipe_idx, ptr::null_mut()),
             KLISP_STATUS_OK
         );
         assert_eq!(pipe_idx, 0);
 
         let mut term = ptr::null_mut();
         assert_eq!(
-            klisp_batch_step_outcome_get_pipe_terminal(batch_out, 0, &mut term, ptr::null_mut()),
+            klisp_step_outcome_get_pipe_terminal(step_out, &mut term, ptr::null_mut()),
             KLISP_STATUS_OK
         );
         assert_eq!(
@@ -650,7 +639,7 @@ fn given_an_effectful_stage_callback_when_stepped_with_step_func_and_recovered_t
         klisp_func_free(stage_fn);
         klisp_pipe_free(pipe);
         klisp_pipe_terminal_free(term);
-        klisp_batch_step_outcome_free(batch_out);
+        klisp_step_outcome_free(step_out);
         klisp_journal_free(outer_journal);
         klisp_compiled_fn_free(func);
         klisp_dialect_free(dialect);

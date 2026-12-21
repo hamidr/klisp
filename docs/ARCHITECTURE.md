@@ -52,7 +52,7 @@ bytecode.rs     (core IR -> stack bytecode chunks, constant pool, jump/tail-call
 eval.rs         (stack bytecode VM under budget.rs: fuel, depth, memory, cooperative cancellation)
   |
   v  [optional: io / pipe]
-io.rs           (StepResult, Journal replay, IoCache continuation snapshots, step_batch, PipeTerminal)
+io.rs           (StepResult, Journal replay, IoCache continuation snapshots, PipeTerminal)
 ```
 
 ## Crate and Workspace Structure
@@ -78,7 +78,7 @@ io.rs           (StepResult, Journal replay, IoCache continuation snapshots, ste
 
 - Core (zero features) includes pure functions (`declare` / `declare_with` ->
   `CompiledFn::call`), `io` host commands / `Journal` / `IoCache` / `step` /
-  `step_cached` / `step_batch`, `(pipe T)` stream blueprints and `apply_func` /
+  `step_cached`, `(pipe T)` stream blueprints and `apply_func` /
   `step_func`, and `defsyntax` pattern macros / `STANDARD_PRELUDE` (ADR-034).
   `CompiledFn::expanded()` (ADR-002, ADR-010, ADR-015).
 - `include` and `fs-loader` add `(include "name")` via host callbacks or
@@ -215,7 +215,7 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 | `budget.rs` | `Budget`, `Limits`, `Unlimited`, `BudgetExceeded`, and compiler arena charging. |
 | `value.rs` | Runtime `Value` (iterative `Drop`/`Eq`/`Display`), `Key`, `ListVal`, `Func`, `PipeVal`, `PipeStage`, `PipeTerminal`. |
 | `traverse.rs` | Shared iterative work-list traversal helpers for bounded-stack walks. |
-| `io.rs` | `CommandSig`, `CommandType`, `StepResult`, `BatchStepResult`, `IoCache`, `ChainLimits`. |
+| `io.rs` | `CommandSig`, `CommandType`, `StepResult`, `IoCache`, `ChainLimits`. |
 | `journal.rs` | `Journal`, `JournalEntry`, `JournalError`, text codec. |
 | `artifact.rs` | Plain-text bytecode artifact encoder/decoder, `artifact_expanded_text`, `artifact_fallback_info*`, and `recompile_artifact*` (ADR-039). |
 | `stored_text.rs` | Iterative, linear-time EDN reader for the subset klisp writes (artifacts, journals, IO caches, value text). |

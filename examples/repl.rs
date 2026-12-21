@@ -20,8 +20,7 @@ use klisp::{
     Dialect, Limits, SourceLimits, SyntaxKind, Value, DEFAULT_FUEL,
 };
 use klisp::{
-    BatchStepResult, BoundaryType, ChainLimits, Command, CommandSig, CommandType, IoCache, Journal,
-    StepResult,
+    BoundaryType, ChainLimits, Command, CommandSig, CommandType, IoCache, Journal, StepResult,
 };
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -34,7 +33,6 @@ const HELP: &str = "\
 :name NAME           name the next bare declaration
 :cmd NAME [T..] -> R register an IO command (types: int, float, bool, text, T?)
 :reply VALUE         feed the result for the pending IO command and step again
-:batch NAME ARGS...  step NAME with step_batch and print the frontier command batch
 :journal             print the current IO journal
 :artifact NAME       print NAME's serialized bytecode artifact
 :expanded NAME       print NAME's macro-expanded source
@@ -452,39 +450,6 @@ impl Repl {
             ":artifact" => match self.fns.get(rest) {
                 Some((f, _)) => println!("{}", f.to_artifact_text()),
                 None => println!("no function named {rest}"),
-            },
-            ":batch" => match rest.split_once(char::is_whitespace).unwrap_or((rest, "")) {
-                (name, args_str) if !name.is_empty() => {
-                    let Some((f, source)) = self.fns.get(name) else {
-                        println!("no function named {name}");
-                        return true;
-                    };
-                    let Ok(args) = parse_args(args_str) else {
-                        println!("cannot parse batch arguments");
-                        return true;
-                    };
-                    let limits = ChainLimits::unbounded(self.fuel);
-                    let out = f.step_batch(&args, &Journal::new(), &limits);
-                    match out.result {
-                        Ok(BatchStepResult::Done(v)) => {
-                            println!("=> {v}   (fuel {} of {})", out.fuel_used, self.fuel);
-                        }
-                        Ok(BatchStepResult::Commands(cmds)) => {
-                            for ic in cmds {
-                                println!("{}", format_command(ic.index, &ic.command));
-                            }
-                        }
-                        Ok(BatchStepResult::Pipes(pipes)) => {
-                            for ip in pipes {
-                                let cmd = ip.terminal.to_journal_command();
-                                println!("{}", format_command(ip.index, &cmd));
-                            }
-                        }
-                        Err(e) => println!("{}", show_error(&e, name, source)),
-                        Ok(other) => println!("unexpected batch result: {other:?}"),
-                    }
-                }
-                _ => println!("usage: :batch NAME ARGS..."),
             },
             ":fuel" => match rest.parse::<u64>() {
                 Ok(n) => self.fuel = n,

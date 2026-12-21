@@ -350,8 +350,8 @@ fn given_fs_loaded_module_graph_with_defn_when_forbid_user_macros_enabled_then_c
 fn given_io_module_with_batch_catch_and_update_callbacks_when_restarted_on_every_step_then_iocache_resumes_and_journal_replays(
 ) {
     use klisp::{
-        declare_module, BatchStepResult, BoundaryType, ChainLimits, CommandSig, CommandType,
-        Dialect, IoCache, Journal, StepResult,
+        declare_module, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, IoCache,
+        Journal, StepResult,
     };
 
     let io_src = r#"
@@ -459,27 +459,16 @@ fn given_io_module_with_batch_catch_and_update_callbacks_when_restarted_on_every
     let batch_args = [Value::text("a"), Value::text("b")];
     let mut batch_journal = Journal::new();
     for reply in [11, 31] {
-        match fetch_both
-            .step_batch(&batch_args, &batch_journal, &limits)
-            .result
-        {
-            Ok(BatchStepResult::Commands(cmds)) => {
-                assert_eq!(cmds.len(), 1);
-                batch_journal.push(
-                    cmds[0].command.name.clone(),
-                    cmds[0].command.args.clone(),
-                    Value::Int(reply),
-                );
+        match fetch_both.step(&batch_args, &batch_journal, &limits).result {
+            Ok(StepResult::Command { command, .. }) => {
+                batch_journal.push(command.name, command.args, Value::Int(reply));
             }
-            other => panic!("expected 1 command, got {other:?}"),
+            other => panic!("expected command, got {other:?}"),
         }
     }
-    match fetch_both
-        .step_batch(&batch_args, &batch_journal, &limits)
-        .result
-    {
-        Ok(BatchStepResult::Done(v)) => assert_eq!(v, Value::Int(42)),
-        other => panic!("expected batch Done(42), got {other:?}"),
+    match fetch_both.step(&batch_args, &batch_journal, &limits).result {
+        Ok(StepResult::Done(v)) => assert_eq!(v, Value::Int(42)),
+        other => panic!("expected Done(42), got {other:?}"),
     }
 }
 

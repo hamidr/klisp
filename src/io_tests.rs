@@ -1,7 +1,6 @@
 use crate::{
-    declare_with, BatchStepResult, BoundaryType, CallError, ChainLimits, Command, CommandSig,
-    CommandType, Dialect, IndexedCommand, IoCache, Journal, JournalError, Key, KeyType, StepResult,
-    Value, DEFAULT_FUEL,
+    declare_with, BoundaryType, CallError, ChainLimits, Command, CommandSig, CommandType, Dialect,
+    IoCache, Journal, JournalError, Key, KeyType, StepResult, Value, DEFAULT_FUEL,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -209,54 +208,6 @@ fn io_error_channel_recovers_with_recover_and_round_trips_journal_errors() {
         out_uncaught.result,
         Err(CallError::Failed(Value::text("timeout")))
     );
-}
-
-#[test]
-fn step_batch_emits_commands_and_completes() {
-    let dialect = Dialect::new().command(CommandSig::new(
-        "fetch",
-        vec![CommandType::Scalar(BoundaryType::Int)],
-        CommandType::Scalar(BoundaryType::Int),
-    ));
-    let f = declare_with(&dialect, "fetch_pair", "(fn [a b] (+ (fetch a) (fetch b)))").unwrap();
-    assert_eq!(f.signature().to_string(), "(int, int) -> int ! {io}");
-
-    let args = [Value::Int(10), Value::Int(20)];
-    let mut journal = Journal::new();
-    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
-
-    let b0 = f.step_batch(&args, &journal, &limits);
-    assert_eq!(
-        b0.result.unwrap(),
-        BatchStepResult::Commands(vec![IndexedCommand {
-            index: 0,
-            command: Command {
-                name: "fetch".to_string(),
-                args: vec![Value::Int(10)],
-            },
-        }])
-    );
-
-    journal.push("fetch", vec![Value::Int(10)], Value::Int(100));
-    let b1 = f.step_batch(&args, &journal, &limits.with_fuel_spent(b0.fuel_used));
-    assert_eq!(
-        b1.result.unwrap(),
-        BatchStepResult::Commands(vec![IndexedCommand {
-            index: 1,
-            command: Command {
-                name: "fetch".to_string(),
-                args: vec![Value::Int(20)],
-            },
-        }])
-    );
-
-    journal.push("fetch", vec![Value::Int(20)], Value::Int(200));
-    let b2 = f.step_batch(
-        &args,
-        &journal,
-        &limits.with_fuel_spent(b0.fuel_used + b1.fuel_used),
-    );
-    assert_eq!(b2.result.unwrap(), BatchStepResult::Done(Value::Int(300)));
 }
 
 #[test]
@@ -1070,37 +1021,7 @@ fn io_await_eval_and_higher_order_supports_direct_style_let_if_match_loops_batch
     let loop_done = f_loops.step(&[Value::Int(1)], &loop_journal, &limits);
     assert_eq!(loop_done.result.unwrap(), StepResult::Done(Value::Int(402)));
 
-    // 3. Sequential commands under step_batch
-    let f_batch = declare_with(&dialect, "batch_io", r#"(fn [k] (+ (cmd1 k) (cmd2 k)))"#).unwrap();
-    let mut batch_journal = Journal::new();
-    let b0 = f_batch.step_batch(&[Value::text("a")], &batch_journal, &limits);
-    assert_eq!(
-        b0.result.unwrap(),
-        BatchStepResult::Commands(vec![IndexedCommand {
-            index: 0,
-            command: Command {
-                name: "cmd1".to_string(),
-                args: vec![Value::text("a")],
-            },
-        }])
-    );
-    batch_journal.push("cmd1", vec![Value::text("a")], Value::Int(19));
-    let b1 = f_batch.step_batch(&[Value::text("a")], &batch_journal, &limits);
-    assert_eq!(
-        b1.result.unwrap(),
-        BatchStepResult::Commands(vec![IndexedCommand {
-            index: 1,
-            command: Command {
-                name: "cmd2".to_string(),
-                args: vec![Value::text("a")],
-            },
-        }])
-    );
-    batch_journal.push("cmd2", vec![Value::text("a")], Value::Int(23));
-    let b2 = f_batch.step_batch(&[Value::text("a")], &batch_journal, &limits);
-    assert_eq!(b2.result.unwrap(), BatchStepResult::Done(Value::Int(42)));
-
-    // 4. recover recovery and uncaught (fail "boom") unwinding
+    // 3. recover recovery and uncaught (fail "boom") unwinding
     let f_catch = declare_with(
         &dialect,
         "catch_io",
@@ -1655,9 +1576,9 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
     ));
 
     // 3. Verify remaining PipeVal stages (filter_map, flat_map, drop, take_while, chunks, chunks_timeout, zip, enumerate)
-    // and terminals (collect, first, count) + step_batch yielding BatchStepResult::Pipes
-    let f_batch = declare(
-        "batch_pipes",
+    // and terminals (collect, first, count)
+    let f_pipes = declare(
+        "step_pipes",
         r#"(fn [^int n]
              (let [p1 (pipe/from-list [1 2 3 4])
                    p2 (pipe/filter-map p1 (fn [x] (if (> x 1) (some (* x 10)) nil)))
@@ -1673,36 +1594,45 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
                   (+ (fold + 0 items)
                      (match first_opt nil 0 (some v) (+ v n))))))"#,
     )
-    .expect("declare batch_pipes");
+    .expect("declare step_pipes");
 
     let mut b_journal = Journal::new();
-    let b0 = f_batch.step_batch(&[Value::Int(5)], &b_journal, &limits);
-    let BatchStepResult::Pipes(pipes0) = b0.result.expect("batch step 0") else {
-        panic!("expected BatchStepResult::Pipes");
+    let b0 = f_pipes.step(&[Value::Int(5)], &b_journal, &limits);
+    let StepResult::Pipe {
+        index: idx0,
+        terminal: term0,
+    } = b0.result.expect("pipe step 0")
+    else {
+        panic!("expected StepResult::Pipe");
     };
-    assert_eq!(pipes0.len(), 1);
-    assert_eq!(pipes0[0].index, 0);
-    let cmd_p0 = pipes0[0].terminal.to_journal_command();
+    assert_eq!(idx0, 0);
+    let cmd_p0 = term0.to_journal_command();
     assert_eq!(cmd_p0.name, "pipe/count");
     b_journal.push(cmd_p0.name, cmd_p0.args, Value::Int(1));
 
-    let b0b = f_batch.step_batch(&[Value::Int(5)], &b_journal, &limits);
-    let BatchStepResult::Pipes(pipes0b) = b0b.result.expect("batch step 0b") else {
-        panic!("expected BatchStepResult::Pipes");
+    let b0b = f_pipes.step(&[Value::Int(5)], &b_journal, &limits);
+    let StepResult::Pipe {
+        index: idx0b,
+        terminal: term0b,
+    } = b0b.result.expect("pipe step 0b")
+    else {
+        panic!("expected StepResult::Pipe");
     };
-    assert_eq!(pipes0b.len(), 1);
-    assert_eq!(pipes0b[0].index, 1);
-    let cmd_p1 = pipes0b[0].terminal.to_journal_command();
+    assert_eq!(idx0b, 1);
+    let cmd_p1 = term0b.to_journal_command();
     assert_eq!(cmd_p1.name, "pipe/count");
     b_journal.push(cmd_p1.name, cmd_p1.args, Value::Int(2));
 
-    let b1 = f_batch.step_batch(&[Value::Int(5)], &b_journal, &limits);
-    let BatchStepResult::Pipes(pipes1) = b1.result.expect("batch step 1") else {
-        panic!("expected BatchStepResult::Pipes for collect");
+    let b1 = f_pipes.step(&[Value::Int(5)], &b_journal, &limits);
+    let StepResult::Pipe {
+        index: idx1,
+        terminal: term1,
+    } = b1.result.expect("pipe step 1")
+    else {
+        panic!("expected StepResult::Pipe for collect");
     };
-    assert_eq!(pipes1.len(), 1);
-    assert_eq!(pipes1[0].index, 2);
-    let cmd_p2 = pipes1[0].terminal.to_journal_command();
+    assert_eq!(idx1, 2);
+    let cmd_p2 = term1.to_journal_command();
     assert_eq!(cmd_p2.name, "pipe/collect");
     b_journal.push(
         cmd_p2.name,
@@ -1710,20 +1640,23 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
         Value::list(vec![Value::Int(30), Value::Int(40)]),
     );
 
-    let b2 = f_batch.step_batch(&[Value::Int(5)], &b_journal, &limits);
-    let BatchStepResult::Pipes(pipes2) = b2.result.expect("batch step 2") else {
-        panic!("expected BatchStepResult::Pipes for first");
+    let b2 = f_pipes.step(&[Value::Int(5)], &b_journal, &limits);
+    let StepResult::Pipe {
+        index: idx2,
+        terminal: term2,
+    } = b2.result.expect("pipe step 2")
+    else {
+        panic!("expected StepResult::Pipe for first");
     };
-    assert_eq!(pipes2.len(), 1);
-    assert_eq!(pipes2[0].index, 3);
-    let cmd_p3 = pipes2[0].terminal.to_journal_command();
+    assert_eq!(idx2, 3);
+    let cmd_p3 = term2.to_journal_command();
     assert_eq!(cmd_p3.name, "pipe/first");
     b_journal.push(cmd_p3.name, cmd_p3.args, Value::some(Value::Int(30)));
 
-    let b3 = f_batch.step_batch(&[Value::Int(5)], &b_journal, &limits);
+    let b3 = f_pipes.step(&[Value::Int(5)], &b_journal, &limits);
     assert_eq!(
-        b3.result.expect("batch done"),
-        BatchStepResult::Done(Value::Int(108))
+        b3.result.expect("pipe done"),
+        StepResult::Done(Value::Int(108))
     );
 
     // Also test IoCache snapshot when a `Value::Pipe` is live in a VM frame across a regular command await!

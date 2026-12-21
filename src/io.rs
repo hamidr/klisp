@@ -1411,36 +1411,6 @@ pub enum StepResult {
     },
 }
 
-/// An IO command paired with its journal step index in a batch frontier.
-#[derive(Clone, Debug, PartialEq)]
-pub struct IndexedCommand {
-    pub index: usize,
-    pub command: Command,
-}
-
-/// A stream terminal paired with its journal step index in a batch frontier.
-#[derive(Clone, Debug, PartialEq)]
-pub struct IndexedPipe {
-    pub index: usize,
-    pub terminal: PipeTerminal,
-}
-
-/// Outcome of a [`crate::CompiledFn::step_batch`] call.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum BatchStepResult {
-    Done(Value),
-    Commands(Vec<IndexedCommand>),
-    Pipes(Vec<IndexedPipe>),
-}
-
-/// Result and fuel consumed by one [`crate::CompiledFn::step_batch`] call.
-#[derive(Debug)]
-pub struct BatchStepOutcome {
-    pub result: Result<BatchStepResult, CallError>,
-    pub fuel_used: u64,
-}
-
 /// Result and fuel consumed by one [`crate::CompiledFn::step`] call.
 #[derive(Debug)]
 pub struct StepOutcome {
@@ -1570,30 +1540,6 @@ pub(crate) fn drive_step_cached(
     let fuel_used = m.used.saturating_sub(start);
     m.release_all();
     StepOutcome { result, fuel_used }
-}
-
-pub(crate) fn drive_step_batch(
-    program: &Program,
-    args: Vec<Value>,
-    ret_optional: bool,
-    has_io: bool,
-    journal: &Journal,
-    limits: &ChainLimits<'_>,
-) -> BatchStepOutcome {
-    let outcome = drive_step(program, args, ret_optional, has_io, journal, limits);
-    let result = outcome.result.map(|r| match r {
-        StepResult::Done(v) => BatchStepResult::Done(v),
-        StepResult::Command { index, command } => {
-            BatchStepResult::Commands(vec![IndexedCommand { index, command }])
-        }
-        StepResult::Pipe { index, terminal } => {
-            BatchStepResult::Pipes(vec![IndexedPipe { index, terminal }])
-        }
-    });
-    BatchStepOutcome {
-        result,
-        fuel_used: outcome.fuel_used,
-    }
 }
 
 fn try_resume_cache(

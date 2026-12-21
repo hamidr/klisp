@@ -136,15 +136,6 @@
 #define KLISP_DEFAULT_MAX_NESTING 100
 
 /**
- * What one `klisp_compiled_fn_step_batch` produced
- * (`klisp::BatchStepResult`, `io` feature): the function's result
- * (`KLISP_STEP_KIND_DONE`) or the frontier of io commands it waits on
- * (`KLISP_STEP_KIND_COMMANDS`). Same ownership and thread rules as
- * `klisp_step_outcome`; free it with `klisp_batch_step_outcome_free`.
- */
-typedef struct klisp_batch_step_outcome klisp_batch_step_outcome;
-
-/**
  * A type-checked function compiled to bytecode by a `klisp_declare*`
  * call or read from a `klisp_module`. Opaque, immutable and
  * reference-counted: the caller owns every handle a call returns and
@@ -900,23 +891,10 @@ typedef int32_t klisp_value_kind;
 #define KLISP_STEP_KIND_COMMAND 2
 
 /**
- * A `klisp_batch_step_outcome` holding the frontier of io commands the
- * function waits on, each with its journal index, name and arguments.
- */
-#define KLISP_STEP_KIND_COMMANDS 3
-
-/**
  * A `klisp_step_outcome` holding a yielded pipe terminal (`pipe` feature):
  * read its journal index and terminal with `klisp_step_outcome_get_pipe_*`.
  */
 #define KLISP_STEP_KIND_PIPE 4
-
-/**
- * A `klisp_batch_step_outcome` holding yielded pipe terminals (`pipe`
- * feature): read count, indices and terminals with
- * `klisp_batch_step_outcome_get_pipe_*`.
- */
-#define KLISP_STEP_KIND_PIPES 5
 
 /**
  * An outcome this header does not name, from a newer klisp. Its value
@@ -3836,29 +3814,6 @@ klisp_status klisp_compiled_fn_step_cached(const klisp_compiled_fn *function,
                                            klisp_error **out_error);
 
 /**
- * `klisp_compiled_fn_step` that stops at the frontier of io commands the
- * journal does not record and returns them as one batch
- * (`CompiledFn::step_batch`): the outcome is `KLISP_STEP_KIND_DONE` or
- * `KLISP_STEP_KIND_COMMANDS`, written to `*out_outcome` as a new handle
- * the caller frees with `klisp_batch_step_outcome_free`. The host runs
- * the commands and pushes their entries in journal index order. Fuel and
- * failures are those of `klisp_compiled_fn_step`.
- *
- * # Safety
- *
- * As for `klisp_compiled_fn_step`.
- */
-klisp_status klisp_compiled_fn_step_batch(const klisp_compiled_fn *function,
-                                          const klisp_value *const *args,
-                                          size_t len,
-                                          const klisp_journal *journal,
-                                          const klisp_limits *limits,
-                                          uint64_t fuel_spent,
-                                          klisp_batch_step_outcome **out_outcome,
-                                          uint64_t *out_fuel_used,
-                                          klisp_error **out_error);
-
-/**
  * Frees a step outcome and the views borrowed from it. Null is a no-op.
  *
  * # Safety
@@ -3884,8 +3839,7 @@ klisp_step_kind klisp_step_outcome_get_kind(const klisp_step_outcome *outcome);
  * caller frees it with `klisp_value_free`. An outcome that is not
  * `KLISP_STEP_KIND_DONE` returns `KLISP_STATUS_INVALID_ARGUMENT`.
  *
- * Like every `klisp_step_outcome_get_*` and
- * `klisp_batch_step_outcome_get_*` accessor: a null argument returns
+ * Like every `klisp_step_outcome_get_*` accessor: a null argument returns
  * `KLISP_STATUS_INVALID_ARGUMENT`, a failure writes `NULL` or 0 to the
  * non-null outputs, and `*out_error` receives a new `klisp_error` on
  * failure and `NULL` on success when `out_error` is not null. The command
@@ -3956,115 +3910,6 @@ klisp_status klisp_step_outcome_get_command_arg(const klisp_step_outcome *outcom
                                                 klisp_error **out_error);
 
 /**
- * Frees a batch step outcome and the views borrowed from it. Null is a
- * no-op.
- *
- * # Safety
- *
- * `outcome` is null or a handle from this library that is not freed again
- * and not used after this call.
- */
-void klisp_batch_step_outcome_free(klisp_batch_step_outcome *outcome);
-
-/**
- * The kind of `outcome`: `KLISP_STEP_KIND_DONE` or
- * `KLISP_STEP_KIND_COMMANDS`, or `KLISP_STEP_KIND_INVALID` when `outcome`
- * is null.
- *
- * # Safety
- *
- * `outcome` is null or a live batch step outcome handle.
- */
-klisp_step_kind klisp_batch_step_outcome_get_kind(const klisp_batch_step_outcome *outcome);
-
-/**
- * Writes a new handle to the function's result to `*out_value`, as
- * `klisp_step_outcome_get_value` does.
- *
- * # Safety
- *
- * `outcome` is null or a live batch step outcome handle. `out_value` and
- * `out_error` are null or valid for one write each.
- */
-klisp_status klisp_batch_step_outcome_get_value(const klisp_batch_step_outcome *outcome,
-                                                klisp_value **out_value,
-                                                klisp_error **out_error);
-
-/**
- * Writes the number of commands in the frontier to `*out_count`; the
- * command accessors take an index below it, in klisp's order.
- *
- * # Safety
- *
- * `outcome` is null or a live batch step outcome handle. `out_count` and
- * `out_error` are null or valid for one write each.
- */
-klisp_status klisp_batch_step_outcome_get_command_count(const klisp_batch_step_outcome *outcome,
-                                                        size_t *out_count,
-                                                        klisp_error **out_error);
-
-/**
- * Writes the journal index of command `index` of the frontier to
- * `*out_index`. An `index` past the end returns
- * `KLISP_STATUS_INVALID_ARGUMENT`.
- *
- * # Safety
- *
- * `outcome` is null or a live batch step outcome handle. `out_index` and
- * `out_error` are null or valid for one write each.
- */
-klisp_status klisp_batch_step_outcome_get_command_index(const klisp_batch_step_outcome *outcome,
-                                                        size_t index,
-                                                        size_t *out_index,
-                                                        klisp_error **out_error);
-
-/**
- * Writes a view of the name of command `index` of the frontier to
- * `*out_text` and its byte length to `*out_len`, borrowed as
- * `klisp_step_outcome_get_command_name` describes.
- *
- * # Safety
- *
- * `outcome` is null or a live batch step outcome handle. Each output is
- * null or valid for one write.
- */
-klisp_status klisp_batch_step_outcome_get_command_name(const klisp_batch_step_outcome *outcome,
-                                                       size_t index,
-                                                       const char **out_text,
-                                                       size_t *out_len,
-                                                       klisp_error **out_error);
-
-/**
- * Writes the number of arguments of command `index` of the frontier to
- * `*out_count`.
- *
- * # Safety
- *
- * `outcome` is null or a live batch step outcome handle. `out_count` and
- * `out_error` are null or valid for one write each.
- */
-klisp_status klisp_batch_step_outcome_get_command_arg_count(const klisp_batch_step_outcome *outcome,
-                                                            size_t index,
-                                                            size_t *out_count,
-                                                            klisp_error **out_error);
-
-/**
- * Writes a new handle to argument `arg` of command `index` of the
- * frontier to `*out_value`; the caller frees it with `klisp_value_free`.
- * Either index past its end returns `KLISP_STATUS_INVALID_ARGUMENT`.
- *
- * # Safety
- *
- * `outcome` is null or a live batch step outcome handle. `out_value` and
- * `out_error` are null or valid for one write each.
- */
-klisp_status klisp_batch_step_outcome_get_command_arg(const klisp_batch_step_outcome *outcome,
-                                                      size_t index,
-                                                      size_t arg,
-                                                      klisp_value **out_value,
-                                                      klisp_error **out_error);
-
-/**
  * Writes the journal index of the pipe terminal a `KLISP_STEP_KIND_PIPE`
  * outcome holds to `*out_index` (`pipe` feature).
  *
@@ -4090,47 +3935,6 @@ klisp_status klisp_step_outcome_get_pipe_index(const klisp_step_outcome *outcome
 klisp_status klisp_step_outcome_get_pipe_terminal(const klisp_step_outcome *outcome,
                                                   klisp_pipe_terminal **out_terminal,
                                                   klisp_error **out_error);
-
-/**
- * Writes the number of pipe terminals in a `KLISP_STEP_KIND_PIPES` batch
- * outcome to `*out_count` (`pipe` feature).
- *
- * # Safety
- *
- * `outcome` is null or a live batch step outcome handle. `out_count` and
- * `out_error` are null or valid for one write each.
- */
-klisp_status klisp_batch_step_outcome_get_pipe_count(const klisp_batch_step_outcome *outcome,
-                                                     size_t *out_count,
-                                                     klisp_error **out_error);
-
-/**
- * Writes the journal index of pipe terminal `index` in a batch outcome to
- * `*out_index` (`pipe` feature).
- *
- * # Safety
- *
- * `outcome` is null or a live batch step outcome handle. `out_index` and
- * `out_error` are null or valid for one write each.
- */
-klisp_status klisp_batch_step_outcome_get_pipe_index(const klisp_batch_step_outcome *outcome,
-                                                     size_t index,
-                                                     size_t *out_index,
-                                                     klisp_error **out_error);
-
-/**
- * Writes a new handle to pipe terminal `index` in a batch outcome to
- * `*out_terminal`; free with `klisp_pipe_terminal_free` (`pipe` feature).
- *
- * # Safety
- *
- * `outcome` is null or a live batch step outcome handle. `out_terminal` and
- * `out_error` are null or valid for one write each.
- */
-klisp_status klisp_batch_step_outcome_get_pipe_terminal(const klisp_batch_step_outcome *outcome,
-                                                        size_t index,
-                                                        klisp_pipe_terminal **out_terminal,
-                                                        klisp_error **out_error);
 
 /**
  * Writes the string's UTF-8 text to `*out_text` and its length in bytes to
