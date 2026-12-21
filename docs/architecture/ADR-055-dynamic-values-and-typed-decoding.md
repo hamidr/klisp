@@ -44,8 +44,8 @@ webhook bodies, config blobs) into `klisp` scripts. Today:
 Add a built-in immutable `dyn` value/type (`Value::Dyn(Arc<DynVal>)`,
 `TypeNode::Dyn`, `BoundaryType::Dyn`, `^dyn`), a zero-dependency iterative
 RFC 8259 JSON codec under `SourceLimits`, a compiler-elaborated pure
-`(decode TypeExpr expr)` form returning a built-in `(result T DecodeError)`
-tagged union (`(Ok T)` | `(Err {:path (list text) :expected text :found text})`),
+`(decode TypeExpr expr)` form returning a built-in polymorphic
+`(result T DecodeError)` (`(ok T)` | `(err {:path (list text) :expected text :found text})`),
 host-registered `opaque_dyn_decoder` hooks on `Dialect` for decoding host
 opaque fields, `#klisp/dyn` EDN / artifact codecs, and `klisp-capi` bindings
 (`KLISP_ABI_VERSION = 16`). All tree traversals (JSON parse/render, drop,
@@ -74,20 +74,27 @@ opaque fields, `#klisp/dyn` EDN / artifact codecs, and `klisp-capi` bindings
    - `dyn` is NOT a `KeyType` or `Ord` type in v1 (avoids arbitrary cross-type
      ordering of dynamic trees).
 
-2. **Type system and built-in `Result` / `DecodeError` (`src/types.rs`, `src/signature.rs`, `src/lower.rs`, `src/typer.rs`):**
-   - Add `dyn` as a built-in type (`TypeId::DYN`, `TypeNode::Dyn`,
+2. **Type system and built-in `(result T E)` / `DecodeError` (`src/types.rs`, `src/signature.rs`, `src/ir.rs`, `src/lower.rs`, `src/typer.rs`):**
+   - Add `dyn` as a built-in type (`TypeId::DYN = 7`, `TypeNode::Dyn`,
      `BoundaryType::Dyn`, `CommandType::Scalar(BoundaryType::Dyn)`, `^dyn` /
      `defsig`, reserved in `TypeAliases`).
-   - Add built-in `(result T E)` type syntax in `^` / `defsig` and internal
-     type construction, represented as a nominal 2-variant `Enum` named
-     `"Result"` with variants `Ok(T)` and `Err(E)` (`Value::Variant { enum_name: "Result", tag: "Ok" | "Err", payload: Some(...) }`).
-     This reuses existing `match` exhaustiveness checking, `BoundaryType::Enum`,
-     and `KLISP_TYPE_KIND_ENUM` / `KLISP_VALUE_KIND_VARIANT` with zero new C
-     result-handle types.
-   - Define `DecodeError` as the closed structural record
-     `{:path (list text) :expected text :found text}` (also exposed as a
-     built-in type alias `DecodeError` so scripts can write
-     `(defsig parse [dyn] -> (result User DecodeError))`).
+   - Add a built-in polymorphic type constructor `TypeNode::Result(TypeId, TypeId)`
+     (8 bytes, preserving `size_of::<TypeNode>() <= 16` at `src/types.rs:513`)
+     with `(result T E)` type syntax, lowercase `(ok expr)` / `(err expr)`
+     constructors, and `PatNode::Ok(sub)` / `PatNode::Err(sub)` match patterns
+     with exhaustiveness checking (mirroring `(option T)` / `(some x)` / `nil`).
+     Using lowercase `ok` / `err` instead of reserving capitalized `Ok` / `Err`
+     avoids colliding with existing user `(defdata Err ...)` and
+     `(defdata Status Ok (Err text))` definitions (`specs/match.spec.klisp:1`,
+     `src/effects_tests.rs:771`, `src/module_tests.rs:508,753`).
+   - At the Rust/C boundary, `TypeNode::Result(T, E)` lowers to
+     `BoundaryType::Enum { name: "Result", variants: { "Ok": Some(T), "Err": Some(E) } }`
+     and runtime values use `Value::Variant { enum_name: "Result", tag: "Ok" | "Err", payload: Some(...) }`,
+     reusing existing `KLISP_TYPE_KIND_ENUM` / `KLISP_VALUE_KIND_VARIANT` with
+     zero new C result-handle types.
+   - Define `DecodeError` as a built-in type alias for the closed structural
+     record `{:path (list text) :expected text :found text}` so scripts can
+     write `(defsig parse [dyn] -> (result User DecodeError))`.
 
 3. **Compiler-elaborated `(decode TypeExpr expr)` (`src/ir.rs`, `src/lower.rs`, `src/typer.rs`, `src/bytecode.rs`, `src/eval.rs`):**
    - Add special form `(decode TypeExpr expr)`:
@@ -114,7 +121,7 @@ opaque fields, `#klisp/dyn` EDN / artifact codecs, and `klisp-capi` bindings
      - Closed record `{:k1 T1 ...}`: accepts `DynVal::Object`. **Ignores extra
        keys** by default. For each required field `k`: if missing and `Ti` is
        `(option _)`, decodes as `Value::Nil`; if missing and non-optional,
-       returns `(Err {:path [..., k] :expected "..." :found "missing"})`;
+       returns `(err {:path [..., k] :expected "..." :found "missing"})`;
        otherwise decodes `obj[k]` with path segment `k`.
      - `(map text V)`: accepts `DynVal::Object`, decoding each value with path
        segment `k`. (Other map key types and `set` are rejected at compile time
@@ -128,7 +135,7 @@ opaque fields, `#klisp/dyn` EDN / artifact codecs, and `klisp-capi` bindings
        dialect has no decoder for `name`, `(decode T expr)` fails at **compile
        time** with a diagnostic.
      - Every allocated decoded value charges the VM memory budget (`Limits`),
-       and decode failures return `(Err {:path [...] :expected ... :found ...})`
+       and decode failures return `(err {:path [...] :expected ... :found ...})`
        without raising a body error.
 
 4. **Host opaque dyn decoders (`src/lib.rs`, `src/artifact.rs`):**
@@ -161,8 +168,14 @@ opaque fields, `#klisp/dyn` EDN / artifact codecs, and `klisp-capi` bindings
 - *Lift `CommandType::Any` into `BoundaryType::Any` instead of a dedicated `dyn` type:*
   Lost because `Value` conflates `Null` with `Option::None` and splits objects
   across `Record` vs. `Map`, making JSON/JSONB interop ambiguous.
+- *Reserve capitalized `Ok` / `Err` as global constructors and reuse monomorphic `PatNode::Variant`:*
+  Lost because `PatNode::Variant` (`src/typer.rs:4092`) requires a monomorphic
+  `EnumDef` and cannot match polymorphic `(result T E)` across different `T`s,
+  and reserving `Ok` / `Err` would break existing user `(defdata Err ...)` and
+  `(defdata Status Ok (Err text))` definitions (`specs/match.spec.klisp:1`,
+  `src/effects_tests.rs:771`, `src/module_tests.rs:508`).
 - *Raise the `fail` effect from `(decode T expr)` instead of returning `Result`:*
-  Lost per user decision: returning `(Ok T) | (Err DecodeError)` keeps
+  Lost per user decision: returning `(ok T)` | `(err DecodeError)` keeps
   `decode` pure and explicit at call sites without polluting effect rows.
 - *Reject extra keys in closed records by default:* Lost because real JSONB
   and API payloads evolve by adding fields; ignoring extra keys preserves
@@ -211,7 +224,7 @@ opaque fields, `#klisp/dyn` EDN / artifact codecs, and `klisp-capi` bindings
 ## Tasks
 
 - [ ] T1 Add `src/dyn_val.rs` (`DynVal`, iterative Drop/PartialEq/`heap_bytes`, iterative RFC 8259 JSON parser/serializer under `SourceLimits`), `Value::Dyn(Arc<DynVal>)`, `ValueFolder::dyn_val`, `#klisp/dyn` EDN/Journal/IoCache codec, and unit + 256 KiB stack-safety tests
-- [ ] T2 Add `dyn` (`TypeId::DYN`, `TypeNode::Dyn`, `BoundaryType::Dyn`, `^dyn`), built-in `(result T E)` (`Enum("Result", {Ok, Err})`) and `DecodeError` type alias across `src/types.rs`, `src/signature.rs`, `src/ir.rs`, `src/lower.rs`, and `src/typer.rs`, with unit tests (after: T1)
+- [ ] T2 Add `dyn` (`TypeId::DYN`, `TypeNode::Dyn`, `BoundaryType::Dyn`, `^dyn`), built-in polymorphic `TypeNode::Result(TypeId, TypeId)` (`(result T E)`, `(ok x)` / `(err e)` constructors and `PatNode::Ok`/`Err` patterns lowering to `BoundaryType::Enum("Result")` / `Value::Variant`), and `DecodeError` type alias across `src/types.rs`, `src/signature.rs`, `src/ir.rs`, `src/lower.rs`, and `src/typer.rs`, with unit tests (after: T1)
 - [ ] T3 Add `(decode TypeExpr expr)` lowering, typechecking, `DecodeSchema` / `Op::Decode`, iterative VM decoder (`src/decode.rs`), `HostDynDecoder` / `Dialect::opaque_dyn_decoder`, and artifact `:decode_schemas` / `:opaque_decoders` serialization + dialect reload checks, with unit + `klisp-spec` tests (after: T2)
 - [ ] T4 Expose `KLISP_TYPE_KIND_DYN`, `KLISP_VALUE_KIND_DYN`, `klisp_type_new_dyn`, `klisp_value_new_dyn_from_json*`, `klisp_value_dyn_to_json`, `klisp_dialect_builder_add_opaque_dyn_decoder`, regenerated `klisp.h`, and `klisp.hpp` wrappers, with Rust FFI and C++ tests (after: T3)
 - [ ] G1 `DynVal`, JSON codec, EDN, and stack safety: `cargo test` passes JSON/EDN round-trips, `SourceLimits` rejections, and 256 KiB deep drop/parse (after: T1)
