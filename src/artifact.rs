@@ -737,13 +737,13 @@ fn write_chunk(out: &mut String, chunk: &Chunk) {
         out.push(' ');
         out.push_str(&pos.col.to_string());
         out.push(' ');
-        write_op(out, op);
+        write_op(out, op, &chunk.pools);
         out.push(']');
     }
     out.push_str("]}");
 }
 
-fn write_op(out: &mut String, op: &Op) {
+fn write_op(out: &mut String, op: &Op, pools: &crate::bytecode::ChunkPools) {
     match op {
         Op::LoadInt(n) => {
             out.push_str("[\"int\" ");
@@ -765,16 +765,16 @@ fn write_op(out: &mut String, op: &Op) {
             write_char(out, *c);
             out.push(']');
         }
-        Op::LoadText(s) => {
+        Op::LoadText(idx) => {
             out.push_str("[\"text\" ");
-            write_str(out, s);
+            write_str(out, &pools.strings[*idx as usize]);
             out.push(']');
         }
         Op::LoadUnit => out.push_str("[\"unit\"]"),
         Op::LoadNil => out.push_str("[\"nil\"]"),
-        Op::LoadConst(v) => {
+        Op::LoadConst(idx) => {
             out.push_str("[\"const\" ");
-            write_const_value(out, v);
+            write_const_value(out, &pools.consts[*idx as usize]);
             out.push(']');
         }
         Op::LoadLocal(s) => {
@@ -802,28 +802,20 @@ fn write_op(out: &mut String, op: &Op) {
             write_str(out, b.name());
             out.push(']');
         }
-        Op::LoadCommand(name) => {
+        Op::LoadCommand(idx) => {
             out.push_str("[\"load_command\" ");
-            write_str(out, name);
+            write_str(out, &pools.strings[*idx as usize]);
             out.push(']');
         }
-        Op::LoadPipeSource(name) => {
+        Op::LoadPipeSource(idx) => {
             out.push_str("[\"load_pipe_source\" ");
-            write_str(out, name);
+            write_str(out, &pools.strings[*idx as usize]);
             out.push(']');
         }
-        Op::MakeClosure {
-            chunk_id,
-            capture_slots,
-            move_captures,
-        }
-        | Op::MakeLazy {
-            chunk_id,
-            capture_slots,
-            move_captures,
-        } => {
-            let is_lazy = matches!(op, Op::MakeLazy { .. });
-            let has_moves = move_captures.iter().any(|&m| m);
+        Op::MakeClosure(idx) | Op::MakeLazy(idx) => {
+            let desc = &pools.closures[*idx as usize];
+            let is_lazy = matches!(op, Op::MakeLazy(_));
+            let has_moves = desc.move_captures.iter().any(|&m| m);
             let tag = match (is_lazy, has_moves) {
                 (false, false) => "[\"closure\" ",
                 (false, true) => "[\"closure_move\" ",
@@ -831,9 +823,9 @@ fn write_op(out: &mut String, op: &Op) {
                 (true, true) => "[\"lazy_move\" ",
             };
             out.push_str(tag);
-            out.push_str(&chunk_id.to_string());
+            out.push_str(&desc.chunk_id.to_string());
             out.push_str(" [");
-            for (i, s) in capture_slots.iter().enumerate() {
+            for (i, s) in desc.capture_slots.iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
@@ -841,7 +833,7 @@ fn write_op(out: &mut String, op: &Op) {
             }
             if has_moves {
                 out.push_str("] [");
-                for (i, &m) in move_captures.iter().enumerate() {
+                for (i, &m) in desc.move_captures.iter().enumerate() {
                     if i > 0 {
                         out.push(' ');
                     }
@@ -870,9 +862,9 @@ fn write_op(out: &mut String, op: &Op) {
             out.push_str(&n.to_string());
             out.push(']');
         }
-        Op::MakeRecord(keys) => {
+        Op::MakeRecord(idx) => {
             out.push_str("[\"record\" [");
-            for (i, k) in keys.iter().enumerate() {
+            for (i, k) in pools.field_lists[*idx as usize].iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
@@ -880,32 +872,28 @@ fn write_op(out: &mut String, op: &Op) {
             }
             out.push_str("]]");
         }
-        Op::MakeVariant {
-            enum_name,
-            tag,
-            ordinal,
-            has_payload,
-        } => {
+        Op::MakeVariant(idx) => {
+            let desc = &pools.variants[*idx as usize];
             out.push_str("[\"variant\" ");
-            write_str(out, enum_name);
+            write_str(out, &desc.enum_name);
             out.push(' ');
-            write_str(out, tag);
+            write_str(out, &desc.tag);
             out.push(' ');
-            out.push_str(if *has_payload { "true" } else { "false" });
-            if *ordinal != 0 {
+            out.push_str(if desc.has_payload { "true" } else { "false" });
+            if desc.ordinal != 0 {
                 out.push(' ');
-                out.push_str(&ordinal.to_string());
+                out.push_str(&desc.ordinal.to_string());
             }
             out.push(']');
         }
-        Op::GetField(field) => {
+        Op::GetField(idx) => {
             out.push_str("[\"get_field\" ");
-            write_str(out, field);
+            write_str(out, &pools.strings[*idx as usize]);
             out.push(']');
         }
-        Op::SetFields(keys) => {
+        Op::SetFields(idx) => {
             out.push_str("[\"set_fields\" [");
-            for (i, k) in keys.iter().enumerate() {
+            for (i, k) in pools.field_lists[*idx as usize].iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
@@ -913,9 +901,9 @@ fn write_op(out: &mut String, op: &Op) {
             }
             out.push_str("]]");
         }
-        Op::UpdateField(field) => {
+        Op::UpdateField(idx) => {
             out.push_str("[\"update_field\" ");
-            write_str(out, field);
+            write_str(out, &pools.strings[*idx as usize]);
             out.push(']');
         }
         Op::JumpIfFalse(t) => {
@@ -932,7 +920,7 @@ fn write_op(out: &mut String, op: &Op) {
             out.push_str("[\"match\" ");
             out.push_str(&fail_target.to_string());
             out.push(' ');
-            write_pat_rule(out, rule);
+            write_pat_rule(out, &pools.pat_rules[*rule as usize]);
             out.push(']');
         }
         Op::NoMatch => out.push_str("[\"no_match\"]"),
@@ -3790,6 +3778,7 @@ fn decode_chunk(node: &Node) -> Result<Chunk, ArtifactError> {
     };
     let mut code = Vec::with_capacity(ins_nodes.len());
     let mut positions = Vec::with_capacity(ins_nodes.len());
+    let mut pools = crate::bytecode::ChunkPools::default();
     for ins in ins_nodes {
         let NodeKind::Vector(parts, _) = &ins.kind else {
             return Err(ArtifactError::InvalidFormat(
@@ -3812,7 +3801,7 @@ fn decode_chunk(node: &Node) -> Result<Chunk, ArtifactError> {
             line: u32::try_from(*line).unwrap_or(0),
             col: u32::try_from(*col).unwrap_or(0),
         });
-        code.push(decode_op(op_node)?);
+        code.push(decode_op(op_node, &mut pools)?);
     }
     let has_effects = find_field(pairs, "has_effects")
         .and_then(|n| match n.kind {
@@ -3825,6 +3814,7 @@ fn decode_chunk(node: &Node) -> Result<Chunk, ArtifactError> {
         locals_count,
         code,
         positions,
+        pools,
         source: None,
         has_effects,
     })
@@ -4268,7 +4258,7 @@ fn schedule_const_record<'a, 'e>(pairs: &'a [[Node<'e>; 2]], walk: &mut DecodeWa
     walk.enter_all(values(pairs));
 }
 
-fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
+fn decode_op(node: &Node, pools: &mut crate::bytecode::ChunkPools) -> Result<Op, ArtifactError> {
     let NodeKind::Vector(items, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
             "op must be vector".to_string(),
@@ -4316,10 +4306,10 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 kind: NodeKind::Str(s),
                 ..
             }],
-        ) => Ok(Op::LoadText(Arc::from(decode_esc(s)?))),
+        ) => Ok(Op::LoadText(pools.add_string(Arc::from(decode_esc(s)?)))),
         ("unit", [_]) => Ok(Op::LoadUnit),
         ("nil", [_]) => Ok(Op::LoadNil),
-        ("const", [_, v]) => Ok(Op::LoadConst(decode_const_value(v)?)),
+        ("const", [_, v]) => Ok(Op::LoadConst(pools.add_const(decode_const_value(v)?))),
         ("load_local", [_, s]) => Ok(Op::LoadLocal(decode_u16(s)?)),
         ("move_local", [_, s]) => Ok(Op::MoveLocal(decode_u16(s)?)),
         ("store_local", [_, s]) => Ok(Op::StoreLocal(decode_u16(s)?)),
@@ -4345,14 +4335,16 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 kind: NodeKind::Str(s),
                 ..
             }],
-        ) => Ok(Op::LoadCommand(Arc::from(decode_esc(s)?))),
+        ) => Ok(Op::LoadCommand(pools.add_string(Arc::from(decode_esc(s)?)))),
         (
             "load_pipe_source",
             [_, Node {
                 kind: NodeKind::Str(s),
                 ..
             }],
-        ) => Ok(Op::LoadPipeSource(Arc::from(decode_esc(s)?))),
+        ) => Ok(Op::LoadPipeSource(
+            pools.add_string(Arc::from(decode_esc(s)?)),
+        )),
         (
             "closure" | "lazy",
             [_, cid, Node {
@@ -4366,18 +4358,15 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 capture_slots.push(decode_u16(s)?);
             }
             let move_captures = vec![false; capture_slots.len()];
+            let idx = pools.add_closure(crate::bytecode::ClosureDesc {
+                chunk_id,
+                capture_slots,
+                move_captures,
+            });
             if *tag == "lazy" {
-                Ok(Op::MakeLazy {
-                    chunk_id,
-                    capture_slots,
-                    move_captures,
-                })
+                Ok(Op::MakeLazy(idx))
             } else {
-                Ok(Op::MakeClosure {
-                    chunk_id,
-                    capture_slots,
-                    move_captures,
-                })
+                Ok(Op::MakeClosure(idx))
             }
         }
         (
@@ -4411,18 +4400,15 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                     }
                 }
             }
+            let idx = pools.add_closure(crate::bytecode::ClosureDesc {
+                chunk_id,
+                capture_slots,
+                move_captures,
+            });
             if *tag == "lazy_move" {
-                Ok(Op::MakeLazy {
-                    chunk_id,
-                    capture_slots,
-                    move_captures,
-                })
+                Ok(Op::MakeLazy(idx))
             } else {
-                Ok(Op::MakeClosure {
-                    chunk_id,
-                    capture_slots,
-                    move_captures,
-                })
+                Ok(Op::MakeClosure(idx))
             }
         }
         ("list", [_, n]) => Ok(Op::MakeList(decode_u16(n)?)),
@@ -4445,7 +4431,7 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 };
                 keys.push(Arc::from(decode_esc(s)?));
             }
-            Ok(Op::MakeRecord(keys))
+            Ok(Op::MakeRecord(pools.add_field_list(keys)))
         }
         (
             "variant",
@@ -4467,12 +4453,13 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                     "variant op requires non-empty enum name and tag".to_string(),
                 ));
             }
-            Ok(Op::MakeVariant {
+            let idx = pools.add_variant(crate::bytecode::VariantDesc {
                 enum_name: Arc::from(enum_name),
                 tag: Arc::from(tag),
                 ordinal: 0,
                 has_payload: *has_payload,
-            })
+            });
+            Ok(Op::MakeVariant(idx))
         }
         (
             "variant",
@@ -4500,12 +4487,13 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
             let ordinal = u32::try_from(*raw_ord).map_err(|_| {
                 ArtifactError::InvalidFormat("variant ordinal out of range".to_string())
             })?;
-            Ok(Op::MakeVariant {
+            let idx = pools.add_variant(crate::bytecode::VariantDesc {
                 enum_name: Arc::from(enum_name),
                 tag: Arc::from(tag),
                 ordinal,
                 has_payload: *has_payload,
-            })
+            });
+            Ok(Op::MakeVariant(idx))
         }
         (
             "get_field",
@@ -4513,7 +4501,7 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 kind: NodeKind::Str(s),
                 ..
             }],
-        ) => Ok(Op::GetField(Arc::from(decode_esc(s)?))),
+        ) => Ok(Op::GetField(pools.add_string(Arc::from(decode_esc(s)?)))),
         (
             "set_fields",
             [_, Node {
@@ -4535,7 +4523,7 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 };
                 keys.push(Arc::from(decode_esc(s)?));
             }
-            Ok(Op::SetFields(keys))
+            Ok(Op::SetFields(pools.add_field_list(keys)))
         }
         (
             "update_field",
@@ -4543,12 +4531,12 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 kind: NodeKind::Str(s),
                 ..
             }],
-        ) => Ok(Op::UpdateField(Arc::from(decode_esc(s)?))),
+        ) => Ok(Op::UpdateField(pools.add_string(Arc::from(decode_esc(s)?)))),
         ("jfalse", [_, t]) => Ok(Op::JumpIfFalse(decode_u32(t)?)),
         ("jump", [_, t]) => Ok(Op::Jump(decode_u32(t)?)),
         ("match", [_, t, r]) => Ok(Op::TryMatch {
             fail_target: decode_u32(t)?,
-            rule: decode_pat_rule(r)?,
+            rule: pools.add_pat_rule(decode_pat_rule(r)?),
         }),
         ("no_match", [_]) => Ok(Op::NoMatch),
         ("fail", [_]) => Ok(Op::Fail),
@@ -4936,35 +4924,52 @@ fn verify_chunks(
                         "dyn schema index out of bounds".to_string(),
                     ));
                 }
-                Op::MakeClosure {
-                    chunk_id,
-                    capture_slots,
-                    move_captures,
+                Op::LoadText(idx)
+                | Op::LoadCommand(idx)
+                | Op::LoadPipeSource(idx)
+                | Op::GetField(idx)
+                | Op::UpdateField(idx)
+                    if (*idx as usize) >= chunk.pools.strings.len() =>
+                {
+                    return Err(ArtifactError::InvalidFormat(
+                        "string pool index out of bounds".to_string(),
+                    ));
                 }
-                | Op::MakeLazy {
-                    chunk_id,
-                    capture_slots,
-                    move_captures,
-                } => {
-                    if *chunk_id >= num_chunks {
+                Op::LoadConst(idx) if (*idx as usize) >= chunk.pools.consts.len() => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "const pool index out of bounds".to_string(),
+                    ));
+                }
+                Op::MakeRecord(idx) if (*idx as usize) >= chunk.pools.field_lists.len() => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "field list index out of bounds".to_string(),
+                    ));
+                }
+                Op::MakeClosure(idx) | Op::MakeLazy(idx) => {
+                    let Some(desc) = chunk.pools.closures.get(*idx as usize) else {
+                        return Err(ArtifactError::InvalidFormat(
+                            "closure descriptor index out of bounds".to_string(),
+                        ));
+                    };
+                    if desc.chunk_id >= num_chunks {
                         return Err(ArtifactError::InvalidFormat(
                             "closure chunk id out of bounds".to_string(),
                         ));
                     }
-                    if matches!(op, Op::MakeLazy { .. }) {
-                        let target = &chunks[*chunk_id as usize];
+                    if matches!(op, Op::MakeLazy(_)) {
+                        let target = &chunks[desc.chunk_id as usize];
                         if target.params_count != 0 || target.has_effects {
                             return Err(ArtifactError::InvalidFormat(
                                 "lazy thunk chunk must be zero-arg and pure".to_string(),
                             ));
                         }
                     }
-                    if capture_slots.len() != move_captures.len() {
+                    if desc.capture_slots.len() != desc.move_captures.len() {
                         return Err(ArtifactError::InvalidFormat(
                             "closure capture move vector length mismatch".to_string(),
                         ));
                     }
-                    if capture_slots.iter().any(|s| *s >= chunk.locals_count) {
+                    if desc.capture_slots.iter().any(|s| *s >= chunk.locals_count) {
                         return Err(ArtifactError::InvalidFormat(
                             "closure capture slot out of bounds".to_string(),
                         ));
@@ -4985,19 +4990,36 @@ fn verify_chunks(
                             "match target out of bounds".to_string(),
                         ));
                     }
-                    verify_pat_rule(rule, chunk.locals_count)?;
+                    let Some(pat_rule) = chunk.pools.pat_rules.get(*rule as usize) else {
+                        return Err(ArtifactError::InvalidFormat(
+                            "pattern rule index out of bounds".to_string(),
+                        ));
+                    };
+                    verify_pat_rule(pat_rule, chunk.locals_count)?;
                 }
-                Op::MakeVariant { enum_name, tag, .. }
-                    if enum_name.is_empty() || tag.is_empty() =>
-                {
-                    return Err(ArtifactError::InvalidFormat(
-                        "variant op requires non-empty enum name and tag".to_string(),
-                    ));
+                Op::MakeVariant(idx) => {
+                    let Some(desc) = chunk.pools.variants.get(*idx as usize) else {
+                        return Err(ArtifactError::InvalidFormat(
+                            "variant descriptor index out of bounds".to_string(),
+                        ));
+                    };
+                    if desc.enum_name.is_empty() || desc.tag.is_empty() {
+                        return Err(ArtifactError::InvalidFormat(
+                            "variant op requires non-empty enum name and tag".to_string(),
+                        ));
+                    }
                 }
-                Op::SetFields(keys) if keys.is_empty() => {
-                    return Err(ArtifactError::InvalidFormat(
-                        "set_fields op requires at least one key".to_string(),
-                    ));
+                Op::SetFields(idx) => {
+                    let Some(keys) = chunk.pools.field_lists.get(*idx as usize) else {
+                        return Err(ArtifactError::InvalidFormat(
+                            "field list index out of bounds".to_string(),
+                        ));
+                    };
+                    if keys.is_empty() {
+                        return Err(ArtifactError::InvalidFormat(
+                            "set_fields op requires at least one key".to_string(),
+                        ));
+                    }
                 }
                 Op::CallHostPure(idx, argc) | Op::TailCallHostPure(idx, argc) => {
                     let Some(sig) = host_pure_fns.get(usize::from(*idx)) else {
@@ -5040,8 +5062,8 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
             | Op::MoveLocal(_)
             | Op::LoadGlobal(_)
             | Op::LoadBuiltin(_)
-            | Op::MakeClosure { .. }
-            | Op::MakeLazy { .. } => {
+            | Op::MakeClosure(_)
+            | Op::MakeLazy(_) => {
                 height += 1;
             }
             Op::LoadCommand(_) => {
@@ -5082,8 +5104,8 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                 }
                 height = height - count + 1;
             }
-            Op::MakeRecord(keys) => {
-                let count = keys.len();
+            Op::MakeRecord(idx) => {
+                let count = chunk.pools.field_lists[*idx as usize].len();
                 if height < count {
                     return Err(ArtifactError::InvalidFormat(
                         "bytecode stack underflow".to_string(),
@@ -5091,8 +5113,8 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                 }
                 height = height - count + 1;
             }
-            Op::MakeVariant { has_payload, .. } => {
-                if *has_payload {
+            Op::MakeVariant(idx) => {
+                if chunk.pools.variants[*idx as usize].has_payload {
                     if height < 1 {
                         return Err(ArtifactError::InvalidFormat(
                             "bytecode stack underflow".to_string(),
@@ -5109,8 +5131,8 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                     ));
                 }
             }
-            Op::SetFields(keys) => {
-                let need = keys.len() + 1;
+            Op::SetFields(idx) => {
+                let need = chunk.pools.field_lists[*idx as usize].len() + 1;
                 if height < need {
                     return Err(ArtifactError::InvalidFormat(
                         "bytecode stack underflow".to_string(),
@@ -6497,13 +6519,21 @@ impl<'a, 'e> EdnDialect<'a, 'e> for CachedSnapshotDecoder<'_, '_> {
 #[cfg(test)]
 mod record_artifact_tests {
     use super::*;
+    use crate::bytecode::{ChunkPools, VariantDesc};
 
-    fn chunk_with(params_count: u16, locals_count: u16, code: Vec<Op>) -> Chunk {
+    fn chunk_with_pools(
+        params_count: u16,
+        locals_count: u16,
+        build: impl FnOnce(&mut ChunkPools) -> Vec<Op>,
+    ) -> Chunk {
+        let mut pools = ChunkPools::default();
+        let code = build(&mut pools);
         Chunk {
             params_count,
             locals_count,
             positions: vec![Pos::default(); code.len()],
             code,
+            pools,
             source: None,
             has_effects: false,
         }
@@ -6512,41 +6542,40 @@ mod record_artifact_tests {
     #[test]
     fn given_chunk_with_record_ops_and_pat_rule_when_round_tripped_through_artifact_text_then_chunks_match(
     ) {
-        let chunk = chunk_with(
-            0,
-            1,
+        let chunk = chunk_with_pools(0, 1, |p| {
+            let ada = p.add_string(Arc::from("ada"));
+            let fields = p.add_field_list(vec![Arc::from("name"), Arc::from("age")]);
+            let set_age = p.add_field_list(vec![Arc::from("age")]);
+            let upd_age = p.add_string(Arc::from("age"));
+            let rule = p.add_pat_rule(PatRule {
+                nodes: vec![
+                    PatRuleNode::Var(0),
+                    PatRuleNode::Text(Arc::from("ada")),
+                    PatRuleNode::Record(vec![(Arc::from("age"), 0), (Arc::from("name"), 1)]),
+                ],
+                root: 2,
+            });
             vec![
-                Op::LoadText(Arc::from("ada")),
+                Op::LoadText(ada),
                 Op::LoadInt(30),
-                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
+                Op::MakeRecord(fields),
                 Op::LoadInt(31),
-                Op::SetFields(vec![Arc::from("age")]),
+                Op::SetFields(set_age),
                 Op::LoadGlobal(1),
-                Op::UpdateField(Arc::from("age")),
+                Op::UpdateField(upd_age),
                 Op::TryMatch {
-                    rule: PatRule {
-                        nodes: vec![
-                            PatRuleNode::Var(0),
-                            PatRuleNode::Text(Arc::from("ada")),
-                            PatRuleNode::Record(vec![
-                                (Arc::from("age"), 0),
-                                (Arc::from("name"), 1),
-                            ]),
-                        ],
-                        root: 2,
-                    },
+                    rule,
                     fail_target: 10,
                 },
                 Op::LoadLocal(0),
                 Op::Return,
                 Op::NoMatch,
-            ],
-        );
-        let helper = chunk_with(
-            1,
-            1,
-            vec![Op::LoadLocal(0), Op::GetField(Arc::from("age")), Op::Return],
-        );
+            ]
+        });
+        let helper = chunk_with_pools(1, 1, |p| {
+            let age = p.add_string(Arc::from("age"));
+            vec![Op::LoadLocal(0), Op::GetField(age), Op::Return]
+        });
         let program = Program::from_bytecode(
             Arc::from("rec_test"),
             Arc::new(ChunkSet::new(vec![chunk.clone(), helper.clone()])),
@@ -6574,112 +6603,108 @@ mod record_artifact_tests {
 
     #[test]
     fn given_chunk_with_underflowing_record_ops_when_verified_then_rejected() {
-        let bad_make = chunk_with(
-            0,
-            0,
-            vec![
-                Op::LoadInt(1),
-                Op::MakeRecord(vec![Arc::from("a"), Arc::from("b")]),
-                Op::Return,
-            ],
-        );
+        let bad_make = chunk_with_pools(0, 0, |p| {
+            let fields = p.add_field_list(vec![Arc::from("a"), Arc::from("b")]);
+            vec![Op::LoadInt(1), Op::MakeRecord(fields), Op::Return]
+        });
         assert!(verify_chunk_stack(&bad_make).is_err());
 
-        let bad_get = chunk_with(0, 0, vec![Op::GetField(Arc::from("a")), Op::Return]);
+        let bad_get = chunk_with_pools(0, 0, |p| {
+            let a = p.add_string(Arc::from("a"));
+            vec![Op::GetField(a), Op::Return]
+        });
         assert!(verify_chunk_stack(&bad_get).is_err());
 
-        let bad_set = chunk_with(
-            0,
-            0,
-            vec![
-                Op::LoadInt(1),
-                Op::SetFields(vec![Arc::from("a")]),
-                Op::Return,
-            ],
-        );
+        let bad_set = chunk_with_pools(0, 0, |p| {
+            let fields = p.add_field_list(vec![Arc::from("a")]);
+            vec![Op::LoadInt(1), Op::SetFields(fields), Op::Return]
+        });
         assert!(verify_chunk_stack(&bad_set).is_err());
 
-        let bad_update = chunk_with(
-            0,
-            0,
-            vec![Op::LoadInt(1), Op::UpdateField(Arc::from("a")), Op::Return],
-        );
+        let bad_update = chunk_with_pools(0, 0, |p| {
+            let a = p.add_string(Arc::from("a"));
+            vec![Op::LoadInt(1), Op::UpdateField(a), Op::Return]
+        });
         assert!(verify_chunk_stack(&bad_update).is_err());
     }
 
     #[test]
     fn given_chunk_with_out_of_bounds_record_pat_slot_when_verified_then_rejected() {
-        let bad_pat = chunk_with(
-            0,
-            1,
+        let bad_pat = chunk_with_pools(0, 1, |p| {
+            let fields = p.add_field_list(vec![Arc::from("a")]);
+            let rule = p.add_pat_rule(PatRule {
+                nodes: vec![
+                    PatRuleNode::Var(1),
+                    PatRuleNode::Record(vec![(Arc::from("a"), 0)]),
+                ],
+                root: 1,
+            });
             vec![
                 Op::LoadInt(1),
-                Op::MakeRecord(vec![Arc::from("a")]),
+                Op::MakeRecord(fields),
                 Op::TryMatch {
-                    rule: PatRule {
-                        nodes: vec![
-                            PatRuleNode::Var(1),
-                            PatRuleNode::Record(vec![(Arc::from("a"), 0)]),
-                        ],
-                        root: 1,
-                    },
+                    rule,
                     fail_target: 3,
                 },
                 Op::NoMatch,
-            ],
-        );
+            ]
+        });
         assert!(verify_chunks(&[bad_pat], 0, &[], 0).is_err());
     }
 
     #[test]
     fn given_chunk_with_variant_ops_and_pat_rules_when_round_tripped_through_artifact_text_then_chunks_match(
     ) {
-        let chunk = chunk_with(
-            0,
-            2,
-            vec![
-                Op::MakeVariant {
-                    enum_name: Arc::from("Event"),
-                    tag: Arc::from("Pending"),
-                    ordinal: 0,
-                    has_payload: false,
-                },
-                Op::TryMatch {
-                    rule: PatRule::leaf(PatRuleNode::Variant {
+        let chunk = chunk_with_pools(0, 2, |p| {
+            let v_pending = p.add_variant(VariantDesc {
+                enum_name: Arc::from("Event"),
+                tag: Arc::from("Pending"),
+                ordinal: 0,
+                has_payload: false,
+            });
+            let r_pending = p.add_pat_rule(PatRule::leaf(PatRuleNode::Variant {
+                enum_name: Arc::from("Event"),
+                tag: Arc::from("Pending"),
+                payload: None,
+            }));
+            let email = p.add_string(Arc::from("ada@example.test"));
+            let email_field = p.add_field_list(vec![Arc::from("email")]);
+            let v_signup = p.add_variant(VariantDesc {
+                enum_name: Arc::from("Event"),
+                tag: Arc::from("Signup"),
+                ordinal: 1,
+                has_payload: true,
+            });
+            let r_signup = p.add_pat_rule(PatRule {
+                nodes: vec![
+                    PatRuleNode::Var(1),
+                    PatRuleNode::Record(vec![(Arc::from("email"), 0)]),
+                    PatRuleNode::Variant {
                         enum_name: Arc::from("Event"),
-                        tag: Arc::from("Pending"),
-                        payload: None,
-                    }),
+                        tag: Arc::from("Signup"),
+                        payload: Some(1),
+                    },
+                ],
+                root: 2,
+            });
+            vec![
+                Op::MakeVariant(v_pending),
+                Op::TryMatch {
+                    rule: r_pending,
                     fail_target: 8,
                 },
-                Op::LoadText(Arc::from("ada@example.test")),
-                Op::MakeRecord(vec![Arc::from("email")]),
-                Op::MakeVariant {
-                    enum_name: Arc::from("Event"),
-                    tag: Arc::from("Signup"),
-                    ordinal: 1,
-                    has_payload: true,
-                },
+                Op::LoadText(email),
+                Op::MakeRecord(email_field),
+                Op::MakeVariant(v_signup),
                 Op::TryMatch {
-                    rule: PatRule {
-                        nodes: vec![
-                            PatRuleNode::Var(1),
-                            PatRuleNode::Record(vec![(Arc::from("email"), 0)]),
-                            PatRuleNode::Variant {
-                                enum_name: Arc::from("Event"),
-                                tag: Arc::from("Signup"),
-                                payload: Some(1),
-                            },
-                        ],
-                        root: 2,
-                    },
+                    rule: r_signup,
                     fail_target: 8,
                 },
                 Op::LoadLocal(1),
                 Op::Return,
                 Op::NoMatch,
-            ],
-        );
+            ]
+        });
         let program = Program::from_bytecode(
             Arc::from("variant_test"),
             Arc::new(ChunkSet::new(vec![chunk.clone()])),
@@ -6707,102 +6732,90 @@ mod record_artifact_tests {
 
     #[test]
     fn given_chunk_with_variant_stack_and_slot_errors_when_verified_then_rejected() {
-        let valid_unit = chunk_with(
-            0,
-            0,
-            vec![
-                Op::MakeVariant {
-                    enum_name: Arc::from("Event"),
-                    tag: Arc::from("Pending"),
-                    ordinal: 0,
-                    has_payload: false,
-                },
-                Op::Return,
-            ],
-        );
+        let valid_unit = chunk_with_pools(0, 0, |p| {
+            let v = p.add_variant(VariantDesc {
+                enum_name: Arc::from("Event"),
+                tag: Arc::from("Pending"),
+                ordinal: 0,
+                has_payload: false,
+            });
+            vec![Op::MakeVariant(v), Op::Return]
+        });
         assert!(verify_chunk_stack(&valid_unit).is_ok());
 
-        let underflow_payload = chunk_with(
-            0,
-            0,
-            vec![
-                Op::MakeVariant {
-                    enum_name: Arc::from("Event"),
-                    tag: Arc::from("Signup"),
-                    ordinal: 1,
-                    has_payload: true,
-                },
-                Op::Return,
-            ],
-        );
+        let underflow_payload = chunk_with_pools(0, 0, |p| {
+            let v = p.add_variant(VariantDesc {
+                enum_name: Arc::from("Event"),
+                tag: Arc::from("Signup"),
+                ordinal: 1,
+                has_payload: true,
+            });
+            vec![Op::MakeVariant(v), Op::Return]
+        });
         assert!(verify_chunk_stack(&underflow_payload).is_err());
 
-        let empty_names_op = chunk_with(
-            0,
-            0,
-            vec![
-                Op::MakeVariant {
-                    enum_name: Arc::from(""),
-                    tag: Arc::from("Pending"),
-                    ordinal: 0,
-                    has_payload: false,
-                },
-                Op::Return,
-            ],
-        );
+        let empty_names_op = chunk_with_pools(0, 0, |p| {
+            let v = p.add_variant(VariantDesc {
+                enum_name: Arc::from(""),
+                tag: Arc::from("Pending"),
+                ordinal: 0,
+                has_payload: false,
+            });
+            vec![Op::MakeVariant(v), Op::Return]
+        });
         assert!(verify_chunks(&[empty_names_op], 0, &[], 0).is_err());
 
-        let bad_pat_slot = chunk_with(
-            0,
-            1,
+        let bad_pat_slot = chunk_with_pools(0, 1, |p| {
+            let v = p.add_variant(VariantDesc {
+                enum_name: Arc::from("Event"),
+                tag: Arc::from("Id"),
+                ordinal: 1,
+                has_payload: true,
+            });
+            let rule = p.add_pat_rule(PatRule {
+                nodes: vec![
+                    PatRuleNode::Var(1),
+                    PatRuleNode::Variant {
+                        enum_name: Arc::from("Event"),
+                        tag: Arc::from("Id"),
+                        payload: Some(0),
+                    },
+                ],
+                root: 1,
+            });
             vec![
                 Op::LoadInt(1),
-                Op::MakeVariant {
-                    enum_name: Arc::from("Event"),
-                    tag: Arc::from("Id"),
-                    ordinal: 1,
-                    has_payload: true,
-                },
+                Op::MakeVariant(v),
                 Op::TryMatch {
-                    rule: PatRule {
-                        nodes: vec![
-                            PatRuleNode::Var(1),
-                            PatRuleNode::Variant {
-                                enum_name: Arc::from("Event"),
-                                tag: Arc::from("Id"),
-                                payload: Some(0),
-                            },
-                        ],
-                        root: 1,
-                    },
+                    rule,
                     fail_target: 3,
                 },
                 Op::NoMatch,
-            ],
-        );
+            ]
+        });
         assert!(verify_chunks(&[bad_pat_slot], 0, &[], 0).is_err());
 
-        let empty_names_pat = chunk_with(
-            0,
-            1,
+        let empty_names_pat = chunk_with_pools(0, 1, |p| {
+            let v = p.add_variant(VariantDesc {
+                enum_name: Arc::from("Event"),
+                tag: Arc::from("Pending"),
+                ordinal: 0,
+                has_payload: false,
+            });
+            let rule = p.add_pat_rule(PatRule::leaf(PatRuleNode::Variant {
+                enum_name: Arc::from("Event"),
+                tag: Arc::from(""),
+                payload: None,
+            }));
             vec![
-                Op::MakeVariant {
-                    enum_name: Arc::from("Event"),
-                    tag: Arc::from("Pending"),
-                    ordinal: 0,
-                    has_payload: false,
-                },
+                Op::MakeVariant(v),
                 Op::TryMatch {
-                    rule: PatRule::leaf(PatRuleNode::Variant {
-                        enum_name: Arc::from("Event"),
-                        tag: Arc::from(""),
-                        payload: None,
-                    }),
+                    rule,
                     fail_target: 2,
                 },
                 Op::NoMatch,
-            ],
-        );
+            ]
+        });
         assert!(verify_chunks(&[empty_names_pat], 0, &[], 0).is_err());
     }
 
@@ -6876,7 +6889,10 @@ mod record_artifact_tests {
                 Value::text("ada@example.test"),
             )]))),
         );
-        let chunk = chunk_with(1, 1, vec![Op::LoadConst(const_val.clone()), Op::Return]);
+        let chunk = chunk_with_pools(1, 1, |p| {
+            let c = p.add_const(const_val.clone());
+            vec![Op::LoadConst(c), Op::Return]
+        });
         let program = Program::from_bytecode(
             Arc::from("emit_event"),
             Arc::new(ChunkSet::new(vec![chunk])),
@@ -6915,8 +6931,9 @@ mod record_artifact_tests {
         assert_eq!(decoded.signature, func.signature);
         assert_eq!(
             decoded.program.chunks[0].code,
-            vec![Op::LoadConst(const_val), Op::Return]
+            vec![Op::LoadConst(0), Op::Return]
         );
+        assert_eq!(decoded.program.chunks[0].pools.consts, vec![const_val]);
 
         let empty_enum = text.replace(
             r#"["enum" "Event" [["Pending" nil] ["Signup" ["record" [["email" "text"]]]]]]"#,

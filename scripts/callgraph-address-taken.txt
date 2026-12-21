@@ -3,14 +3,18 @@ address	<&alloc::boxed::Box<klisp::signature::Signature> as core::fmt::Display>:
 address	<&alloc::collections::btree::map::BTreeMap<alloc::string::String, klisp::signature::BoundaryType> as core::fmt::Debug>::fmt
 address	<&alloc::sync::Arc<klisp::contract::SignatureContract> as core::fmt::Debug>::fmt
 address	<&alloc::sync::Arc<klisp::dyn_val::DynVal> as core::fmt::Display>::fmt
+address	<&alloc::vec::Vec<klisp::bytecode::PatRule> as core::fmt::Debug>::fmt
 address	<&alloc::vec::Vec<klisp::signature::BoundaryType> as core::fmt::Debug>::fmt
 address	<&klisp::OpaqueTypeSpec as core::fmt::Debug>::fmt
 address	<&klisp::artifact::ArtifactError as core::fmt::Display>::fmt
 address	<&klisp::ast::Pos as core::fmt::Debug>::fmt
 address	<&klisp::builtins::Builtin as core::fmt::Debug>::fmt
 address	<&klisp::bytecode::Chunk as core::fmt::Debug>::fmt
+address	<&klisp::bytecode::ClosureDesc as core::fmt::Debug>::fmt
 address	<&klisp::bytecode::Op as core::fmt::Debug>::fmt
+address	<&klisp::bytecode::PatRule as core::fmt::Debug>::fmt
 address	<&klisp::bytecode::PatRuleNode as core::fmt::Debug>::fmt
+address	<&klisp::bytecode::VariantDesc as core::fmt::Debug>::fmt
 address	<&klisp::contract::ArityConstraint as core::fmt::Debug>::fmt
 address	<&klisp::contract::EffectPolicy as core::fmt::Debug>::fmt
 address	<&klisp::contract::ParamConstraint as core::fmt::Debug>::fmt
@@ -85,7 +89,7 @@ address	<<klisp::artifact::CachedSnapshotDecoder>::decode_pipe_table::{closure#0
 address	<<klisp::artifact::CachedSnapshotDecoder>::decode_pipe_tree::{closure#0} as core::ops::function::FnOnce<(&clojure_reader::parse::Node,)>>::call_once::{shim:vtable#0}
 address	<<klisp_capi::limits::klisp_limits>::apply<(), klisp_capi::call::klisp_compiled_fn_call_batch_all::{closure#0}::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
 address	<<klisp_capi::limits::klisp_limits>::apply<core::result::Result<(), (usize, klisp::CallError)>, klisp_capi::call::klisp_compiled_fn_call_batch::{closure#0}::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
-address	<<klisp_capi::limits::klisp_limits>::apply<klisp::CallOutcome, klisp_capi::call::klisp_compiled_fn_call::{closure#0}::{closure#0}::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+address	<<klisp_capi::limits::klisp_limits>::apply<klisp::CallOutcome, klisp_capi::call::klisp_compiled_fn_call::{closure#0}::{closure#0}::{closure#0}::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
 address	<<klisp_capi::limits::klisp_limits>::apply<klisp::CallOutcome, klisp_capi::pipe_exec::klisp_compiled_fn_apply_func::{closure#0}::{closure#0}::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
 address	<<klisp_capi::limits::klisp_limits>::apply<klisp::io::StepOutcome, <klisp_capi::limits::klisp_limits>::apply_chain<klisp::io::StepOutcome, klisp_capi::pipe_exec::klisp_compiled_fn_step_func::{closure#0}::{closure#0}::{closure#0}>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
 address	<<klisp_capi::limits::klisp_limits>::apply<klisp::io::StepOutcome, <klisp_capi::limits::klisp_limits>::apply_chain<klisp::io::StepOutcome, klisp_capi::step::klisp_compiled_fn_step::{closure#0}::{closure#0}>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
@@ -106,9 +110,12 @@ address	<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::val
 address	<alloc::sync::Arc<klisp::bytecode::ChunkSet> as core::fmt::Debug>::fmt
 address	<alloc::vec::Vec<klisp::ast::Pos> as core::fmt::Debug>::fmt
 address	<alloc::vec::Vec<klisp::bytecode::Chunk> as core::fmt::Debug>::fmt
+address	<alloc::vec::Vec<klisp::bytecode::ClosureDesc> as core::fmt::Debug>::fmt
 address	<alloc::vec::Vec<klisp::bytecode::Op> as core::fmt::Debug>::fmt
 address	<alloc::vec::Vec<klisp::bytecode::PatRuleNode> as core::fmt::Debug>::fmt
+address	<alloc::vec::Vec<klisp::bytecode::VariantDesc> as core::fmt::Debug>::fmt
 address	<alloc::vec::Vec<klisp::io::CommandType> as core::fmt::Debug>::fmt
+address	<alloc::vec::Vec<klisp::value::Value> as core::fmt::Debug>::fmt
 address	<core::option::Option<alloc::sync::Arc<klisp::contract::SignatureContract>> as core::fmt::Debug>::fmt
 address	<core::option::Option<klisp::contract::ArityConstraint> as core::fmt::Debug>::fmt
 address	<core::option::Option<klisp::contract::ParamConstraint> as core::fmt::Debug>::fmt
@@ -173,7 +180,7 @@ address	<klisp::budget::Unlimited as klisp::budget::Budget>::charge
 address	<klisp::budget::Unlimited as klisp::budget::Budget>::is_unlimited
 address	<klisp::budget::Unlimited as klisp::budget::Budget>::release
 address	<klisp::builtins::Builtin as core::fmt::Debug>::fmt
-address	<klisp::bytecode::PatRule as core::fmt::Debug>::fmt
+address	<klisp::bytecode::ChunkPools as core::fmt::Debug>::fmt
 address	<klisp::contract::FailPolicy as core::fmt::Debug>::fmt
 address	<klisp::contract::IoPolicy as core::fmt::Debug>::fmt
 address	<klisp::decode::DYN_SCHEMA_DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::decode::DynSchemaOrphans>>>,)>>::call_once
@@ -207,7 +214,7 @@ address	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::is_unlimited
 address	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::release
 address	<klisp_capi::limits::klisp_limits>::apply::<(), klisp_capi::call::klisp_compiled_fn_call_batch_all::{closure#0}::{closure#0}>::{closure#0}
 address	<klisp_capi::limits::klisp_limits>::apply::<core::result::Result<(), (usize, klisp::CallError)>, klisp_capi::call::klisp_compiled_fn_call_batch::{closure#0}::{closure#0}>::{closure#0}
-address	<klisp_capi::limits::klisp_limits>::apply::<klisp::CallOutcome, klisp_capi::call::klisp_compiled_fn_call::{closure#0}::{closure#0}::{closure#0}>::{closure#0}
+address	<klisp_capi::limits::klisp_limits>::apply::<klisp::CallOutcome, klisp_capi::call::klisp_compiled_fn_call::{closure#0}::{closure#0}::{closure#0}::{closure#0}>::{closure#0}
 address	<klisp_capi::limits::klisp_limits>::apply::<klisp::CallOutcome, klisp_capi::pipe_exec::klisp_compiled_fn_apply_func::{closure#0}::{closure#0}::{closure#0}>::{closure#0}
 address	<klisp_capi::limits::klisp_limits>::apply::<klisp::io::StepOutcome, <klisp_capi::limits::klisp_limits>::apply_chain<klisp::io::StepOutcome, klisp_capi::pipe_exec::klisp_compiled_fn_step_func::{closure#0}::{closure#0}::{closure#0}>::{closure#0}>::{closure#0}
 address	<klisp_capi::limits::klisp_limits>::apply::<klisp::io::StepOutcome, <klisp_capi::limits::klisp_limits>::apply_chain<klisp::io::StepOutcome, klisp_capi::step::klisp_compiled_fn_step::{closure#0}::{closure#0}>::{closure#0}>::{closure#0}
@@ -231,14 +238,17 @@ address	core::ptr::drop_glue::<alloc::sync::Arc<alloc::vec::Vec<klisp::io::Speci
 address	core::ptr::drop_glue::<alloc::sync::Arc<klisp::bytecode::ChunkSet>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::ast::Pos>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::bytecode::Chunk>>
+address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::bytecode::ClosureDesc>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::bytecode::Op>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::bytecode::PatRuleNode>>
+address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::bytecode::VariantDesc>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::io::CommandType>>
+address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::value::Value>>
 address	core::ptr::drop_glue::<core::option::Option<alloc::sync::Arc<klisp::contract::SignatureContract>>>
 address	core::ptr::drop_glue::<core::option::Option<klisp::contract::ParamConstraint>>
 address	core::ptr::drop_glue::<core::option::Option<klisp::contract::ReturnConstraint>>
 address	core::ptr::drop_glue::<klisp::artifact::ArtifactError>
-address	core::ptr::drop_glue::<klisp::bytecode::PatRule>
+address	core::ptr::drop_glue::<klisp::bytecode::ChunkPools>
 address	core::ptr::drop_glue::<klisp::contract::FailPolicy>
 address	core::ptr::drop_glue::<klisp::contract::IoPolicy>
 address	core::ptr::drop_glue::<klisp::io::CommandType>

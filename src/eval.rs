@@ -1002,30 +1002,31 @@ impl<'p, 'l> Machine<'p, 'l> {
         let mut pc = 0usize;
         let code = &chunk.code;
         let positions = &chunk.positions;
+        let pools = &chunk.pools;
 
         loop {
             self.spend(1)?;
-            let op = &code[pc];
+            let op = code[pc];
             match op {
                 Op::LoadInt(n) => {
                     pc += 1;
-                    stack.push(Value::Int(*n));
+                    stack.push(Value::Int(n));
                 }
                 Op::LoadFloat(x) => {
                     pc += 1;
-                    stack.push(Value::Float(*x));
+                    stack.push(Value::Float(x));
                 }
                 Op::LoadBool(b) => {
                     pc += 1;
-                    stack.push(Value::Bool(*b));
+                    stack.push(Value::Bool(b));
                 }
                 Op::LoadChar(c) => {
                     pc += 1;
-                    stack.push(Value::Char(*c));
+                    stack.push(Value::Char(c));
                 }
-                Op::LoadText(s) => {
+                Op::LoadText(idx) => {
                     pc += 1;
-                    stack.push(Value::Text(Arc::clone(s)));
+                    stack.push(Value::Text(Arc::clone(&pools.strings[idx as usize])));
                 }
                 Op::LoadUnit => {
                     pc += 1;
@@ -1035,25 +1036,26 @@ impl<'p, 'l> Machine<'p, 'l> {
                     pc += 1;
                     stack.push(Value::nil());
                 }
-                Op::LoadConst(v) => {
+                Op::LoadConst(idx) => {
                     pc += 1;
-                    stack.push(v.clone());
+                    stack.push(pools.consts[idx as usize].clone());
                 }
                 Op::LoadLocal(slot) => {
                     pc += 1;
-                    stack.push(locals[usize::from(*slot)].clone());
+                    stack.push(locals[usize::from(slot)].clone());
                 }
                 Op::MoveLocal(slot) => {
                     pc += 1;
-                    let v = std::mem::replace(&mut locals[usize::from(*slot)], Value::nil());
+                    let v = std::mem::replace(&mut locals[usize::from(slot)], Value::nil());
                     stack.push(v);
                 }
                 Op::StoreLocal(slot) => {
                     pc += 1;
                     let v = stack.pop().expect("operand on stack");
-                    locals[usize::from(*slot)] = v;
+                    locals[usize::from(slot)] = v;
                 }
-                Op::MakeRecord(keys) => {
+                Op::MakeRecord(idx) => {
+                    let keys = &pools.field_lists[idx as usize];
                     let count = keys.len();
                     if self.has_budget {
                         let key_bytes: usize = keys.iter().map(|k| k.len()).sum();
@@ -1071,7 +1073,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     pc += 1;
                 }
                 Op::MakeTuple(n) => {
-                    let count = usize::from(*n);
+                    let count = usize::from(n);
                     if self.has_budget {
                         if let Err(stop) = self.alloc_values(count) {
                             stack.clear();
@@ -1083,7 +1085,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                     stack.push(Value::tuple(items));
                     pc += 1;
                 }
-                Op::GetField(field) => {
+                Op::GetField(idx) => {
+                    let field = &pools.strings[idx as usize];
                     if let Some(Value::Record(rec)) = stack.last() {
                         if let Some(val) = rec.get(field) {
                             let val = val.clone();
@@ -1096,22 +1099,22 @@ impl<'p, 'l> Machine<'p, 'l> {
                     return self.finish_batch_row_in_vm(chunk_id, pc, scratch);
                 }
                 Op::Jump(target) => {
-                    pc = *target as usize;
+                    pc = target as usize;
                 }
                 Op::JumpIfFalse(target) => {
                     if let Some(Value::Bool(b)) = stack.last() {
                         let b = *b;
                         stack.pop();
-                        pc = if b { pc + 1 } else { *target as usize };
+                        pc = if b { pc + 1 } else { target as usize };
                     } else {
                         self.used -= 1;
                         return self.finish_batch_row_in_vm(chunk_id, pc, scratch);
                     }
                 }
                 Op::CallBuiltin(b, argc) => {
-                    let count = usize::from(*argc);
+                    let count = usize::from(argc);
                     let split = stack.len() - count;
-                    if let Some(res) = self.try_builtin_slice(*b, &stack[split..], positions[pc]) {
+                    if let Some(res) = self.try_builtin_slice(b, &stack[split..], positions[pc]) {
                         match res {
                             Ok(val) => {
                                 if count > 0 {
@@ -1133,9 +1136,9 @@ impl<'p, 'l> Machine<'p, 'l> {
                     }
                 }
                 Op::TailCallBuiltin(b, argc) if !self.may_create_lazy => {
-                    let count = usize::from(*argc);
+                    let count = usize::from(argc);
                     let split = stack.len() - count;
-                    if let Some(res) = self.try_builtin_slice(*b, &stack[split..], positions[pc]) {
+                    if let Some(res) = self.try_builtin_slice(b, &stack[split..], positions[pc]) {
                         stack.clear();
                         return res.map_err(|stop| Self::attach_chunk_source(chunk, stop));
                     }
@@ -1143,9 +1146,9 @@ impl<'p, 'l> Machine<'p, 'l> {
                     return self.finish_batch_row_in_vm(chunk_id, pc, scratch);
                 }
                 Op::CallHostPure(idx, argc) if !self.may_create_lazy => {
-                    let count = usize::from(*argc);
+                    let count = usize::from(argc);
                     let split = stack.len() - count;
-                    match self.call_host_pure(usize::from(*idx), &stack[split..], positions[pc]) {
+                    match self.call_host_pure(usize::from(idx), &stack[split..], positions[pc]) {
                         Ok(val) => {
                             if count > 0 {
                                 stack[split] = val;
@@ -1162,10 +1165,9 @@ impl<'p, 'l> Machine<'p, 'l> {
                     }
                 }
                 Op::TailCallHostPure(idx, argc) if !self.may_create_lazy => {
-                    let count = usize::from(*argc);
+                    let count = usize::from(argc);
                     let split = stack.len() - count;
-                    let res =
-                        self.call_host_pure(usize::from(*idx), &stack[split..], positions[pc]);
+                    let res = self.call_host_pure(usize::from(idx), &stack[split..], positions[pc]);
                     stack.clear();
                     return res.map_err(|stop| Self::attach_chunk_source(chunk, stop));
                 }
@@ -3466,58 +3468,59 @@ impl<'p, 'l> Machine<'p, 'l> {
                     unreachable!();
                 };
                 let chunk = &chunks[*chunk_id as usize];
+                let pools = &chunk.pools;
                 loop {
                     self.spend(1)?;
                     let pc = *frame_pc;
-                    let op = &chunk.code[pc];
+                    let op = chunk.code[pc];
                     let pos = chunk.positions[pc];
                     *frame_pc += 1;
 
                     match op {
-                        Op::LoadInt(n) => stack.push(Value::Int(*n)),
-                        Op::LoadFloat(x) => stack.push(Value::Float(*x)),
-                        Op::LoadBool(b) => stack.push(Value::Bool(*b)),
-                        Op::LoadChar(c) => stack.push(Value::Char(*c)),
-                        Op::LoadText(s) => stack.push(Value::Text(Arc::clone(s))),
+                        Op::LoadInt(n) => stack.push(Value::Int(n)),
+                        Op::LoadFloat(x) => stack.push(Value::Float(x)),
+                        Op::LoadBool(b) => stack.push(Value::Bool(b)),
+                        Op::LoadChar(c) => stack.push(Value::Char(c)),
+                        Op::LoadText(idx) => {
+                            stack.push(Value::Text(Arc::clone(&pools.strings[idx as usize])))
+                        }
                         Op::LoadUnit => stack.push(Value::Unit),
                         Op::LoadNil => stack.push(Value::nil()),
-                        Op::LoadConst(v) => stack.push(v.clone()),
+                        Op::LoadConst(idx) => stack.push(pools.consts[idx as usize].clone()),
                         Op::LoadLocal(slot) => {
-                            stack.push(locals[usize::from(*slot)].clone());
+                            stack.push(locals[usize::from(slot)].clone());
                         }
                         Op::MoveLocal(slot) => {
-                            let v =
-                                std::mem::replace(&mut locals[usize::from(*slot)], Value::nil());
+                            let v = std::mem::replace(&mut locals[usize::from(slot)], Value::nil());
                             stack.push(v);
                         }
                         Op::StoreLocal(slot) => {
                             let v = stack.pop().expect("operand on stack");
-                            locals[usize::from(*slot)] = v;
+                            locals[usize::from(slot)] = v;
                         }
                         Op::LoadGlobal(gid) => {
                             stack.push(Value::Func(Func(Callable::Closure {
-                                chunk_id: *gid,
+                                chunk_id: gid,
                                 captures: empty_captures(),
                             })));
                         }
                         Op::LoadBuiltin(b) => {
-                            stack.push(Value::Func(Func(Callable::Builtin(*b))));
+                            stack.push(Value::Func(Func(Callable::Builtin(b))));
                         }
-                        Op::LoadCommand(name) => {
+                        Op::LoadCommand(idx) => {
+                            let name = &pools.strings[idx as usize];
                             stack.push(Value::Func(Func(Callable::Command(Arc::clone(name)))));
                         }
-                        Op::LoadPipeSource(name) => {
+                        Op::LoadPipeSource(idx) => {
+                            let name = &pools.strings[idx as usize];
                             stack.push(Value::Func(Func(Callable::PipeSource(Arc::clone(name)))));
                         }
-                        Op::MakeClosure {
-                            chunk_id: cid,
-                            capture_slots,
-                            move_captures,
-                        } => {
-                            self.alloc_values(capture_slots.len())?;
-                            let mut caps = Vec::with_capacity(capture_slots.len());
-                            for (idx, &s) in capture_slots.iter().enumerate() {
-                                let val = if move_captures.get(idx).copied().unwrap_or(false) {
+                        Op::MakeClosure(idx) => {
+                            let desc = &pools.closures[idx as usize];
+                            self.alloc_values(desc.capture_slots.len())?;
+                            let mut caps = Vec::with_capacity(desc.capture_slots.len());
+                            for (i, &s) in desc.capture_slots.iter().enumerate() {
+                                let val = if desc.move_captures.get(i).copied().unwrap_or(false) {
                                     std::mem::replace(&mut locals[usize::from(s)], Value::nil())
                                 } else {
                                     locals[usize::from(s)].clone()
@@ -3525,19 +3528,16 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 caps.push(val);
                             }
                             stack.push(Value::Func(Func(Callable::Closure {
-                                chunk_id: *cid,
+                                chunk_id: desc.chunk_id,
                                 captures: Arc::new(caps),
                             })));
                         }
-                        Op::MakeLazy {
-                            chunk_id: cid,
-                            capture_slots,
-                            move_captures,
-                        } => {
-                            self.alloc_values(capture_slots.len().saturating_add(1))?;
-                            let mut caps = Vec::with_capacity(capture_slots.len());
-                            for (idx, &s) in capture_slots.iter().enumerate() {
-                                let val = if move_captures.get(idx).copied().unwrap_or(false) {
+                        Op::MakeLazy(idx) => {
+                            let desc = &pools.closures[idx as usize];
+                            self.alloc_values(desc.capture_slots.len().saturating_add(1))?;
+                            let mut caps = Vec::with_capacity(desc.capture_slots.len());
+                            for (i, &s) in desc.capture_slots.iter().enumerate() {
+                                let val = if desc.move_captures.get(i).copied().unwrap_or(false) {
                                     std::mem::replace(&mut locals[usize::from(s)], Value::nil())
                                 } else {
                                     locals[usize::from(s)].clone()
@@ -3545,26 +3545,26 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 caps.push(val);
                             }
                             stack.push(Value::Lazy(LazyVal::new(Func(Callable::Closure {
-                                chunk_id: *cid,
+                                chunk_id: desc.chunk_id,
                                 captures: Arc::new(caps),
                             }))));
                         }
                         Op::MakeList(n) => {
-                            let count = usize::from(*n);
+                            let count = usize::from(n);
                             self.alloc_values(count)?;
                             let split = stack.len() - count;
                             let vals = stack.split_off(split);
                             stack.push(Value::list(vals));
                         }
                         Op::MakeTuple(n) => {
-                            let count = usize::from(*n);
+                            let count = usize::from(n);
                             self.alloc_values(count)?;
                             let split = stack.len() - count;
                             let vals = stack.split_off(split);
                             stack.push(Value::tuple(vals));
                         }
                         Op::MakeSet(n) => {
-                            let count = usize::from(*n);
+                            let count = usize::from(n);
                             let split = stack.len() - count;
                             for i in split..stack.len() {
                                 if let Value::Lazy(lazy) = &stack[i] {
@@ -3597,7 +3597,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                             stack.push(Value::Set(set));
                         }
                         Op::MakeMap(n) => {
-                            let count = usize::from(*n);
+                            let count = usize::from(n);
                             let split = stack.len() - count * 2;
                             for i in (split..stack.len()).step_by(2) {
                                 if let Value::Lazy(lazy) = &stack[i] {
@@ -3632,7 +3632,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                             }
                             stack.push(Value::Map(map));
                         }
-                        Op::MakeRecord(keys) => {
+                        Op::MakeRecord(idx) => {
+                            let keys = &pools.field_lists[idx as usize];
                             let count = keys.len();
                             let key_bytes: usize = keys.iter().map(|k| k.len()).sum();
                             self.alloc_record(count, key_bytes)?;
@@ -3643,26 +3644,23 @@ impl<'p, 'l> Machine<'p, 'l> {
                             }
                             stack.push(Value::Record(Arc::new(rec)));
                         }
-                        Op::MakeVariant {
-                            enum_name,
-                            tag,
-                            ordinal,
-                            has_payload,
-                        } => {
-                            self.alloc_variant(enum_name, tag, *has_payload)?;
-                            let payload = if *has_payload {
+                        Op::MakeVariant(idx) => {
+                            let desc = &pools.variants[idx as usize];
+                            self.alloc_variant(&desc.enum_name, &desc.tag, desc.has_payload)?;
+                            let payload = if desc.has_payload {
                                 Some(stack.pop().expect("variant payload on stack"))
                             } else {
                                 None
                             };
                             stack.push(Value::variant_with_ordinal(
-                                Arc::clone(enum_name),
-                                Arc::clone(tag),
-                                *ordinal,
+                                Arc::clone(&desc.enum_name),
+                                Arc::clone(&desc.tag),
+                                desc.ordinal,
                                 payload,
                             ));
                         }
-                        Op::GetField(field) => {
+                        Op::GetField(idx) => {
+                            let field = &pools.strings[idx as usize];
                             let rec_val = stack.pop().expect("record on stack");
                             let Value::Record(rec) = &rec_val else {
                                 if let Value::Lazy(ref lazy) = rec_val {
@@ -3690,7 +3688,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                             };
                             stack.push(val.clone());
                         }
-                        Op::SetFields(keys) => {
+                        Op::SetFields(idx) => {
+                            let keys = &pools.field_lists[idx as usize];
                             let count = keys.len();
                             let split = stack.len() - count;
                             let rec_idx = split - 1;
@@ -3737,7 +3736,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                             }
                             stack[rec_idx] = Value::Record(rec);
                         }
-                        Op::UpdateField(field) => {
+                        Op::UpdateField(idx) => {
+                            let field = &pools.strings[idx as usize];
                             let rec_idx = stack.len() - 2;
                             if let Value::Lazy(lazy) = &stack[rec_idx] {
                                 let lazy = lazy.clone();
@@ -3798,18 +3798,23 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 return body_error("condition is not a bool", pos);
                             };
                             if !b {
-                                *frame_pc = *target as usize;
+                                *frame_pc = target as usize;
                             }
                         }
                         Op::Jump(target) => {
-                            *frame_pc = *target as usize;
+                            *frame_pc = target as usize;
                         }
                         Op::TryMatch { rule, fail_target } => {
                             let scrut = stack.pop().expect("scrutinee on stack");
-                            match match_rule_lazy(rule, &scrut, locals, pos)? {
+                            match match_rule_lazy(
+                                &pools.pat_rules[rule as usize],
+                                &scrut,
+                                locals,
+                                pos,
+                            )? {
                                 MatchOutcome::Matched => {}
                                 MatchOutcome::Failed => {
-                                    *frame_pc = *fail_target as usize;
+                                    *frame_pc = fail_target as usize;
                                 }
                                 MatchOutcome::NeedForce(lazy) => {
                                     stack.push(scrut);
@@ -3837,7 +3842,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::PushRecover(target) => {
                             handlers.push(HandlerFrame::Recover {
-                                handler_pc: *target as usize,
+                                handler_pc: target as usize,
                                 stack_len: stack.len(),
                             });
                         }
@@ -3847,7 +3852,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::PushFinally(target) => {
                             handlers.push(HandlerFrame::Finally {
-                                cleanup_pc: *target as usize,
+                                cleanup_pc: target as usize,
                                 stack_len: stack.len(),
                             });
                         }
@@ -3922,7 +3927,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                             }
                         }
                         Op::Decode(schema_idx) => {
-                            let schema_idx = *schema_idx as usize;
+                            let schema_idx = schema_idx as usize;
                             let val = stack.pop().expect("dyn value on stack");
                             match &val {
                                 Value::Dyn(dyn_val) => {
@@ -3965,7 +3970,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                             }
                         }
                         Op::Encode(schema_idx) => {
-                            let schema_idx = *schema_idx as usize;
+                            let schema_idx = schema_idx as usize;
                             let slot_idx = stack.len() - 1;
                             if self.program.chunks.may_create_lazy()
                                 && contains_lazy(&stack[slot_idx])
@@ -4000,8 +4005,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::CallBuiltin(b, argc) | Op::TailCallBuiltin(b, argc) => {
                             let is_tail = matches!(op, Op::TailCallBuiltin(_, _));
-                            let b = *b;
-                            let count = usize::from(*argc);
+                            let count = usize::from(argc);
                             let split = stack.len() - count;
                             if let Some(res) = self.try_builtin_slice(b, &stack[split..], pos) {
                                 let res = res?;
@@ -4079,8 +4083,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::CallHostPure(idx, argc) | Op::TailCallHostPure(idx, argc) => {
                             let is_tail = matches!(op, Op::TailCallHostPure(_, _));
-                            let idx = usize::from(*idx);
-                            let count = usize::from(*argc);
+                            let idx = usize::from(idx);
+                            let count = usize::from(argc);
                             let split = stack.len() - count;
                             if let Some(i) = self.first_boundary_lazy(&stack[split..]) {
                                 let i = split + i;
@@ -4115,7 +4119,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::Call(argc) | Op::TailCall(argc) => {
                             let is_tail = matches!(op, Op::TailCall(_));
-                            let count = usize::from(*argc);
+                            let count = usize::from(argc);
                             let split = stack.len() - count;
                             if let Value::Lazy(lazy) = &stack[split - 1] {
                                 let lazy = lazy.clone();
@@ -4711,16 +4715,27 @@ mod record_vm_tests {
         }
     }
 
-    fn make_chunk(params_count: u16, locals_count: u16, code: Vec<Op>) -> Chunk {
+    fn make_chunk_with(
+        params_count: u16,
+        locals_count: u16,
+        build: impl FnOnce(&mut crate::bytecode::ChunkPools) -> Vec<Op>,
+    ) -> Chunk {
+        let mut pools = crate::bytecode::ChunkPools::default();
+        let code = build(&mut pools);
         let positions = vec![Pos::default(); code.len()];
         Chunk {
             params_count,
             locals_count,
             code,
             positions,
+            pools,
             source: None,
             has_effects: false,
         }
+    }
+
+    fn make_chunk(params_count: u16, locals_count: u16, code: Vec<Op>) -> Chunk {
+        make_chunk_with(params_count, locals_count, |_| code)
     }
 
     fn make_program(chunks: Vec<Chunk>) -> Program {
@@ -4735,35 +4750,31 @@ mod record_vm_tests {
 
     #[test]
     fn given_make_record_and_get_field_ops_when_run_then_returns_field_value() {
-        let prog = make_program(vec![make_chunk(
-            0,
-            0,
+        let prog = make_program(vec![make_chunk_with(0, 0, |p| {
             vec![
-                Op::LoadText(Arc::from("ada")),
+                Op::LoadText(p.add_string(Arc::from("ada"))),
                 Op::LoadInt(30),
-                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
-                Op::GetField(Arc::from("age")),
+                Op::MakeRecord(p.add_field_list(vec![Arc::from("name"), Arc::from("age")])),
+                Op::GetField(p.add_string(Arc::from("age"))),
                 Op::Return,
-            ],
-        )]);
+            ]
+        })]);
         let (res, _) = run(&prog, vec![], 1000);
         assert_eq!(res.unwrap(), Value::Int(30));
     }
 
     #[test]
     fn given_set_fields_op_when_run_then_returns_updated_record_preserving_other_fields() {
-        let prog = make_program(vec![make_chunk(
-            0,
-            0,
+        let prog = make_program(vec![make_chunk_with(0, 0, |p| {
             vec![
-                Op::LoadText(Arc::from("ada")),
+                Op::LoadText(p.add_string(Arc::from("ada"))),
                 Op::LoadInt(30),
-                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
+                Op::MakeRecord(p.add_field_list(vec![Arc::from("name"), Arc::from("age")])),
                 Op::LoadInt(31),
-                Op::SetFields(vec![Arc::from("age")]),
+                Op::SetFields(p.add_field_list(vec![Arc::from("age")])),
                 Op::Return,
-            ],
-        )]);
+            ]
+        })]);
         let (res, _) = run(&prog, vec![], 1000);
         let mut expected = BTreeMap::new();
         expected.insert(Arc::from("age"), Value::Int(31));
@@ -4773,17 +4784,15 @@ mod record_vm_tests {
 
     #[test]
     fn given_set_fields_op_with_unknown_field_when_run_then_returns_body_error() {
-        let prog = make_program(vec![make_chunk(
-            0,
-            0,
+        let prog = make_program(vec![make_chunk_with(0, 0, |p| {
             vec![
                 Op::LoadInt(30),
-                Op::MakeRecord(vec![Arc::from("age")]),
+                Op::MakeRecord(p.add_field_list(vec![Arc::from("age")])),
                 Op::LoadInt(31),
-                Op::SetFields(vec![Arc::from("nmae")]),
+                Op::SetFields(p.add_field_list(vec![Arc::from("nmae")])),
                 Op::Return,
-            ],
-        )]);
+            ]
+        })]);
         let (res, _) = run(&prog, vec![], 1000);
         assert!(matches!(res, Err(Stop::Body(msg, _, _)) if msg.contains("nmae")));
     }
@@ -4801,18 +4810,16 @@ mod record_vm_tests {
                 Op::Return,
             ],
         );
-        let entry_chunk = make_chunk(
-            0,
-            0,
+        let entry_chunk = make_chunk_with(0, 0, |p| {
             vec![
-                Op::LoadText(Arc::from("ada")),
+                Op::LoadText(p.add_string(Arc::from("ada"))),
                 Op::LoadInt(30),
-                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
+                Op::MakeRecord(p.add_field_list(vec![Arc::from("name"), Arc::from("age")])),
                 Op::LoadGlobal(1),
-                Op::UpdateField(Arc::from("age")),
+                Op::UpdateField(p.add_string(Arc::from("age"))),
                 Op::Return,
-            ],
-        );
+            ]
+        });
         let prog = make_program(vec![entry_chunk, inc_chunk]);
         let (res, _) = run(&prog, vec![], 1000);
         let mut expected = BTreeMap::new();
@@ -4823,44 +4830,40 @@ mod record_vm_tests {
 
     #[test]
     fn given_pat_rule_record_when_matched_against_superset_record_then_binds_and_matches() {
-        let prog = make_program(vec![make_chunk(
-            0,
-            1,
+        let prog = make_program(vec![make_chunk_with(0, 1, |p| {
             vec![
-                Op::LoadText(Arc::from("ada")),
+                Op::LoadText(p.add_string(Arc::from("ada"))),
                 Op::LoadInt(30),
-                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
+                Op::MakeRecord(p.add_field_list(vec![Arc::from("name"), Arc::from("age")])),
                 Op::TryMatch {
-                    rule: PatRule {
+                    rule: p.add_pat_rule(PatRule {
                         nodes: vec![
                             PatRuleNode::Var(0),
                             PatRuleNode::Record(vec![(Arc::from("age"), 0)]),
                         ],
                         root: 1,
-                    },
+                    }),
                     fail_target: 6,
                 },
                 Op::LoadLocal(0),
                 Op::Return,
                 Op::NoMatch,
-            ],
-        )]);
+            ]
+        })]);
         let (res, _) = run(&prog, vec![], 1000);
         assert_eq!(res.unwrap(), Value::Int(30));
     }
 
     #[test]
     fn given_record_ops_under_tight_budget_when_run_then_budget_exceeded_stops_execution() {
-        let prog = make_program(vec![make_chunk(
-            0,
-            0,
+        let prog = make_program(vec![make_chunk_with(0, 0, |p| {
             vec![
                 Op::LoadInt(1),
                 Op::LoadInt(2),
-                Op::MakeRecord(vec![Arc::from("a"), Arc::from("b")]),
+                Op::MakeRecord(p.add_field_list(vec![Arc::from("a"), Arc::from("b")])),
                 Op::Return,
-            ],
-        )]);
+            ]
+        })]);
         let budget = CapBudget::new(1);
         let limits = Limits::unbounded(1000).with_budget(&budget);
         let (res, _) = run_with(&prog, vec![], &limits);
@@ -4870,28 +4873,24 @@ mod record_vm_tests {
     #[test]
     fn given_update_field_with_io_command_callback_when_stepped_and_resumed_then_suspends_update_record_frame_and_completes(
     ) {
-        let cb_chunk = make_chunk(
-            1,
-            1,
+        let cb_chunk = make_chunk_with(1, 1, |p| {
             vec![
-                Op::LoadCommand(Arc::from("bump")),
+                Op::LoadCommand(p.add_string(Arc::from("bump"))),
                 Op::LoadLocal(0),
                 Op::Call(1),
                 Op::Return,
-            ],
-        );
-        let entry_chunk = make_chunk(
-            0,
-            0,
+            ]
+        });
+        let entry_chunk = make_chunk_with(0, 0, |p| {
             vec![
-                Op::LoadText(Arc::from("ada")),
+                Op::LoadText(p.add_string(Arc::from("ada"))),
                 Op::LoadInt(30),
-                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
+                Op::MakeRecord(p.add_field_list(vec![Arc::from("name"), Arc::from("age")])),
                 Op::LoadGlobal(1),
-                Op::UpdateField(Arc::from("age")),
+                Op::UpdateField(p.add_string(Arc::from("age"))),
                 Op::Return,
-            ],
-        );
+            ]
+        });
         let prog = make_program(vec![entry_chunk, cb_chunk]);
         let limits = Limits::unbounded(1000);
         let mut m = Machine::with_used(&prog, &limits, 0);
@@ -4925,37 +4924,34 @@ mod record_vm_tests {
 
     #[test]
     fn given_make_variant_unit_and_payload_ops_when_run_then_produces_variant_values() {
-        let unit_prog = make_program(vec![make_chunk(
-            0,
-            0,
+        use crate::bytecode::VariantDesc;
+        let unit_prog = make_program(vec![make_chunk_with(0, 0, |p| {
             vec![
-                Op::MakeVariant {
+                Op::MakeVariant(p.add_variant(VariantDesc {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Pending"),
                     ordinal: 0,
                     has_payload: false,
-                },
+                })),
                 Op::Return,
-            ],
-        )]);
+            ]
+        })]);
         let (res, _) = run(&unit_prog, vec![], 1000);
         assert_eq!(res.unwrap(), Value::variant("Event", "Pending", None));
 
-        let payload_prog = make_program(vec![make_chunk(
-            0,
-            0,
+        let payload_prog = make_program(vec![make_chunk_with(0, 0, |p| {
             vec![
-                Op::LoadText(Arc::from("a@example.test")),
-                Op::MakeRecord(vec![Arc::from("email")]),
-                Op::MakeVariant {
+                Op::LoadText(p.add_string(Arc::from("a@example.test"))),
+                Op::MakeRecord(p.add_field_list(vec![Arc::from("email")])),
+                Op::MakeVariant(p.add_variant(VariantDesc {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Signup"),
                     ordinal: 1,
                     has_payload: true,
-                },
+                })),
                 Op::Return,
-            ],
-        )]);
+            ]
+        })]);
         let (res, _) = run(&payload_prog, vec![], 1000);
         let mut fields = BTreeMap::new();
         fields.insert(Arc::from("email"), Value::text("a@example.test"));
@@ -4967,38 +4963,35 @@ mod record_vm_tests {
 
     #[test]
     fn given_make_variant_under_tight_budget_when_run_then_budget_exceeded_stops_execution() {
-        let unit_prog = make_program(vec![make_chunk(
-            0,
-            0,
+        use crate::bytecode::VariantDesc;
+        let unit_prog = make_program(vec![make_chunk_with(0, 0, |p| {
             vec![
-                Op::MakeVariant {
+                Op::MakeVariant(p.add_variant(VariantDesc {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Pending"),
                     ordinal: 0,
                     has_payload: false,
-                },
+                })),
                 Op::Return,
-            ],
-        )]);
+            ]
+        })]);
         let budget = CapBudget::new(1);
         let limits = Limits::unbounded(1000).with_budget(&budget);
         let (res, _) = run_with(&unit_prog, vec![], &limits);
         assert!(matches!(res, Err(Stop::Memory)));
 
-        let payload_prog = make_program(vec![make_chunk(
-            0,
-            0,
+        let payload_prog = make_program(vec![make_chunk_with(0, 0, |p| {
             vec![
                 Op::LoadInt(7),
-                Op::MakeVariant {
+                Op::MakeVariant(p.add_variant(VariantDesc {
                     enum_name: Arc::from("Event"),
                     tag: Arc::from("Id"),
                     ordinal: 1,
                     has_payload: true,
-                },
+                })),
                 Op::Return,
-            ],
-        )]);
+            ]
+        })]);
         let budget2 = CapBudget::new(4);
         let limits2 = Limits::unbounded(1000).with_budget(&budget2);
         let (res2, _) = run_with(&payload_prog, vec![], &limits2);
@@ -5007,24 +5000,22 @@ mod record_vm_tests {
 
     #[test]
     fn given_pat_rule_variant_when_matched_then_checks_enum_tag_and_nested_payload_binding() {
-        let prog = make_program(vec![make_chunk(
-            1,
-            2,
+        let prog = make_program(vec![make_chunk_with(1, 2, |p| {
             vec![
                 Op::LoadLocal(0),
                 Op::TryMatch {
-                    rule: PatRule::leaf(PatRuleNode::Variant {
+                    rule: p.add_pat_rule(PatRule::leaf(PatRuleNode::Variant {
                         enum_name: Arc::from("Event"),
                         tag: Arc::from("Pending"),
                         payload: None,
-                    }),
+                    })),
                     fail_target: 4,
                 },
-                Op::LoadText(Arc::from("waiting")),
+                Op::LoadText(p.add_string(Arc::from("waiting"))),
                 Op::Return,
                 Op::LoadLocal(0),
                 Op::TryMatch {
-                    rule: PatRule {
+                    rule: p.add_pat_rule(PatRule {
                         nodes: vec![
                             PatRuleNode::Var(1),
                             PatRuleNode::Record(vec![(Arc::from("email"), 0)]),
@@ -5035,15 +5026,15 @@ mod record_vm_tests {
                             },
                         ],
                         root: 2,
-                    },
+                    }),
                     fail_target: 8,
                 },
                 Op::LoadLocal(1),
                 Op::Return,
-                Op::LoadText(Arc::from("other")),
+                Op::LoadText(p.add_string(Arc::from("other"))),
                 Op::Return,
-            ],
-        )]);
+            ]
+        })]);
 
         let (r1, _) = run(&prog, vec![Value::variant("Event", "Pending", None)], 1000);
         assert_eq!(r1.unwrap(), Value::text("waiting"));
@@ -5342,6 +5333,7 @@ mod runtime_walk_tests {
                         locals_count: 0,
                         code: vec![],
                         positions: vec![],
+                        pools: crate::bytecode::ChunkPools::default(),
                         source: None,
                         has_effects: false,
                     },
@@ -5350,6 +5342,7 @@ mod runtime_walk_tests {
                         locals_count: 0,
                         code: vec![],
                         positions: vec![],
+                        pools: crate::bytecode::ChunkPools::default(),
                         source: None,
                         has_effects: true,
                     },
@@ -5439,6 +5432,7 @@ mod runtime_walk_tests {
                 Op::Return,
             ],
             positions: vec![Pos::default(); 4],
+            pools: crate::bytecode::ChunkPools::default(),
             source: None,
             has_effects: false,
         };
@@ -5454,6 +5448,7 @@ mod runtime_walk_tests {
                 Op::Return,
             ],
             positions: vec![Pos::default(); 6],
+            pools: crate::bytecode::ChunkPools::default(),
             source: None,
             has_effects: false,
         };
@@ -5467,6 +5462,7 @@ mod runtime_walk_tests {
                 Op::Return,
             ],
             positions: vec![Pos::default(); 4],
+            pools: crate::bytecode::ChunkPools::default(),
             source: None,
             has_effects: false,
         };
@@ -5475,6 +5471,7 @@ mod runtime_walk_tests {
             locals_count: 1,
             code: vec![Op::LoadLocal(0), Op::Fail],
             positions: vec![Pos::default(); 2],
+            pools: crate::bytecode::ChunkPools::default(),
             source: None,
             has_effects: false,
         };
@@ -5605,6 +5602,8 @@ mod runtime_walk_tests {
     {
         run_on_small_stack(|| {
             const NESTING: i64 = 500;
+            let mut pools = crate::bytecode::ChunkPools::default();
+            let k_idx = pools.add_string(Arc::from("k"));
             let chunk0 = Chunk {
                 params_count: 1,
                 locals_count: 1,
@@ -5615,15 +5614,15 @@ mod runtime_walk_tests {
                     Op::JumpIfFalse(6),
                     Op::LoadInt(1),
                     Op::Return,
-                    Op::LoadText(Arc::from("k")),
+                    Op::LoadText(k_idx),
                     Op::LoadLocal(0),
                     Op::LoadInt(1),
                     Op::CallBuiltin(Builtin::Sub, 2),
                     Op::MakeMap(1),
-                    Op::LoadText(Arc::from("k")),
+                    Op::LoadText(k_idx),
                     Op::LoadGlobal(0),
                     Op::CallBuiltin(Builtin::Update, 3),
-                    Op::LoadText(Arc::from("k")),
+                    Op::LoadText(k_idx),
                     Op::LoadInt(0),
                     Op::CallBuiltin(Builtin::GetOr, 3),
                     Op::LoadInt(1),
@@ -5631,6 +5630,7 @@ mod runtime_walk_tests {
                     Op::Return,
                 ],
                 positions: vec![Pos::default(); 20],
+                pools,
                 source: None,
                 has_effects: false,
             };

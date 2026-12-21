@@ -156,11 +156,14 @@ fn given_every_value_text_klisp_writes_when_read_then_the_tree_matches_clojure_r
 }
 
 fn const_value_chunk(value: Value) -> Chunk {
+    let mut pools = crate::bytecode::ChunkPools::default();
+    let idx = pools.add_const(value);
     Chunk {
         params_count: 0,
         locals_count: 0,
-        code: vec![Op::LoadConst(value), Op::Return],
+        code: vec![Op::LoadConst(idx), Op::Return],
         positions: vec![Pos::default(), Pos::default()],
+        pools,
         source: None,
         has_effects: false,
     }
@@ -171,10 +174,12 @@ fn const_artifact(values: Vec<Value>) -> CompiledFn {
 }
 
 fn match_artifact() -> String {
+    let mut pools = crate::bytecode::ChunkPools::default();
+    let rule = pools.add_pat_rule(PatRule::leaf(PatRuleNode::Wild));
     let code = vec![
         Op::LoadInt(1),
         Op::TryMatch {
-            rule: PatRule::leaf(PatRuleNode::Wild),
+            rule,
             fail_target: 4,
         },
         Op::LoadInt(2),
@@ -186,6 +191,7 @@ fn match_artifact() -> String {
         locals_count: 0,
         positions: vec![Pos::default(); code.len()],
         code,
+        pools,
         source: None,
         has_effects: false,
     };
@@ -568,7 +574,8 @@ fn given_a_constant_of_every_kind_nested_a_million_deep_when_its_artifact_round_
         });
         let text = const_artifact(vec![deep.clone()]).to_artifact_text();
         let restored = CompiledFn::from_artifact_text_with(&text, unbounded())?;
-        let same_code = restored.program.chunks[0].code == [Op::LoadConst(deep), Op::Return];
+        let same_code = restored.program.chunks[0].code == [Op::LoadConst(0), Op::Return]
+            && restored.program.chunks[0].pools.consts == [deep];
         Ok::<_, ArtifactError>(same_code && restored.to_artifact_text() == text)
     });
     assert_eq!(same, Ok(true));

@@ -62,52 +62,99 @@ impl PatRule {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClosureDesc {
+    pub(crate) chunk_id: u32,
+    pub(crate) capture_slots: Vec<u16>,
+    pub(crate) move_captures: Vec<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VariantDesc {
+    pub(crate) enum_name: Arc<str>,
+    pub(crate) tag: Arc<str>,
+    pub(crate) ordinal: u32,
+    pub(crate) has_payload: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ChunkPools {
+    pub(crate) strings: Vec<Arc<str>>,
+    pub(crate) consts: Vec<crate::value::Value>,
+    pub(crate) closures: Vec<ClosureDesc>,
+    pub(crate) field_lists: Vec<Vec<Arc<str>>>,
+    pub(crate) variants: Vec<VariantDesc>,
+    pub(crate) pat_rules: Vec<PatRule>,
+}
+
+impl ChunkPools {
+    pub(crate) fn add_string(&mut self, s: Arc<str>) -> u32 {
+        let idx = u32::try_from(self.strings.len()).unwrap_or(u32::MAX);
+        self.strings.push(s);
+        idx
+    }
+
+    pub(crate) fn add_const(&mut self, v: crate::value::Value) -> u32 {
+        let idx = u32::try_from(self.consts.len()).unwrap_or(u32::MAX);
+        self.consts.push(v);
+        idx
+    }
+
+    pub(crate) fn add_closure(&mut self, desc: ClosureDesc) -> u32 {
+        let idx = u32::try_from(self.closures.len()).unwrap_or(u32::MAX);
+        self.closures.push(desc);
+        idx
+    }
+
+    pub(crate) fn add_field_list(&mut self, fields: Vec<Arc<str>>) -> u32 {
+        let idx = u32::try_from(self.field_lists.len()).unwrap_or(u32::MAX);
+        self.field_lists.push(fields);
+        idx
+    }
+
+    pub(crate) fn add_variant(&mut self, desc: VariantDesc) -> u32 {
+        let idx = u32::try_from(self.variants.len()).unwrap_or(u32::MAX);
+        self.variants.push(desc);
+        idx
+    }
+
+    pub(crate) fn add_pat_rule(&mut self, rule: PatRule) -> u32 {
+        let idx = u32::try_from(self.pat_rules.len()).unwrap_or(u32::MAX);
+        self.pat_rules.push(rule);
+        idx
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum Op {
     LoadInt(i64),
     LoadFloat(f64),
     LoadBool(bool),
     LoadChar(char),
-    LoadText(Arc<str>),
+    LoadText(u32),
     LoadUnit,
     LoadNil,
-    LoadConst(crate::value::Value),
+    LoadConst(u32),
     LoadLocal(u16),
     MoveLocal(u16),
     StoreLocal(u16),
     LoadGlobal(u32),
     LoadBuiltin(Builtin),
-    LoadCommand(Arc<str>),
-    LoadPipeSource(Arc<str>),
-    MakeClosure {
-        chunk_id: u32,
-        capture_slots: Vec<u16>,
-        move_captures: Vec<bool>,
-    },
-    MakeLazy {
-        chunk_id: u32,
-        capture_slots: Vec<u16>,
-        move_captures: Vec<bool>,
-    },
+    LoadCommand(u32),
+    LoadPipeSource(u32),
+    MakeClosure(u32),
+    MakeLazy(u32),
     MakeList(u16),
     MakeTuple(u16),
     MakeSet(u16),
     MakeMap(u16),
-    MakeRecord(Vec<Arc<str>>),
-    MakeVariant {
-        enum_name: Arc<str>,
-        tag: Arc<str>,
-        ordinal: u32,
-        has_payload: bool,
-    },
-    GetField(Arc<str>),
-    SetFields(Vec<Arc<str>>),
-    UpdateField(Arc<str>),
+    MakeRecord(u32),
+    MakeVariant(u32),
+    GetField(u32),
+    SetFields(u32),
+    UpdateField(u32),
     JumpIfFalse(u32),
     Jump(u32),
-    TryMatch {
-        rule: PatRule,
-        fail_target: u32,
-    },
+    TryMatch { rule: u32, fail_target: u32 },
     NoMatch,
     Fail,
     PushRecover(u32),
@@ -127,12 +174,15 @@ pub(crate) enum Op {
     Return,
 }
 
+const _: () = assert!(std::mem::size_of::<Op>() == 16);
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Chunk {
     pub(crate) params_count: u16,
     pub(crate) locals_count: u16,
     pub(crate) code: Vec<Op>,
     pub(crate) positions: Vec<Pos>,
+    pub(crate) pools: ChunkPools,
     pub(crate) source: Option<Arc<str>>,
     pub(crate) has_effects: bool,
 }
@@ -144,6 +194,7 @@ impl Chunk {
             locals_count: 0,
             code: Vec::new(),
             positions: Vec::new(),
+            pools: ChunkPools::default(),
             source: None,
             has_effects: false,
         }
@@ -412,6 +463,7 @@ fn bit_row(buf: &[u64], pc: usize, words: usize) -> Option<&[u64]> {
 
 fn compute_op_live_out(
     op: &Op,
+    pools: &ChunkPools,
     pc: usize,
     live_in: &[u64],
     words: usize,
@@ -437,7 +489,7 @@ fn compute_op_live_out(
             if let Some(next) = bit_row(live_in, pc + 1, words) {
                 bit_or(out, next);
                 bound.clear();
-                pat_rule_slots(rule, bound);
+                pat_rule_slots(&pools.pat_rules[*rule as usize], bound);
                 for &s in bound.iter() {
                     bit_clear(out, s);
                 }
@@ -525,7 +577,7 @@ fn optimize_last_use_moves_u64(chunk: &mut Chunk) {
                     let mut next = live_in.get(pc + 1).copied().unwrap_or(0);
                     if next != 0 {
                         bound.clear();
-                        pat_rule_slots(rule, &mut bound);
+                        pat_rule_slots(&chunk.pools.pat_rules[*rule as usize], &mut bound);
                         for &s in &bound {
                             next &= !(1u64 << (s & 63));
                         }
@@ -552,8 +604,8 @@ fn optimize_last_use_moves_u64(chunk: &mut Chunk) {
             match op {
                 Op::StoreLocal(s) => lin &= !(1u64 << (*s & 63)),
                 Op::LoadLocal(s) | Op::MoveLocal(s) => lin |= 1u64 << (*s & 63),
-                Op::MakeClosure { capture_slots, .. } | Op::MakeLazy { capture_slots, .. } => {
-                    for &s in capture_slots {
+                Op::MakeClosure(idx) | Op::MakeLazy(idx) => {
+                    for &s in &chunk.pools.closures[*idx as usize].capture_slots {
                         lin |= 1u64 << (s & 63);
                     }
                 }
@@ -577,20 +629,12 @@ fn optimize_last_use_moves_u64(chunk: &mut Chunk) {
                     *op = Op::MoveLocal(*s);
                 }
             }
-            Op::MakeClosure {
-                capture_slots,
-                move_captures,
-                ..
-            }
-            | Op::MakeLazy {
-                capture_slots,
-                move_captures,
-                ..
-            } => {
-                move_captures.resize(capture_slots.len(), false);
-                for (i, &s) in capture_slots.iter().enumerate() {
-                    let later_dup = capture_slots[i + 1..].contains(&s);
-                    move_captures[i] = !later_dup && (out & (1u64 << (s & 63))) == 0;
+            Op::MakeClosure(idx) | Op::MakeLazy(idx) => {
+                let desc = &mut chunk.pools.closures[*idx as usize];
+                desc.move_captures.resize(desc.capture_slots.len(), false);
+                for (i, &s) in desc.capture_slots.iter().enumerate() {
+                    let later_dup = desc.capture_slots[i + 1..].contains(&s);
+                    desc.move_captures[i] = !later_dup && (out & (1u64 << (s & 63))) == 0;
                 }
             }
             _ => {}
@@ -619,7 +663,15 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
         let mut changed = false;
         for pc in (0..n).rev() {
             let op = &chunk.code[pc];
-            compute_op_live_out(op, pc, &live_in, words, &mut scratch_out, &mut bound);
+            compute_op_live_out(
+                op,
+                &chunk.pools,
+                pc,
+                &live_in,
+                words,
+                &mut scratch_out,
+                &mut bound,
+            );
             if let Some(ref targets) = handler_targets {
                 for &target in &targets[pc] {
                     if let Some(t) = bit_row(&live_in, target, words) {
@@ -634,8 +686,8 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
             match op {
                 Op::StoreLocal(s) => bit_clear(&mut scratch_in, *s),
                 Op::LoadLocal(s) | Op::MoveLocal(s) => bit_set(&mut scratch_in, *s),
-                Op::MakeClosure { capture_slots, .. } | Op::MakeLazy { capture_slots, .. } => {
-                    for &s in capture_slots {
+                Op::MakeClosure(idx) | Op::MakeLazy(idx) => {
+                    for &s in &chunk.pools.closures[*idx as usize].capture_slots {
                         bit_set(&mut scratch_in, s);
                     }
                 }
@@ -659,20 +711,12 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
                     *op = Op::MoveLocal(*s);
                 }
             }
-            Op::MakeClosure {
-                capture_slots,
-                move_captures,
-                ..
-            }
-            | Op::MakeLazy {
-                capture_slots,
-                move_captures,
-                ..
-            } => {
-                move_captures.resize(capture_slots.len(), false);
-                for (i, &s) in capture_slots.iter().enumerate() {
-                    let later_dup = capture_slots[i + 1..].contains(&s);
-                    move_captures[i] = !later_dup && !bit_contains(out_row, s);
+            Op::MakeClosure(idx) | Op::MakeLazy(idx) => {
+                let desc = &mut chunk.pools.closures[*idx as usize];
+                desc.move_captures.resize(desc.capture_slots.len(), false);
+                for (i, &s) in desc.capture_slots.iter().enumerate() {
+                    let later_dup = desc.capture_slots[i + 1..].contains(&s);
+                    desc.move_captures[i] = !later_dup && !bit_contains(out_row, s);
                 }
             }
             _ => {}
@@ -921,6 +965,7 @@ struct Compiler<'a> {
     slot_overflow: Option<Pos>,
     code: Vec<Op>,
     positions: Vec<Pos>,
+    pools: ChunkPools,
     recur_targets: Vec<RecurTarget>,
     loop_binds_stack: Vec<RecurBind>,
     const_stack: Vec<ConstTask>,
@@ -962,6 +1007,7 @@ fn compile_chunk(
         slot_overflow: None,
         code: Vec::with_capacity(16),
         positions: Vec::with_capacity(16),
+        pools: ChunkPools::default(),
         recur_targets: Vec::with_capacity(2),
         loop_binds_stack: Vec::new(),
         const_stack: Vec::new(),
@@ -1019,6 +1065,7 @@ fn compile_chunk(
         locals_count: u16::try_from(c.max_slot).unwrap_or(u16::MAX),
         code: c.code,
         positions: c.positions,
+        pools: c.pools,
         source: None,
         has_effects,
     })
@@ -1106,17 +1153,16 @@ impl Compiler<'_> {
             locals_count: arity,
             code,
             positions,
+            pools: ChunkPools::default(),
             source: None,
             has_effects: false,
         });
-        self.emit(
-            Op::MakeClosure {
-                chunk_id,
-                capture_slots: Vec::new(),
-                move_captures: Vec::new(),
-            },
-            pos,
-        );
+        let desc_idx = self.pools.add_closure(ClosureDesc {
+            chunk_id,
+            capture_slots: Vec::new(),
+            move_captures: Vec::new(),
+        });
+        self.emit(Op::MakeClosure(desc_idx), pos);
     }
 
     fn mark_non_const(&mut self, id: ExprId, stack: &[ConstTask]) {
@@ -1404,10 +1450,10 @@ impl Compiler<'_> {
             Value::Float(x) => Op::LoadFloat(*x),
             Value::Bool(b) => Op::LoadBool(*b),
             Value::Char(c) => Op::LoadChar(*c),
-            Value::Text(s) => Op::LoadText(Arc::clone(s)),
+            Value::Text(s) => Op::LoadText(self.pools.add_string(Arc::clone(s))),
             Value::Unit => Op::LoadUnit,
             Value::Option(None) => Op::LoadNil,
-            _ => Op::LoadConst(val),
+            _ => Op::LoadConst(self.pools.add_const(val)),
         };
         self.emit(op, pos);
     }
@@ -1448,11 +1494,13 @@ impl Compiler<'_> {
             self.emit(Op::LoadBuiltin(b), pos);
         } else {
             if self.cmd_names.contains(&name) {
-                self.emit(Op::LoadCommand(self.ir.str_arc(name)), pos);
+                let idx = self.pools.add_string(self.ir.str_arc(name));
+                self.emit(Op::LoadCommand(idx), pos);
                 return;
             }
             if self.pipe_src_names.contains(&name) {
-                self.emit(Op::LoadPipeSource(self.ir.str_arc(name)), pos);
+                let idx = self.pools.add_string(self.ir.str_arc(name));
+                self.emit(Op::LoadPipeSource(idx), pos);
                 return;
             }
             if let Some(&(fn_idx, arity)) = self.pure_fn_indices.get(&name) {
@@ -1877,7 +1925,8 @@ impl Compiler<'_> {
                 self.emit(Op::LoadChar(ch), pos);
             }
             ExprNode::Text(s) => {
-                self.emit(Op::LoadText(self.ir.str_arc(s)), pos);
+                let idx = self.pools.add_string(self.ir.str_arc(s));
+                self.emit(Op::LoadText(idx), pos);
             }
             ExprNode::Unit => {
                 self.emit(Op::LoadUnit, pos);
@@ -1893,7 +1942,8 @@ impl Compiler<'_> {
                 elems_len,
             } => {
                 if let Some(val) = self.try_eval_const(id) {
-                    self.emit(Op::LoadConst(val), pos);
+                    let idx = self.pools.add_const(val);
+                    self.emit(Op::LoadConst(idx), pos);
                     return;
                 }
                 let items = self.ir.expr_slice(elems_start, elems_len);
@@ -1914,7 +1964,8 @@ impl Compiler<'_> {
                 elems_len,
             } => {
                 if let Some(val) = self.try_eval_const(id) {
-                    self.emit(Op::LoadConst(val), pos);
+                    let idx = self.pools.add_const(val);
+                    self.emit(Op::LoadConst(idx), pos);
                     return;
                 }
                 let items = self.ir.expr_slice(elems_start, elems_len);
@@ -1935,7 +1986,8 @@ impl Compiler<'_> {
                 pairs_len,
             } => {
                 if let Some(val) = self.try_eval_const(id) {
-                    self.emit(Op::LoadConst(val), pos);
+                    let idx = self.pools.add_const(val);
+                    self.emit(Op::LoadConst(idx), pos);
                     return;
                 }
                 let pairs = self.ir.expr_pair_slice(pairs_start, pairs_len);
@@ -1960,7 +2012,8 @@ impl Compiler<'_> {
                 fields_len,
             } => {
                 if let Some(val) = self.try_eval_const(id) {
-                    self.emit(Op::LoadConst(val), pos);
+                    let idx = self.pools.add_const(val);
+                    self.emit(Op::LoadConst(idx), pos);
                     return;
                 }
                 let fields = self.ir.field_expr_slice(fields_start, fields_len);
@@ -1968,8 +2021,9 @@ impl Compiler<'_> {
                 for &(name, _) in fields {
                     keys.push(self.ir.str_arc(name));
                 }
+                let idx = self.pools.add_field_list(keys);
                 stack.push(EmitTask::EmitOp {
-                    op: Op::MakeRecord(keys),
+                    op: Op::MakeRecord(idx),
                     pos,
                 });
                 for &(_, val) in fields.iter().rev() {
@@ -1980,8 +2034,9 @@ impl Compiler<'_> {
                 }
             }
             ExprNode::GetField { target, field } => {
+                let idx = self.pools.add_string(self.ir.str_arc(field));
                 stack.push(EmitTask::EmitOp {
-                    op: Op::GetField(self.ir.str_arc(field)),
+                    op: Op::GetField(idx),
                     pos,
                 });
                 stack.push(EmitTask::Expr {
@@ -1999,8 +2054,9 @@ impl Compiler<'_> {
                 for &(field, _) in updates {
                     keys.push(self.ir.str_arc(field));
                 }
+                let idx = self.pools.add_field_list(keys);
                 stack.push(EmitTask::EmitOp {
-                    op: Op::SetFields(keys),
+                    op: Op::SetFields(idx),
                     pos,
                 });
                 for &(_, val) in updates.iter().rev() {
@@ -2019,8 +2075,9 @@ impl Compiler<'_> {
                 field,
                 func,
             } => {
+                let idx = self.pools.add_string(self.ir.str_arc(field));
                 stack.push(EmitTask::EmitOp {
-                    op: Op::UpdateField(self.ir.str_arc(field)),
+                    op: Op::UpdateField(idx),
                     pos,
                 });
                 stack.push(EmitTask::Expr {
@@ -2037,7 +2094,8 @@ impl Compiler<'_> {
                 elems_len,
             } => {
                 if let Some(val) = self.try_eval_const(id) {
-                    self.emit(Op::LoadConst(val), pos);
+                    let idx = self.pools.add_const(val);
+                    self.emit(Op::LoadConst(idx), pos);
                     return;
                 }
                 let items = self.ir.expr_slice(elems_start, elems_len);
@@ -2059,7 +2117,8 @@ impl Compiler<'_> {
                 payload,
             } => {
                 if let Some(val) = self.try_eval_const(id) {
-                    self.emit(Op::LoadConst(val), pos);
+                    let idx = self.pools.add_const(val);
+                    self.emit(Op::LoadConst(idx), pos);
                     return;
                 }
                 let enum_name = self.ir.str_arc(self.ir.enum_def(enum_id).name);
@@ -2068,13 +2127,14 @@ impl Compiler<'_> {
                     .ir
                     .enum_variant_ordinal(enum_id, self.ir.str(tag))
                     .unwrap_or(0);
+                let idx = self.pools.add_variant(VariantDesc {
+                    enum_name,
+                    tag: tag_arc,
+                    ordinal,
+                    has_payload: payload.is_some(),
+                });
                 stack.push(EmitTask::EmitOp {
-                    op: Op::MakeVariant {
-                        enum_name,
-                        tag: tag_arc,
-                        ordinal,
-                        has_payload: payload.is_some(),
-                    },
+                    op: Op::MakeVariant(idx),
                     pos,
                 });
                 if let Some(inner) = payload {
@@ -2352,14 +2412,12 @@ impl Compiler<'_> {
                     body: PendingBody::Lambda(lam_id),
                     captures: capture_names,
                 });
-                self.emit(
-                    Op::MakeClosure {
-                        chunk_id,
-                        move_captures: vec![false; capture_slots.len()],
-                        capture_slots,
-                    },
-                    pos,
-                );
+                let desc_idx = self.pools.add_closure(ClosureDesc {
+                    chunk_id,
+                    move_captures: vec![false; capture_slots.len()],
+                    capture_slots,
+                });
+                self.emit(Op::MakeClosure(desc_idx), pos);
             }
             ExprNode::Lazy(body) => {
                 let mut free = Vec::new();
@@ -2378,14 +2436,12 @@ impl Compiler<'_> {
                     body: PendingBody::Thunk { body, pos },
                     captures: capture_names,
                 });
-                self.emit(
-                    Op::MakeLazy {
-                        chunk_id,
-                        move_captures: vec![false; capture_slots.len()],
-                        capture_slots,
-                    },
-                    pos,
-                );
+                let desc_idx = self.pools.add_closure(ClosureDesc {
+                    chunk_id,
+                    move_captures: vec![false; capture_slots.len()],
+                    capture_slots,
+                });
+                self.emit(Op::MakeLazy(desc_idx), pos);
             }
         }
     }
@@ -2446,9 +2502,10 @@ impl Compiler<'_> {
                     let new_root = rule.push(PatRuleNode::TypeCheck(bt.clone(), inner));
                     rule.root = new_root;
                 }
+                let rule_idx = self.pools.add_pat_rule(rule);
                 let fail_idx = self.emit(
                     Op::TryMatch {
-                        rule,
+                        rule: rule_idx,
                         fail_target: 0,
                     },
                     alt_pos,
@@ -2476,9 +2533,10 @@ impl Compiler<'_> {
                 rule.root = new_root;
             }
         }
+        let rule_idx = self.pools.add_pat_rule(rule);
         self.emit(
             Op::TryMatch {
-                rule,
+                rule: rule_idx,
                 fail_target: 0,
             },
             pat_pos,
@@ -2486,9 +2544,10 @@ impl Compiler<'_> {
     }
 
     fn emit_pat_rebind(&mut self, rule: &PatRule, pos: Pos) {
+        let rule_idx = self.pools.add_pat_rule(rule.clone());
         let fail = self.emit(
             Op::TryMatch {
-                rule: rule.clone(),
+                rule: rule_idx,
                 fail_target: 0,
             },
             pos,
@@ -3068,18 +3127,21 @@ mod variant_bytecode_tests {
         .expect("compile");
         assert!(chunks[0].code.iter().any(|op| matches!(
             op,
-            Op::MakeVariant {
-                enum_name,
-                tag,
-                ordinal: 1,
-                has_payload: true,
-            } if enum_name.as_ref() == "Event" && tag.as_ref() == "Num"
+            Op::MakeVariant(idx) if matches!(
+                &chunks[0].pools.variants[*idx as usize],
+                VariantDesc {
+                    enum_name,
+                    tag,
+                    ordinal: 1,
+                    has_payload: true,
+                } if enum_name.as_ref() == "Event" && tag.as_ref() == "Num"
+            )
         )));
         assert!(chunks[0].code.iter().any(|op| matches!(
             op,
             Op::TryMatch { rule, .. }
                 if matches!(
-                    rule.root_node(),
+                    chunks[0].pools.pat_rules[*rule as usize].root_node(),
                     PatRuleNode::Variant {
                         enum_name,
                         tag,
