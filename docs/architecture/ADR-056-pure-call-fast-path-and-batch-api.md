@@ -216,6 +216,6 @@ pure `klisp` UDF 10,000+ times). Today:
 - [ ] T3 Add 10,000-row `batch_10k` Criterion benchmark in `benches/function_cost.rs` (and C-ABI 10,000-row batch vs. single-row timing harness) verifying >= 30% per-row speedup (after: T2)
 - [x] G1 Pure fast path parity: `cargo test --all-features` passes pure `call` parity, error mapping, and IO rejection tests (after: T1)
 - [x] G2 Rust batch API: `cargo test --all-features` passes `call_batch` fail-fast, `call_batch_all` per-row outcomes, per-row fuel/memory reset, and cancellation tests (after: T1)
-- [ ] G3 C API and C++ parity: `cargo test --manifest-path klisp-capi/Cargo.toml` and C++ `ctest` pass `call_batch` and `call_batch_all` (after: T2)
+- [x] G3 C API and C++ parity: `cargo test --manifest-path klisp-capi/Cargo.toml` and C++ `ctest` pass `call_batch` and `call_batch_all` (after: T2)
 - [ ] G4 10,000-row benchmark: `batch_10k` and C-ABI 10k-row comparison measure >= 30% per-row wall-clock overhead reduction (after: T3)
 - [ ] G5 Full gates: `scripts/gates.sh` passes with updated callgraph baselines (after: T3)
