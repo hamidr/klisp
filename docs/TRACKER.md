@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 006
 
-**Next ADR number:** 055
+**Next ADR number:** 056
 
 ## PRDs
 
@@ -76,3 +76,4 @@ document, then regenerate.
 | [ADR-052](architecture/ADR-052-bytes-type-and-builtins.md) | First-class bytes type, builtins, keys, codecs, and C ABI | implemented | 10/10 | ADR-032, ADR-047, ADR-050 | Add immutable bytes type with Key/Ord, core bytes/* builtins, #klisp/bytes EDN codec, and klisp-capi bindings |  |
 | [ADR-053](architecture/ADR-053-capi-pure-host-functions-and-dialect-artifacts.md) | C API pure host functions and dialect-bound artifact loading | implemented | 9/9 | ADR-031, ADR-037, ADR-050, ADR-052 | Expose Dialect::pure_fn, HostCallContext, and from_artifact_text_with_dialect in klisp-capi and klisp.hpp |  |
 | [ADR-054](architecture/ADR-054-host-defined-io-capability-tags.md) | Host-defined IO capability tags in effect rows, contracts, and C ABI | implemented | 9/9 | ADR-022, ADR-032, ADR-038, ADR-039, ADR-045, ADR-053 | Add fail-closed host-defined IO capability tags across EffectRow, defsig, contracts, artifacts, and klisp-capi |  |
+| [ADR-055](architecture/ADR-055-dynamic-values-and-typed-decoding.md) | First-class dyn values, typed (decode T expr), and opaque dyn decoders | proposed | 0/9 | ADR-021, ADR-032, ADR-047, ADR-050, ADR-052, ADR-053 | Add JSON-like dyn type, iterative (decode T expr) returning Result, opaque dyn decoders, and klisp-capi bindings |  |
