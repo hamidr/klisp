@@ -1656,6 +1656,21 @@ impl CompiledFn {
         )
     }
 
+    #[doc(hidden)]
+    pub fn with_batch_runner<R>(
+        &self,
+        limits: &Limits<'_>,
+        run: impl FnOnce(&mut BatchRunner<'_, '_>) -> R,
+    ) -> R {
+        let mut runner = BatchRunner {
+            func: self,
+            limits,
+            machine: eval::Machine::with_used(&self.program, limits, 0),
+            scratch: eval::ScratchGuard::take(),
+        };
+        run(&mut runner)
+    }
+
     /// Invokes a captured pure [`Func`] with `args` under per-element `limits`.
     pub fn apply_func(&self, func: &Func, args: &[Value], limits: &Limits<'_>) -> CallOutcome {
         let mut m = eval::Machine::with_used(&self.program, limits, 0);
@@ -1681,5 +1696,59 @@ impl CompiledFn {
         limits: &ChainLimits<'_>,
     ) -> StepOutcome {
         io::drive_step_func(&self.program, func, args.to_vec(), journal, limits)
+    }
+}
+
+#[doc(hidden)]
+pub struct BatchRunner<'f, 'l> {
+    func: &'f CompiledFn,
+    limits: &'l Limits<'l>,
+    machine: eval::Machine<'f, 'l>,
+    scratch: eval::ScratchGuard,
+}
+
+impl<'f, 'l> BatchRunner<'f, 'l> {
+    #[inline]
+    pub fn is_io(&self) -> bool {
+        self.func.signature.effects.io
+    }
+
+    #[inline]
+    pub fn io_error(&self) -> CallError {
+        CompiledFn::io_function_error()
+    }
+
+    #[inline]
+    pub fn eval_row(&mut self, args: &[Value]) -> CallOutcome {
+        if self.func.signature.effects.io {
+            return CallOutcome {
+                result: Err(CompiledFn::io_function_error()),
+                fuel_used: 0,
+            };
+        }
+        if self.machine.has_cancel && (self.limits.cancel)() {
+            self.machine.reset_for_next_row();
+            self.scratch.clear();
+            return CallOutcome {
+                result: Err(CallError::Cancelled),
+                fuel_used: 0,
+            };
+        }
+        if let Err(error) = self.func.check_args(args) {
+            self.machine.reset_for_next_row();
+            self.scratch.clear();
+            return CallOutcome {
+                result: Err(error),
+                fuel_used: 0,
+            };
+        }
+        let row_res = self.machine.call_top_batch_row(args, &mut self.scratch);
+        let fuel_used = self.machine.used;
+        self.machine.reset_for_next_row();
+        let result = match row_res {
+            Ok(val) => Ok(eval::wrap_optional(val, self.func.signature.ret_optional)),
+            Err(stop) => Err(eval::map_stop(stop)),
+        };
+        CallOutcome { result, fuel_used }
     }
 }

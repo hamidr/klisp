@@ -18,8 +18,8 @@
 //! Only the declare cases, all of them:
 //!   KLISP_RUN_BENCH=1 cargo bench --bench function_cost --features macros,modules -- compile/
 
-use criterion::{criterion_group, criterion_main, Criterion};
-use klisp::{declare, Limits, Value};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use klisp::{declare, ChainLimits, Journal, Limits, Value};
 use std::hint::black_box;
 
 const TIER: &str = r#"(fn [score]
@@ -307,6 +307,68 @@ fn bench_hot_loops(c: &mut Criterion, limits: &Limits<'_>) {
     group.finish();
 }
 
+const BATCH_ROWS: usize = 10_000;
+
+fn bench_batch_10k(
+    c: &mut Criterion,
+    adult: &klisp::CompiledFn,
+    tier: &klisp::CompiledFn,
+    limits: &Limits<'_>,
+) {
+    let adult_rows: Vec<[Value; 1]> = (0..BATCH_ROWS)
+        .map(|i| [Value::Int((i % 100) as i64)])
+        .collect();
+    let tier_rows: Vec<[Value; 1]> = (0..BATCH_ROWS)
+        .map(|i| [Value::Int((i % 120) as i64)])
+        .collect();
+
+    let mut group = c.benchmark_group("batch_10k");
+    group.throughput(Throughput::Elements(BATCH_ROWS as u64));
+
+    for (name, func, rows) in [("adult", adult, &adult_rows), ("tier", tier, &tier_rows)] {
+        group.bench_with_input(
+            BenchmarkId::new("single_step_baseline", name),
+            rows,
+            |b, rows| {
+                b.iter(|| {
+                    let mut fuel = 0u64;
+                    for row in black_box(rows) {
+                        let out = func.step(row, &Journal::new(), &ChainLimits::new(*limits));
+                        fuel += out.fuel_used;
+                        let _ = black_box(out.result);
+                    }
+                    fuel
+                })
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("single_call_fast_path", name),
+            rows,
+            |b, rows| {
+                b.iter(|| {
+                    let mut fuel = 0u64;
+                    for row in black_box(rows) {
+                        let out = func.call(row, limits);
+                        fuel += out.fuel_used;
+                        let _ = black_box(out.result);
+                    }
+                    fuel
+                })
+            },
+        );
+        group.bench_with_input(BenchmarkId::new("call_batch", name), rows, |b, rows| {
+            b.iter(|| {
+                let out = func.call_batch(black_box(rows), limits);
+                let fuel = out.total_fuel_used;
+                let _ = black_box(out.result);
+                fuel
+            })
+        });
+    }
+
+    group.finish();
+}
+
 fn bench_function_cost(c: &mut Criterion) {
     if std::env::var("KLISP_RUN_BENCH").is_err() {
         eprintln!("function_cost: skipping (set KLISP_RUN_BENCH=1)");
@@ -377,6 +439,7 @@ fn bench_function_cost(c: &mut Criterion) {
     }
     compile.finish();
 
+    bench_batch_10k(c, &adult, &tier, &limits);
     bench_hot_loops(c, &limits);
 }
 

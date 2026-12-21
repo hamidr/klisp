@@ -6,6 +6,10 @@ pub struct BudgetExceeded;
 pub trait Budget {
     fn charge(&self, bytes: usize) -> Result<(), BudgetExceeded>;
     fn release(&self, bytes: usize);
+    #[doc(hidden)]
+    fn is_unlimited(&self) -> bool {
+        false
+    }
 }
 
 /// No-op [`Budget`] implementation that imposes no memory limit.
@@ -18,10 +22,24 @@ impl Budget for Unlimited {
     }
 
     fn release(&self, _bytes: usize) {}
+
+    fn is_unlimited(&self) -> bool {
+        true
+    }
 }
 
 fn never_cancelled() -> bool {
     false
+}
+
+static NEVER_CANCELLED_FN: fn() -> bool = never_cancelled;
+
+#[inline]
+pub(crate) fn is_never_cancelled(cancel: &dyn Fn() -> bool) -> bool {
+    std::ptr::eq(
+        (cancel as *const dyn Fn() -> bool).cast::<()>(),
+        (&raw const NEVER_CANCELLED_FN).cast::<()>(),
+    )
 }
 
 /// Number of evaluation steps between polls of the [`Limits::cancel`] callback.
@@ -50,7 +68,7 @@ impl Limits<'static> {
             fuel,
             max_depth: DEFAULT_MAX_DEPTH,
             max_pipe_operators: DEFAULT_MAX_PIPE_OPERATORS,
-            cancel: &never_cancelled,
+            cancel: &NEVER_CANCELLED_FN,
             budget: &Unlimited,
         }
     }

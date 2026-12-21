@@ -1,8 +1,10 @@
 use std::ptr;
 use std::slice;
+use std::sync::Arc;
 
 use klisp::Value;
 
+use crate::args::slice_arg;
 use crate::compiled_fn::klisp_compiled_fn;
 use crate::error::klisp_error;
 use crate::guard::status_guard;
@@ -33,22 +35,55 @@ unsafe fn clear_out_slice<'a, T>(
     Ok(slice)
 }
 
-unsafe fn batch_args(
+unsafe fn batch_arg_handles<'a>(
     args: *const *const klisp_value,
     row_count: usize,
     arity: usize,
-) -> Result<Vec<Value>, klisp_error> {
+) -> Result<&'a [*const klisp_value], klisp_error> {
     let total_args = row_count
         .checked_mul(arity)
         .ok_or_else(|| klisp_error::invalid_argument("row_count * arity overflows usize"))?;
-    unsafe { values_arg(args, total_args, "args") }
+    let handles = unsafe { slice_arg(args, total_args, "args") }?;
+    for (index, &handle) in handles.iter().enumerate() {
+        if handle.is_null() {
+            return Err(klisp_error::invalid_argument(format!(
+                "args[{index}] is null"
+            )));
+        }
+    }
+    Ok(handles)
 }
 
-fn row_slices(flat_args: &[Value], row_count: usize, arity: usize) -> Vec<&[Value]> {
-    if arity == 0 {
-        vec![&[][..]; row_count]
-    } else {
-        flat_args.chunks_exact(arity).collect()
+unsafe fn eval_row_handles(
+    runner: &mut klisp::BatchRunner<'_, '_>,
+    handles: &[*const klisp_value],
+    row: usize,
+    arity: usize,
+    row_buf: &mut Vec<Value>,
+) -> klisp::CallOutcome {
+    match arity {
+        0 => runner.eval_row(&[]),
+        1 => {
+            let val = unsafe { (&*handles[row]).value() };
+            runner.eval_row(slice::from_ref(val))
+        }
+        _ => {
+            let base = row * arity;
+            row_buf.clear();
+            for &handle in &handles[base..base + arity] {
+                row_buf.push(unsafe { (&*handle).value().clone() });
+            }
+            runner.eval_row(row_buf)
+        }
+    }
+}
+
+unsafe fn free_partial_results(out_results: &mut [*mut klisp_value], produced: usize) {
+    for slot in &mut out_results[..produced] {
+        if !slot.is_null() {
+            drop(unsafe { Arc::from_raw(slot.cast_const()) });
+            *slot = ptr::null_mut();
+        }
     }
 }
 
@@ -162,20 +197,39 @@ pub unsafe extern "C" fn klisp_compiled_fn_call_batch(
             write_if_present(out_total_fuel_used, 0);
             let out_results = clear_out_slice(out_results, row_count, "out_results")?;
             let function = handle_arg(function, "function")?.function();
-            let flat_args = batch_args(args, row_count, arity)?;
-            let rows = row_slices(&flat_args, row_count, arity);
-            let outcome = apply_limits(limits, |l| function.call_batch(&rows, l));
-            write_if_present(out_total_fuel_used, outcome.total_fuel_used);
-            match outcome.result {
-                Ok(values) => {
-                    for (slot, value) in out_results.iter_mut().zip(values) {
-                        *slot = klisp_value::into_raw(value);
+            let arg_handles = batch_arg_handles(args, row_count, arity)?;
+            let mut total_fuel_used: u64 = 0;
+            let mut row_buf = if arity > 1 {
+                Vec::with_capacity(arity)
+            } else {
+                Vec::new()
+            };
+            let result = apply_limits(limits, |l| {
+                function.with_batch_runner(l, |runner| {
+                    if runner.is_io() {
+                        return Err((0usize, runner.io_error()));
+                    }
+                    for row in 0..row_count {
+                        let outcome =
+                            eval_row_handles(runner, arg_handles, row, arity, &mut row_buf);
+                        total_fuel_used = total_fuel_used.saturating_add(outcome.fuel_used);
+                        match outcome.result {
+                            Ok(value) => out_results[row] = klisp_value::into_raw(value),
+                            Err(error) => {
+                                free_partial_results(out_results, row);
+                                return Err((row, error));
+                            }
+                        }
                     }
                     Ok(())
-                }
-                Err(batch_err) => {
-                    write_if_present(out_failed_row, batch_err.row);
-                    Err(klisp_error::from(batch_err.error))
+                })
+            });
+            write_if_present(out_total_fuel_used, total_fuel_used);
+            match result {
+                Ok(()) => Ok(()),
+                Err((row, error)) => {
+                    write_if_present(out_failed_row, row);
+                    Err(klisp_error::from(error))
                 }
             }
         })
@@ -222,21 +276,29 @@ pub unsafe extern "C" fn klisp_compiled_fn_call_batch_all(
             let out_results = out_results?;
             let out_row_errors = out_row_errors?;
             let function = handle_arg(function, "function")?.function();
-            let flat_args = batch_args(args, row_count, arity)?;
-            let rows = row_slices(&flat_args, row_count, arity);
-            let outcomes = apply_limits(limits, |l| function.call_batch_all(&rows, l));
+            let arg_handles = batch_arg_handles(args, row_count, arity)?;
             let mut total_fuel_used: u64 = 0;
-            for ((res_slot, err_slot), outcome) in out_results
-                .iter_mut()
-                .zip(out_row_errors.iter_mut())
-                .zip(outcomes)
-            {
-                total_fuel_used = total_fuel_used.saturating_add(outcome.fuel_used);
-                match outcome.result {
-                    Ok(value) => *res_slot = klisp_value::into_raw(value),
-                    Err(error) => *err_slot = Box::into_raw(Box::new(klisp_error::from(error))),
-                }
-            }
+            let mut row_buf = if arity > 1 {
+                Vec::with_capacity(arity)
+            } else {
+                Vec::new()
+            };
+            apply_limits(limits, |l| {
+                function.with_batch_runner(l, |runner| {
+                    for row in 0..row_count {
+                        let outcome =
+                            eval_row_handles(runner, arg_handles, row, arity, &mut row_buf);
+                        total_fuel_used = total_fuel_used.saturating_add(outcome.fuel_used);
+                        match outcome.result {
+                            Ok(value) => out_results[row] = klisp_value::into_raw(value),
+                            Err(error) => {
+                                out_row_errors[row] =
+                                    Box::into_raw(Box::new(klisp_error::from(error)))
+                            }
+                        }
+                    }
+                })
+            });
             write_if_present(out_total_fuel_used, total_fuel_used);
             Ok(())
         })

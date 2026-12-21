@@ -41,14 +41,14 @@ thread_local! {
 
 const MAX_SCRATCH_CAP: usize = 64;
 
-struct ScratchGuard {
+pub(crate) struct ScratchGuard {
     frames: Vec<CallFrame>,
     stack: Vec<Value>,
     locals: Vec<Value>,
 }
 
 impl ScratchGuard {
-    fn take() -> Self {
+    pub(crate) fn take() -> Self {
         VM_SCRATCH
             .try_with(|cell| {
                 if let Ok(mut s) = cell.try_borrow_mut() {
@@ -72,7 +72,7 @@ impl ScratchGuard {
             })
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.frames.clear();
         self.stack.clear();
         self.locals.clear();
@@ -725,6 +725,8 @@ fn scan_boundary_value(val: &Value) -> bool {
 pub(crate) struct Machine<'p, 'l> {
     program: &'p Program,
     may_create_lazy: bool,
+    pub(crate) has_budget: bool,
+    pub(crate) has_cancel: bool,
     limits: &'l Limits<'l>,
     pub(crate) used: u64,
     charged: usize,
@@ -788,7 +790,7 @@ pub(crate) fn eval_pure_batch<R: AsRef<[Value]>>(
     let mut m = Machine::with_used(program, limits, 0);
     let mut scratch = ScratchGuard::take();
     for (row, args_ref) in rows.iter().enumerate() {
-        if (limits.cancel)() {
+        if m.has_cancel && (limits.cancel)() {
             m.reset_for_next_row();
             scratch.clear();
             return crate::BatchCallOutcome {
@@ -808,10 +810,9 @@ pub(crate) fn eval_pure_batch<R: AsRef<[Value]>>(
                 total_fuel_used,
             };
         }
-        let row_res = m.call_top_slice_with_scratch(args, &mut scratch);
+        let row_res = m.call_top_batch_row(args, &mut scratch);
         total_fuel_used = total_fuel_used.saturating_add(m.used);
         m.reset_for_next_row();
-        scratch.clear();
         match row_res {
             Ok(val) => out.push(wrap_optional(val, ret_optional)),
             Err(stop) => {
@@ -845,7 +846,7 @@ pub(crate) fn eval_pure_batch_all<R: AsRef<[Value]>>(
     let mut m = Machine::with_used(program, limits, 0);
     let mut scratch = ScratchGuard::take();
     for args_ref in rows {
-        if (limits.cancel)() {
+        if m.has_cancel && (limits.cancel)() {
             out.push(crate::CallOutcome {
                 result: Err(crate::CallError::Cancelled),
                 fuel_used: 0,
@@ -860,10 +861,9 @@ pub(crate) fn eval_pure_batch_all<R: AsRef<[Value]>>(
             });
             continue;
         }
-        let row_res = m.call_top_slice_with_scratch(args, &mut scratch);
+        let row_res = m.call_top_batch_row(args, &mut scratch);
         let fuel_used = m.used;
         m.reset_for_next_row();
-        scratch.clear();
         let result = match row_res {
             Ok(val) => Ok(wrap_optional(val, ret_optional)),
             Err(stop) => Err(map_stop(stop)),
@@ -895,6 +895,8 @@ impl<'p, 'l> Machine<'p, 'l> {
         Machine {
             program,
             may_create_lazy: program.chunks.may_create_lazy(),
+            has_budget: !limits.budget.is_unlimited(),
+            has_cancel: !crate::budget::is_never_cancelled(limits.cancel),
             limits,
             used,
             charged: 0,
@@ -919,8 +921,10 @@ impl<'p, 'l> Machine<'p, 'l> {
     }
 
     pub(crate) fn release_all(&mut self) {
-        self.limits.budget.release(self.charged);
-        self.charged = 0;
+        if self.charged != 0 {
+            self.limits.budget.release(self.charged);
+            self.charged = 0;
+        }
     }
 
     pub(crate) fn reset_for_next_row(&mut self) {
@@ -951,7 +955,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         self.call_top_slice_with_scratch(args, &mut scratch)
     }
 
-    fn call_top_slice_with_scratch(
+    pub(crate) fn call_top_slice_with_scratch(
         &mut self,
         args: &[Value],
         scratch: &mut ScratchGuard,
@@ -963,6 +967,206 @@ impl<'p, 'l> Machine<'p, 'l> {
             Pos::default(),
             scratch,
         )
+    }
+
+    pub(crate) fn call_top_batch_row(
+        &mut self,
+        args: &[Value],
+        scratch: &mut ScratchGuard,
+    ) -> Result<Value, Stop> {
+        if self.depth >= self.limits.max_depth {
+            return body_error("recursion too deep", Pos::default());
+        }
+        let chunk_id = self.program.entry_chunk;
+        let Some(chunk) = self.program.chunks.get(chunk_id as usize) else {
+            return body_error("invalid bytecode chunk id", Pos::default());
+        };
+        if usize::from(chunk.params_count) != args.len() {
+            return body_error(
+                format!(
+                    "expected {} arguments, found {}",
+                    chunk.params_count,
+                    args.len()
+                ),
+                Pos::default(),
+            );
+        }
+        let total = usize::from(chunk.locals_count).max(args.len());
+        self.alloc_values(total)?;
+
+        let locals = &mut scratch.locals;
+        if locals.len() == total {
+            for (slot, arg) in locals.iter_mut().zip(args.iter()) {
+                *slot = arg.clone();
+            }
+            for slot in &mut locals[args.len()..] {
+                *slot = Value::nil();
+            }
+        } else {
+            locals.clear();
+            if locals.capacity() < total {
+                locals.reserve(total - locals.capacity());
+            }
+            locals.extend_from_slice(args);
+            locals.resize(total, Value::nil());
+        }
+
+        let stack = &mut scratch.stack;
+        stack.clear();
+        let mut pc = 0usize;
+        let code = &chunk.code;
+        let positions = &chunk.positions;
+
+        loop {
+            self.spend(1)?;
+            let op = &code[pc];
+            let pos = positions[pc];
+            match op {
+                Op::LoadInt(n) => {
+                    pc += 1;
+                    stack.push(Value::Int(*n));
+                }
+                Op::LoadFloat(x) => {
+                    pc += 1;
+                    stack.push(Value::Float(*x));
+                }
+                Op::LoadBool(b) => {
+                    pc += 1;
+                    stack.push(Value::Bool(*b));
+                }
+                Op::LoadChar(c) => {
+                    pc += 1;
+                    stack.push(Value::Char(*c));
+                }
+                Op::LoadText(s) => {
+                    pc += 1;
+                    stack.push(Value::Text(Arc::clone(s)));
+                }
+                Op::LoadUnit => {
+                    pc += 1;
+                    stack.push(Value::Unit);
+                }
+                Op::LoadNil => {
+                    pc += 1;
+                    stack.push(Value::nil());
+                }
+                Op::LoadConst(v) => {
+                    pc += 1;
+                    stack.push(v.clone());
+                }
+                Op::LoadLocal(slot) => {
+                    pc += 1;
+                    stack.push(locals[usize::from(*slot)].clone());
+                }
+                Op::MoveLocal(slot) => {
+                    pc += 1;
+                    let v = std::mem::replace(&mut locals[usize::from(*slot)], Value::nil());
+                    stack.push(v);
+                }
+                Op::StoreLocal(slot) => {
+                    pc += 1;
+                    let v = stack.pop().expect("operand on stack");
+                    locals[usize::from(*slot)] = v;
+                }
+                Op::Jump(target) => {
+                    pc = *target as usize;
+                }
+                Op::JumpIfFalse(target) => {
+                    if let Some(Value::Bool(b)) = stack.last() {
+                        let b = *b;
+                        stack.pop();
+                        pc = if b { pc + 1 } else { *target as usize };
+                    } else {
+                        self.used -= 1;
+                        return self.finish_batch_row_in_vm(chunk_id, pc, scratch);
+                    }
+                }
+                Op::CallBuiltin(b, argc) => {
+                    let count = usize::from(*argc);
+                    let split = stack.len() - count;
+                    if let Some(res) = self.try_builtin_slice(*b, &stack[split..], pos) {
+                        match res {
+                            Ok(val) => {
+                                if count > 0 {
+                                    stack[split] = val;
+                                    stack.truncate(split + 1);
+                                } else {
+                                    stack.push(val);
+                                }
+                                pc += 1;
+                            }
+                            Err(stop) => {
+                                stack.clear();
+                                return Err(Self::attach_chunk_source(chunk, stop));
+                            }
+                        }
+                    } else {
+                        self.used -= 1;
+                        return self.finish_batch_row_in_vm(chunk_id, pc, scratch);
+                    }
+                }
+                Op::TailCallBuiltin(b, argc) if !self.may_create_lazy => {
+                    let count = usize::from(*argc);
+                    let split = stack.len() - count;
+                    if let Some(res) = self.try_builtin_slice(*b, &stack[split..], pos) {
+                        stack.clear();
+                        return res.map_err(|stop| Self::attach_chunk_source(chunk, stop));
+                    }
+                    self.used -= 1;
+                    return self.finish_batch_row_in_vm(chunk_id, pc, scratch);
+                }
+                Op::Return if !self.may_create_lazy => {
+                    let res = stack.pop().expect("return value on stack");
+                    stack.clear();
+                    return Ok(res);
+                }
+                _ => {
+                    self.used -= 1;
+                    return self.finish_batch_row_in_vm(chunk_id, pc, scratch);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn attach_chunk_source(chunk: &Chunk, stop: Stop) -> Stop {
+        match stop {
+            Stop::Body(reason, pos, None) => Stop::Body(reason, pos, chunk.source.clone()),
+            other => other,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_batch_row_in_vm(
+        &mut self,
+        chunk_id: u32,
+        pc: usize,
+        scratch: &mut ScratchGuard,
+    ) -> Result<Value, Stop> {
+        let locals = std::mem::take(&mut scratch.locals);
+        let base_depth = self.depth;
+        self.depth += 1;
+        scratch.frames.push(CallFrame::Bytecode {
+            chunk_id,
+            pc,
+            locals,
+            stack_base: 0,
+            handlers: Vec::new(),
+        });
+        let res = self
+            .exec_frames(&mut scratch.frames, &mut scratch.stack, base_depth)
+            .map_err(|stop| self.attach_source(&scratch.frames, stop));
+        for f in scratch.frames.drain(..) {
+            self.release_frame_owned(f);
+        }
+        scratch.stack.clear();
+        if self.spare_locals.capacity() > scratch.locals.capacity() {
+            scratch.locals = std::mem::take(&mut self.spare_locals);
+        }
+        self.depth = base_depth;
+        res
     }
 
     pub(crate) fn call_top_step(&mut self, args: Vec<Value>) -> Result<VmStep, Stop> {
@@ -1061,7 +1265,16 @@ impl<'p, 'l> Machine<'p, 'l> {
         }
     }
 
+    #[inline]
     pub(crate) fn spend(&mut self, n: u64) -> Result<(), Stop> {
+        if !self.has_cancel {
+            self.used = self.used.saturating_add(n);
+            if self.used > self.limits.fuel {
+                self.used = self.limits.fuel;
+                return Err(Stop::Fuel);
+            }
+            return Ok(());
+        }
         let before = self.used / CANCEL_POLL_STEPS;
         self.used = self.used.saturating_add(n);
         if self.used > self.limits.fuel {
@@ -1074,7 +1287,11 @@ impl<'p, 'l> Machine<'p, 'l> {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn alloc(&mut self, bytes: usize) -> Result<(), Stop> {
+        if !self.has_budget {
+            return Ok(());
+        }
         self.limits.budget.charge(bytes).map_err(|_| Stop::Memory)?;
         self.charged += bytes;
         Ok(())
@@ -1363,6 +1580,9 @@ impl<'p, 'l> Machine<'p, 'l> {
     }
 
     fn release_frame(&mut self, frame: &CallFrame) {
+        if !self.has_budget {
+            return;
+        }
         if let CallFrame::Bytecode { locals, .. } = frame {
             let bytes = locals.len().saturating_mul(std::mem::size_of::<Value>());
             self.limits.budget.release(bytes);
@@ -1372,9 +1592,11 @@ impl<'p, 'l> Machine<'p, 'l> {
 
     fn release_frame_owned(&mut self, frame: CallFrame) {
         if let CallFrame::Bytecode { mut locals, .. } = frame {
-            let bytes = locals.len().saturating_mul(std::mem::size_of::<Value>());
-            self.limits.budget.release(bytes);
-            self.charged = self.charged.saturating_sub(bytes);
+            if self.has_budget {
+                let bytes = locals.len().saturating_mul(std::mem::size_of::<Value>());
+                self.limits.budget.release(bytes);
+                self.charged = self.charged.saturating_sub(bytes);
+            }
             if locals.capacity() > self.spare_locals.capacity()
                 && locals.capacity() <= MAX_SCRATCH_CAP
             {

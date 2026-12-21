@@ -156,14 +156,18 @@ pub(crate) unsafe fn values_arg(
     what: &str,
 ) -> Result<Vec<Value>, klisp_error> {
     let handles = unsafe { slice_arg(items, len, what) }?;
-    handles
-        .iter()
-        .enumerate()
-        .map(|(index, handle)| {
-            unsafe { value_arg(*handle, &format!("{what}[{index}]")) }
-                .map(|value| value.value().clone())
-        })
-        .collect()
+    let mut out = Vec::with_capacity(handles.len());
+    for (index, &handle) in handles.iter().enumerate() {
+        match unsafe { handle.as_ref() } {
+            Some(value) => out.push(value.value().clone()),
+            None => {
+                return Err(klisp_error::invalid_argument(format!(
+                    "{what}[{index}] is null"
+                )));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Runs `body` under the status guard and writes the value it builds to
