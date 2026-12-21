@@ -33,6 +33,22 @@ use predicates::{clojure_hint, is_equatable_id, is_equatable_open_id};
 
 pub(crate) type RecoverPatTypes = BTreeMap<PatId, crate::signature::BoundaryType>;
 pub(crate) type EffectfulLambdas = BTreeSet<LambdaId>;
+pub(crate) type ExprDynSchemas = BTreeMap<ExprId, u32>;
+
+fn intern_decode_error_type(arena: &mut TypeArena) -> TypeId {
+    let expected = arena.intern_name("expected");
+    let found = arena.intern_name("found");
+    let path = arena.intern_name("path");
+    let list_text = arena.intern_list(TypeId::TEXT);
+    arena.intern_record_sorted(
+        &[
+            (expected, TypeId::TEXT),
+            (found, TypeId::TEXT),
+            (path, list_text),
+        ],
+        None,
+    )
+}
 
 #[derive(Debug)]
 pub(crate) struct TypeError {
@@ -76,6 +92,9 @@ pub(crate) struct Inferred {
     pub(crate) recover_pat_types: BTreeMap<PatId, crate::signature::BoundaryType>,
     pub(crate) effectful_lambdas: BTreeSet<LambdaId>,
     pub(crate) used_specialized_commands: Vec<String>,
+    pub(crate) dyn_schemas: Vec<crate::decode::DynSchema>,
+    pub(crate) expr_dyn_schemas: ExprDynSchemas,
+    pub(crate) used_opaque_codecs: Vec<String>,
 }
 
 #[cfg(test)]
@@ -104,6 +123,9 @@ pub(crate) struct ModuleInferred {
     pub(crate) recover_pat_types: BTreeMap<PatId, crate::signature::BoundaryType>,
     pub(crate) effectful_lambdas: BTreeSet<LambdaId>,
     pub(crate) used_specialized_commands: Vec<String>,
+    pub(crate) dyn_schemas: Vec<crate::decode::DynSchema>,
+    pub(crate) expr_dyn_schemas: ExprDynSchemas,
+    pub(crate) used_opaque_codecs: Vec<String>,
 }
 
 #[cfg(all(test, feature = "modules"))]
@@ -277,6 +299,8 @@ struct Checker<'a, 'b, 'g> {
     pipe_sources: &'a [crate::io::CommandSig],
     pure_fns: &'a [crate::io::CommandSig],
     known_io_caps: BTreeSet<String>,
+    opaque_codecs: BTreeSet<String>,
+    codec_sites: Vec<(ExprId, TypeId, Pos, Option<usize>, &'static str)>,
     #[cfg(feature = "modules")]
     defs: BTreeMap<StrId, Scheme>,
     #[cfg(feature = "modules")]
@@ -459,6 +483,16 @@ enum ExprFrame {
     FinallyAfterCleanup,
     TryAfter {
         inner_pos: Pos,
+        pos: Pos,
+    },
+    DecodeAfter {
+        expr_id: ExprId,
+        target_ty: TypeId,
+        arg_pos: Pos,
+        pos: Pos,
+    },
+    EncodeAfter {
+        expr_id: ExprId,
         pos: Pos,
     },
     RecoverAfterBody {
@@ -859,6 +893,7 @@ pub(crate) fn check_lambda(
 ) -> Result<Inferred, TypeError> {
     let mut none = crate::budget::CompileBudgetGuard::new(None);
     let empty_caps = BTreeSet::new();
+    let empty_codecs = BTreeSet::new();
     check_lambda_with_limits(
         ir,
         aliases,
@@ -871,6 +906,7 @@ pub(crate) fn check_lambda(
         pipe_sources,
         pure_fns,
         &empty_caps,
+        &empty_codecs,
         None,
     )
 }
@@ -888,6 +924,7 @@ pub(crate) fn check_lambda_with_limits(
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
     dialect_io_caps: &BTreeSet<String>,
+    opaque_codecs: &BTreeSet<String>,
     contract: Option<&crate::contract::SignatureContract>,
 ) -> Result<Inferred, TypeError> {
     let lam = ir.lambda(root);
@@ -911,6 +948,8 @@ pub(crate) fn check_lambda_with_limits(
         pipe_sources,
         pure_fns,
         known_io_caps,
+        opaque_codecs: opaque_codecs.clone(),
+        codec_sites: Vec::new(),
         #[cfg(feature = "modules")]
         defs: BTreeMap::new(),
         #[cfg(feature = "modules")]
@@ -956,6 +995,7 @@ pub(crate) fn check_lambda_with_limits(
     }
     c.settle()?;
     c.check_type_budget(root_pos)?;
+    let (dyn_schemas, expr_dyn_schemas, used_opaque_codecs) = c.resolve_codec_sites()?;
     let effectful_lambdas = c.resolve_effectful_sites();
     let resolved = c.infer.resolve_id(ty);
     match c.infer.arena.node(resolved) {
@@ -987,6 +1027,9 @@ pub(crate) fn check_lambda_with_limits(
                 recover_pat_types: c.recover_pat_types,
                 effectful_lambdas,
                 used_specialized_commands: c.used_specialized_commands.into_iter().collect(),
+                dyn_schemas,
+                expr_dyn_schemas,
+                used_opaque_codecs,
             })
         }
         _ => Err(TypeError {
@@ -1014,6 +1057,7 @@ pub(crate) fn check_module_defs_with_limits(
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
     dialect_io_caps: &BTreeSet<String>,
+    opaque_codecs: &BTreeSet<String>,
     target_contract: Option<(&str, &crate::contract::SignatureContract)>,
 ) -> Result<ModuleInferred, TypeError> {
     validate_command_sigs(
@@ -1058,6 +1102,8 @@ pub(crate) fn check_module_defs_with_limits(
         pipe_sources,
         pure_fns,
         known_io_caps,
+        opaque_codecs: opaque_codecs.clone(),
+        codec_sites: Vec::new(),
         defs: BTreeMap::new(),
         def_sources,
         private_defs,
@@ -1289,16 +1335,54 @@ pub(crate) fn check_module_defs_with_limits(
             }
         }
     }
+    let (dyn_schemas, expr_dyn_schemas, used_opaque_codecs) = c.resolve_codec_sites()?;
     Ok(ModuleInferred {
         arena: c.infer.arena,
         defs: out,
         recover_pat_types: c.recover_pat_types,
         effectful_lambdas,
         used_specialized_commands: c.used_specialized_commands.into_iter().collect(),
+        dyn_schemas,
+        expr_dyn_schemas,
+        used_opaque_codecs,
     })
 }
 
 impl Checker<'_, '_, '_> {
+    fn resolve_codec_sites(
+        &mut self,
+    ) -> Result<(Vec<crate::decode::DynSchema>, ExprDynSchemas, Vec<String>), TypeError> {
+        let mut schemas: Vec<crate::decode::DynSchema> = Vec::new();
+        let mut expr_schemas: ExprDynSchemas = BTreeMap::new();
+        let mut used_codecs: BTreeSet<String> = BTreeSet::new();
+        let sites = std::mem::take(&mut self.codec_sites);
+        for (expr_id, raw_ty, pos, def_idx, form) in sites {
+            let resolved = self.infer.resolve_id(raw_ty);
+            let schema = crate::decode::DynSchema::from_type_id(
+                &self.infer.arena,
+                self.aliases,
+                resolved,
+                &self.opaque_codecs,
+                form,
+            )
+            .map_err(|msg| TypeError {
+                msg,
+                pos,
+                def_idx,
+                kind: crate::diag::DiagnosticKind::Type,
+            })?;
+            schema.collect_opaque_codecs(&mut used_codecs);
+            let idx = if let Some(pos_idx) = schemas.iter().position(|s| s == &schema) {
+                u32::try_from(pos_idx).expect("dyn schema index overflow")
+            } else {
+                let new_idx = u32::try_from(schemas.len()).expect("dyn schema index overflow");
+                schemas.push(schema);
+                new_idx
+            };
+            expr_schemas.insert(expr_id, idx);
+        }
+        Ok((schemas, expr_schemas, used_codecs.into_iter().collect()))
+    }
     fn type_budget_err(&self, pos: Pos) -> TypeError {
         let limit = self
             .infer
@@ -3056,6 +3140,24 @@ impl Checker<'_, '_, '_> {
                             });
                             stack.push(ExprFrame::EnterExpr(inner, false));
                         }
+                        ExprNode::Decode { hint, expr } => {
+                            let target_ty = self.resolve_hint(
+                                hint,
+                                &mut BTreeMap::new(),
+                                &mut BTreeMap::new(),
+                            )?;
+                            stack.push(ExprFrame::DecodeAfter {
+                                expr_id: id,
+                                target_ty,
+                                arg_pos: self.ir.expr_pos(expr),
+                                pos,
+                            });
+                            stack.push(ExprFrame::EnterExpr(expr, false));
+                        }
+                        ExprNode::Encode(expr) => {
+                            stack.push(ExprFrame::EncodeAfter { expr_id: id, pos });
+                            stack.push(ExprFrame::EnterExpr(expr, false));
+                        }
                         ExprNode::Recover {
                             body,
                             arms_start,
@@ -3468,6 +3570,26 @@ impl Checker<'_, '_, '_> {
                     };
                     *flag = true;
                     vals.push((ok_ty, true));
+                }
+                ExprFrame::DecodeAfter {
+                    expr_id,
+                    target_ty,
+                    arg_pos,
+                    pos,
+                } => {
+                    let (arg_ty, _) = vals.pop().expect("decode arg");
+                    self.expect(TypeId::DYN, arg_ty, arg_pos)?;
+                    self.codec_sites
+                        .push((expr_id, target_ty, pos, self.current_def, "decode"));
+                    let err_ty = intern_decode_error_type(&mut self.infer.arena);
+                    let res_ty = self.infer.arena.intern_result(target_ty, err_ty);
+                    vals.push((res_ty, true));
+                }
+                ExprFrame::EncodeAfter { expr_id, pos } => {
+                    let (arg_ty, _) = vals.pop().expect("encode arg");
+                    self.codec_sites
+                        .push((expr_id, arg_ty, pos, self.current_def, "encode"));
+                    vals.push((TypeId::DYN, true));
                 }
                 ExprFrame::RecoverAfterBody {
                     outer_eff,
@@ -5491,6 +5613,8 @@ mod tests {
             pipe_sources: &[],
             pure_fns: &[],
             known_io_caps: BTreeSet::new(),
+            opaque_codecs: BTreeSet::new(),
+            codec_sites: Vec::new(),
             #[cfg(feature = "modules")]
             defs: BTreeMap::new(),
             #[cfg(feature = "modules")]

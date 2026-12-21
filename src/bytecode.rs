@@ -3,7 +3,7 @@ use crate::builtins::Builtin;
 use crate::ir::{EnumId, ExprId, ExprNode, IrArena, LambdaId, PatId, PatNode, StrId};
 use crate::signature::BoundaryType;
 use crate::syntax::SymbolOrigin;
-use crate::typer::{EffectfulLambdas, RecoverPatTypes};
+use crate::typer::{EffectfulLambdas, ExprDynSchemas, RecoverPatTypes};
 use crate::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -116,6 +116,8 @@ pub(crate) enum Op {
     PopFinallyNormal,
     EndFinally,
     TryOption,
+    Decode(u32),
+    Encode(u32),
     Call(u16),
     TailCall(u16),
     CallBuiltin(Builtin, u16),
@@ -188,6 +190,7 @@ pub(crate) fn compile_functions(
     defs: &[(Arc<str>, LambdaId)],
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
+    expr_dyn_schemas: &ExprDynSchemas,
     commands: &[crate::io::CommandSig],
     specialized_commands: &[String],
     pipe_sources: &[crate::io::CommandSig],
@@ -199,6 +202,7 @@ pub(crate) fn compile_functions(
         &[],
         recover_pat_types,
         effectful_lambdas,
+        expr_dyn_schemas,
         commands,
         specialized_commands,
         pipe_sources,
@@ -213,6 +217,7 @@ pub(crate) fn compile_functions_with_sources(
     sources: &[Option<Arc<str>>],
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
+    expr_dyn_schemas: &ExprDynSchemas,
     commands: &[crate::io::CommandSig],
     specialized_commands: &[String],
     pipe_sources: &[crate::io::CommandSig],
@@ -280,6 +285,7 @@ pub(crate) fn compile_functions_with_sources(
             &globals,
             recover_pat_types,
             effectful_lambdas,
+            expr_dyn_schemas,
             &cmd_names,
             &pipe_src_names,
             &pure_fn_indices,
@@ -299,6 +305,7 @@ pub(crate) fn compile_functions_with_sources(
                 &globals,
                 recover_pat_types,
                 effectful_lambdas,
+                expr_dyn_schemas,
                 &cmd_names,
                 &pipe_src_names,
                 &pure_fn_indices,
@@ -900,6 +907,7 @@ struct Compiler<'a> {
     ir: &'a IrArena,
     globals: &'a BTreeMap<StrId, u32>,
     recover_pat_types: &'a RecoverPatTypes,
+    expr_dyn_schemas: &'a ExprDynSchemas,
     cmd_names: &'a BTreeSet<StrId>,
     pipe_src_names: &'a BTreeSet<StrId>,
     pure_fn_indices: &'a BTreeMap<StrId, (u16, u16)>,
@@ -927,6 +935,7 @@ fn compile_chunk(
     globals: &BTreeMap<StrId, u32>,
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
+    expr_dyn_schemas: &ExprDynSchemas,
     cmd_names: &BTreeSet<StrId>,
     pipe_src_names: &BTreeSet<StrId>,
     pure_fn_indices: &BTreeMap<StrId, (u16, u16)>,
@@ -939,6 +948,7 @@ fn compile_chunk(
         ir,
         globals,
         recover_pat_types,
+        expr_dyn_schemas,
         cmd_names,
         pipe_src_names,
         pure_fn_indices,
@@ -2236,6 +2246,34 @@ impl Compiler<'_> {
                     is_tail: false,
                 });
             }
+            ExprNode::Decode { expr, .. } => {
+                let idx = *self
+                    .expr_dyn_schemas
+                    .get(&id)
+                    .expect("decode schema resolved by typer");
+                stack.push(EmitTask::EmitOp {
+                    op: Op::Decode(idx),
+                    pos,
+                });
+                stack.push(EmitTask::Expr {
+                    id: expr,
+                    is_tail: false,
+                });
+            }
+            ExprNode::Encode(expr) => {
+                let idx = *self
+                    .expr_dyn_schemas
+                    .get(&id)
+                    .expect("encode schema resolved by typer");
+                stack.push(EmitTask::EmitOp {
+                    op: Op::Encode(idx),
+                    pos,
+                });
+                stack.push(EmitTask::Expr {
+                    id: expr,
+                    is_tail: false,
+                });
+            }
             ExprNode::Call {
                 args_start,
                 args_len,
@@ -2800,7 +2838,10 @@ fn collect_lambda_captures(
                     }
                     stack.push(CapTask::Expr(body));
                 }
-                ExprNode::Fail(inner) | ExprNode::Try(inner) => {
+                ExprNode::Fail(inner)
+                | ExprNode::Try(inner)
+                | ExprNode::Decode { expr: inner, .. }
+                | ExprNode::Encode(inner) => {
                     stack.push(CapTask::Expr(inner));
                 }
                 ExprNode::Finally { body, cleanup } => {
@@ -3018,6 +3059,7 @@ mod variant_bytecode_tests {
             &[(Arc::from("f"), root)],
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
+            &ExprDynSchemas::new(),
             &[],
             &[],
             &[],
@@ -3081,6 +3123,7 @@ mod stack_safe_bytecode_tests {
             &[(Arc::from("f"), root)],
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
+            &ExprDynSchemas::new(),
             &[],
             &[],
             &[],
@@ -3253,6 +3296,7 @@ mod stack_safe_bytecode_tests {
                 &[(Arc::from("nested_fn"), root)],
                 &RecoverPatTypes::new(),
                 &EffectfulLambdas::new(),
+                &ExprDynSchemas::new(),
                 &[],
                 &[],
                 &[],
@@ -3389,6 +3433,7 @@ mod stack_safe_bytecode_tests {
             &[(Arc::from("exact_max_locals"), root)],
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
+            &ExprDynSchemas::new(),
             &[],
             &[],
             &[],
@@ -3453,6 +3498,7 @@ mod stack_safe_bytecode_tests {
             &[(Arc::from("reused_slots"), root)],
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
+            &ExprDynSchemas::new(),
             &[],
             &[],
             &[],

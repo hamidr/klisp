@@ -1,0 +1,76 @@
+(defdata Event Ping (Order int))
+(deftype User {:name text :age int :nick (option text)})
+
+(defn inspect-dyn [^dyn d]
+  (let [k (dyn/kind d)]
+    (match (dyn/get d "items")
+      (some arr) (match (dyn/at arr 0)
+                   (some first) (str k ":" (dyn/kind first))
+                   nil (str k ":empty"))
+      nil k)))
+
+(defn handle-result [^(result int text) r]
+  (match r
+    (ok n) (+ n 1)
+    (err _) 0))
+
+(defn decode-user [^dyn d]
+  (decode User d))
+
+(defn encode-user [^User u]
+  (encode u))
+
+(defn decode-event [^dyn d]
+  (decode Event d))
+
+(defn encode-event [^Event e]
+  (encode e))
+
+(deftest dyn-navigation-and-result
+  (testing "result constructors and exhaustive match"
+    (signature? "((result int text)) -> int" handle-result)
+    (is (= 42 (handle-result (ok 41))))
+    (is (= 0 (handle-result (err "bad")))))
+  (testing "result match exhaustiveness refusal"
+    (refused? "not exhaustive"
+              "(def f (fn [^(result int text) r] (match r (ok x) x)))"))
+  (testing "dyn/kind, dyn/get, dyn/at on encoded values"
+    (let [d (encode {:items [10 20] :flag true})]
+      (is (= "object" (dyn/kind d)))
+      (is (= "object:int" (inspect-dyn d)))
+      (is (= nil (dyn/get d "missing")))
+      (is (= nil (dyn/at d 0))))))
+
+(deftest dyn-decode-and-encode
+  (testing "record decode/encode round-trip, extra-key ignore, missing optional nil"
+    (signature? "(dyn) -> (result {:age int :name text :nick (option text)} {:expected text :found text :path (list text)})" decode-user)
+    (signature? "({:age int :name text :nick (option text)}) -> dyn" encode-user)
+    (let [u {:name "ada" :age 36 :nick (some "lovelace")}
+          d (encode-user u)]
+      (is (= true (= (ok u) (decode-user d)))))
+    (let [extra (encode {:name "grace" :age 85 :unused "ignored"})]
+      (is (= true (= (ok {:name "grace" :age 85 :nick nil}) (decode-user extra))))))
+  (testing "float widening and int non-truncation"
+    (is (= true (= (ok 5.0) (decode float (encode 5)))))
+    (let [r (decode int (encode 1.5))]
+      (is (= true (match r (err _) true (ok _) false)))))
+  (testing "nested error path reporting"
+    (let [bad (encode {:users [(encode {:age 10}) (encode {:age "oops"})]})]
+      (match (decode {:users (list {:age int})} bad)
+        (err e) (do
+                  (is (= ["users" "[1]" "age"] (:path e)))
+                  (is (= "int" (:expected e)))
+                  (is (= "text" (:found e))))
+        (ok _) (is (= true false)))))
+  (testing "defdata enum unit and payload decode/encode round-trip"
+    (let [d-ping (encode-event Event/Ping)
+          d-order (encode-event (Event/Order 7))]
+      (is (= "text" (dyn/kind d-ping)))
+      (is (= "object" (dyn/kind d-order)))
+      (is (= true (= (ok Event/Ping) (decode-event d-ping))))
+      (is (= true (= (ok (Event/Order 7)) (decode-event d-order))))))
+  (testing "compile-time rejections for unsupported codec types"
+    (refused? "decode" "(def f (fn [^dyn d] (decode (fn [int] int) d)))")
+    (refused? "decode" "(def f (fn [^dyn d] (decode (pipe int) d)))")
+    (refused? "decode" "(def f (fn [^dyn d] (decode (open {:a int}) d)))")
+    (refused? "encode" "(def f (fn [x] (encode x)))")))

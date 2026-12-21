@@ -256,6 +256,26 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
         }
         out.push(']');
     }
+    if !f.program.dyn_schemas.is_empty() {
+        out.push_str(" :dyn_schemas [");
+        for (i, schema) in f.program.dyn_schemas.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            write_dyn_schema(&mut out, schema);
+        }
+        out.push(']');
+    }
+    if !f.program.opaque_codecs.is_empty() {
+        out.push_str(" :opaque_codecs [");
+        for (i, name) in f.program.opaque_codecs.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            write_str(&mut out, name);
+        }
+        out.push(']');
+    }
     if !f.meta.is_empty() {
         out.push_str(" :meta {");
         for (i, (k, v)) in f.meta.iter().enumerate() {
@@ -289,6 +309,94 @@ fn write_opaque_type_spec(out: &mut String, spec: &OpaqueTypeSpec) {
     out.push_str(" :ord ");
     out.push_str(if spec.is_ord() { "true" } else { "false" });
     out.push('}');
+}
+
+fn write_dyn_schema(out: &mut String, root: &crate::decode::DynSchema) {
+    use crate::decode::DynSchema;
+    enum Task<'a> {
+        Enter(&'a DynSchema),
+        Raw(&'static str),
+        Str(&'a str),
+    }
+
+    let mut stack = vec![Task::Enter(root)];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Raw(s) => out.push_str(s),
+            Task::Str(s) => write_str(out, s),
+            Task::Enter(schema) => match schema {
+                DynSchema::Int => out.push_str("\"int\""),
+                DynSchema::Float => out.push_str("\"float\""),
+                DynSchema::Bool => out.push_str("\"bool\""),
+                DynSchema::Text => out.push_str("\"text\""),
+                DynSchema::Unit => out.push_str("\"unit\""),
+                DynSchema::Dyn => out.push_str("\"dyn\""),
+                DynSchema::Opaque(name) => {
+                    out.push_str("[\"opaque\" ");
+                    write_str(out, name);
+                    out.push(']');
+                }
+                DynSchema::Option(inner) => {
+                    out.push_str("[\"option\" ");
+                    stack.push(Task::Raw("]"));
+                    stack.push(Task::Enter(inner));
+                }
+                DynSchema::List(inner) => {
+                    out.push_str("[\"list\" ");
+                    stack.push(Task::Raw("]"));
+                    stack.push(Task::Enter(inner));
+                }
+                DynSchema::Map(inner) => {
+                    out.push_str("[\"map\" ");
+                    stack.push(Task::Raw("]"));
+                    stack.push(Task::Enter(inner));
+                }
+                DynSchema::Tuple(elems) => {
+                    out.push_str("[\"tuple\" [");
+                    stack.push(Task::Raw("]]"));
+                    for (i, elem) in elems.iter().enumerate().rev() {
+                        stack.push(Task::Enter(elem));
+                        if i > 0 {
+                            stack.push(Task::Raw(" "));
+                        }
+                    }
+                }
+                DynSchema::Record(fields) => {
+                    out.push_str("[\"record\" [");
+                    stack.push(Task::Raw("]]"));
+                    for (i, (k, v)) in fields.iter().enumerate().rev() {
+                        stack.push(Task::Raw("]"));
+                        stack.push(Task::Enter(v));
+                        stack.push(Task::Raw(" "));
+                        stack.push(Task::Str(k));
+                        stack.push(Task::Raw("["));
+                        if i > 0 {
+                            stack.push(Task::Raw(" "));
+                        }
+                    }
+                }
+                DynSchema::Enum { name, variants } => {
+                    out.push_str("[\"enum\" ");
+                    write_str(out, name);
+                    out.push_str(" [");
+                    stack.push(Task::Raw("]]"));
+                    for (i, (tag, payload)) in variants.iter().enumerate().rev() {
+                        stack.push(Task::Raw("]"));
+                        match payload {
+                            Some(p) => stack.push(Task::Enter(p)),
+                            None => stack.push(Task::Raw("nil")),
+                        }
+                        stack.push(Task::Raw(" "));
+                        stack.push(Task::Str(tag));
+                        stack.push(Task::Raw("["));
+                        if i > 0 {
+                            stack.push(Task::Raw(" "));
+                        }
+                    }
+                }
+            },
+        }
+    }
 }
 
 fn write_key_type(out: &mut String, key: &KeyType) {
@@ -843,6 +951,16 @@ fn write_op(out: &mut String, op: &Op) {
         Op::PopFinallyNormal => out.push_str("[\"pop_finally_normal\"]"),
         Op::EndFinally => out.push_str("[\"end_finally\"]"),
         Op::TryOption => out.push_str("[\"try_option\"]"),
+        Op::Decode(idx) => {
+            out.push_str("[\"decode\" ");
+            out.push_str(&idx.to_string());
+            out.push(']');
+        }
+        Op::Encode(idx) => {
+            out.push_str("[\"encode\" ");
+            out.push_str(&idx.to_string());
+            out.push(']');
+        }
         Op::Call(n) => {
             out.push_str("[\"call\" ");
             out.push_str(&n.to_string());
@@ -2682,6 +2800,9 @@ pub(crate) fn fn_from_text_with_dialect(
         &host_pure_fns,
     )?;
     validate_opaque_types_against_dialect(&opaque_types, dialect)?;
+    let dyn_schemas = decode_dyn_schemas(pairs)?;
+    let mut opaque_codecs = decode_str_list(pairs, "opaque_codecs")?;
+    let opaque_codec_handlers = bind_opaque_dyn_codecs(&mut opaque_codecs, &dyn_schemas, dialect)?;
     let meta = decode_meta_field(pairs)?;
 
     let entry_chunk = u32::try_from(decode_int_field(pairs, "entry_chunk")?)
@@ -2699,7 +2820,7 @@ pub(crate) fn fn_from_text_with_dialect(
     for cn in chunk_nodes {
         chunks.push(decode_chunk(cn)?);
     }
-    verify_chunks(&chunks, entry_chunk, &host_pure_fns)?;
+    verify_chunks(&chunks, entry_chunk, &host_pure_fns, dyn_schemas.len())?;
 
     let program = Program::from_bytecode(
         Arc::from(name.as_str()),
@@ -2710,7 +2831,8 @@ pub(crate) fn fn_from_text_with_dialect(
     )
     .with_host_pure(host_pure_fns, host_pure_handlers)
     .with_specialized_commands(specialized_commands)
-    .with_opaque_types(opaque_types);
+    .with_opaque_types(opaque_types)
+    .with_dyn_codecs(dyn_schemas, opaque_codecs, opaque_codec_handlers);
     Ok(CompiledFn {
         program,
         signature,
@@ -3079,6 +3201,285 @@ fn validate_opaque_types_against_dialect(
         }
     }
     Ok(())
+}
+
+fn decode_dyn_schemas(
+    pairs: &[(Node, Node)],
+) -> Result<Vec<crate::decode::DynSchema>, ArtifactError> {
+    let Some(node) = find_field(pairs, "dyn_schemas") else {
+        return Ok(Vec::new());
+    };
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            ":dyn_schemas must be a vector".to_string(),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(decode_dyn_schema(item)?);
+    }
+    Ok(out)
+}
+
+fn decode_dyn_schema(root: &Node) -> Result<crate::decode::DynSchema, ArtifactError> {
+    use crate::decode::DynSchema;
+    enum Task<'a> {
+        Enter(&'a Node<'a>),
+        BuildOption,
+        BuildList,
+        BuildMap,
+        BuildTuple(usize),
+        BuildRecord(Vec<Arc<str>>),
+        BuildEnum {
+            name: Arc<str>,
+            tags: Vec<(Arc<str>, bool)>,
+        },
+    }
+
+    let mut stack = vec![Task::Enter(root)];
+    let mut built: Vec<DynSchema> = Vec::new();
+
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Enter(node) => match &node.kind {
+                NodeKind::Str(s) => match decode_esc(s)?.as_str() {
+                    "int" => built.push(DynSchema::Int),
+                    "float" => built.push(DynSchema::Float),
+                    "bool" => built.push(DynSchema::Bool),
+                    "text" => built.push(DynSchema::Text),
+                    "unit" => built.push(DynSchema::Unit),
+                    "dyn" => built.push(DynSchema::Dyn),
+                    other => {
+                        return Err(ArtifactError::InvalidFormat(format!(
+                            "unknown dyn schema `{other}`"
+                        )));
+                    }
+                },
+                NodeKind::Vector(items, _) => {
+                    let Some(Node {
+                        kind: NodeKind::Str(tag_raw),
+                        ..
+                    }) = items.first()
+                    else {
+                        return Err(ArtifactError::InvalidFormat(
+                            "dyn schema vector must start with tag string".to_string(),
+                        ));
+                    };
+                    match decode_esc(tag_raw)?.as_str() {
+                        "option" if items.len() == 2 => {
+                            stack.push(Task::BuildOption);
+                            stack.push(Task::Enter(&items[1]));
+                        }
+                        "list" if items.len() == 2 => {
+                            stack.push(Task::BuildList);
+                            stack.push(Task::Enter(&items[1]));
+                        }
+                        "map" if items.len() == 2 => {
+                            stack.push(Task::BuildMap);
+                            stack.push(Task::Enter(&items[1]));
+                        }
+                        "opaque" if items.len() == 2 => {
+                            let NodeKind::Str(raw_name) = &items[1].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "opaque dyn schema name must be a string".to_string(),
+                                ));
+                            };
+                            let name = decode_esc(raw_name)?;
+                            if name.is_empty() {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "opaque dyn schema name cannot be empty".to_string(),
+                                ));
+                            }
+                            built.push(DynSchema::Opaque(Arc::from(name)));
+                        }
+                        "tuple" if items.len() == 2 => {
+                            let NodeKind::Vector(elems, _) = &items[1].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "tuple dyn schema expects element vector".to_string(),
+                                ));
+                            };
+                            stack.push(Task::BuildTuple(elems.len()));
+                            for elem in elems.iter().rev() {
+                                stack.push(Task::Enter(elem));
+                            }
+                        }
+                        "record" if items.len() == 2 => {
+                            let NodeKind::Vector(entries, _) = &items[1].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "record dyn schema expects field vector".to_string(),
+                                ));
+                            };
+                            let mut names = Vec::with_capacity(entries.len());
+                            let mut val_nodes = Vec::with_capacity(entries.len());
+                            for entry in entries {
+                                let NodeKind::Vector(pair, _) = &entry.kind else {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "record dyn schema field must be [name schema]".to_string(),
+                                    ));
+                                };
+                                if pair.len() != 2 {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "record dyn schema field must have 2 items".to_string(),
+                                    ));
+                                }
+                                let NodeKind::Str(raw_k) = &pair[0].kind else {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "record dyn schema field name must be a string".to_string(),
+                                    ));
+                                };
+                                names.push(Arc::from(decode_esc(raw_k)?));
+                                val_nodes.push(&pair[1]);
+                            }
+                            stack.push(Task::BuildRecord(names));
+                            for vn in val_nodes.into_iter().rev() {
+                                stack.push(Task::Enter(vn));
+                            }
+                        }
+                        "enum" if items.len() == 3 => {
+                            let NodeKind::Str(raw_name) = &items[1].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "enum dyn schema name must be a string".to_string(),
+                                ));
+                            };
+                            let enum_name = Arc::from(decode_esc(raw_name)?);
+                            let NodeKind::Vector(entries, _) = &items[2].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "enum dyn schema expects variant vector".to_string(),
+                                ));
+                            };
+                            let mut tags = Vec::with_capacity(entries.len());
+                            let mut payload_nodes = Vec::new();
+                            for entry in entries {
+                                let NodeKind::Vector(pair, _) = &entry.kind else {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "enum dyn schema variant must be [tag payload]".to_string(),
+                                    ));
+                                };
+                                if pair.len() != 2 {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "enum dyn schema variant must have 2 items".to_string(),
+                                    ));
+                                }
+                                let NodeKind::Str(raw_t) = &pair[0].kind else {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "enum dyn schema variant tag must be a string".to_string(),
+                                    ));
+                                };
+                                let tag = Arc::from(decode_esc(raw_t)?);
+                                if matches!(pair[1].kind, NodeKind::Nil) {
+                                    tags.push((tag, false));
+                                } else {
+                                    tags.push((tag, true));
+                                    payload_nodes.push(&pair[1]);
+                                }
+                            }
+                            stack.push(Task::BuildEnum {
+                                name: enum_name,
+                                tags,
+                            });
+                            for pn in payload_nodes.into_iter().rev() {
+                                stack.push(Task::Enter(pn));
+                            }
+                        }
+                        other => {
+                            return Err(ArtifactError::InvalidFormat(format!(
+                                "invalid dyn schema `{other}`"
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "expected string or vector for dyn schema".to_string(),
+                    ));
+                }
+            },
+            Task::BuildOption => {
+                let inner = built.pop().expect("option schema");
+                built.push(DynSchema::Option(Box::new(inner)));
+            }
+            Task::BuildList => {
+                let inner = built.pop().expect("list schema");
+                built.push(DynSchema::List(Box::new(inner)));
+            }
+            Task::BuildMap => {
+                let inner = built.pop().expect("map schema");
+                built.push(DynSchema::Map(Box::new(inner)));
+            }
+            Task::BuildTuple(len) => {
+                let elems = built.split_off(built.len().saturating_sub(len));
+                built.push(DynSchema::Tuple(elems));
+            }
+            Task::BuildRecord(names) => {
+                let vals = built.split_off(built.len().saturating_sub(names.len()));
+                built.push(DynSchema::Record(names.into_iter().zip(vals).collect()));
+            }
+            Task::BuildEnum { name, tags } => {
+                let payload_count = tags.iter().filter(|(_, has)| *has).count();
+                let mut payloads = built
+                    .split_off(built.len().saturating_sub(payload_count))
+                    .into_iter();
+                let mut variants = Vec::with_capacity(tags.len());
+                for (tag, has_payload) in tags {
+                    let p = if has_payload { payloads.next() } else { None };
+                    variants.push((tag, p));
+                }
+                built.push(DynSchema::Enum { name, variants });
+            }
+        }
+    }
+    Ok(built.pop().expect("decoded dyn schema"))
+}
+
+fn bind_opaque_dyn_codecs(
+    opaque_codecs: &mut [String],
+    dyn_schemas: &[crate::decode::DynSchema],
+    dialect: Option<&Dialect>,
+) -> Result<Vec<Arc<dyn crate::decode::HostDynCodec>>, ArtifactError> {
+    let mut seen = BTreeSet::new();
+    for name in opaque_codecs.iter() {
+        if name.is_empty() {
+            return Err(ArtifactError::InvalidFormat(
+                "empty opaque codec name in :opaque_codecs".to_string(),
+            ));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "duplicate opaque codec `{name}` in :opaque_codecs"
+            )));
+        }
+    }
+    let mut required = BTreeSet::new();
+    for schema in dyn_schemas {
+        schema.collect_opaque_codecs(&mut required);
+    }
+    for req in &required {
+        if !seen.contains(req) {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "dyn schema references opaque codec `{req}` missing from :opaque_codecs"
+            )));
+        }
+    }
+    opaque_codecs.sort();
+    if opaque_codecs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(dialect) = dialect else {
+        return Err(ArtifactError::InvalidFormat(format!(
+            "artifact requires opaque dyn codec(s) [{}]; load with CompiledFn::from_artifact_text_with_dialect",
+            opaque_codecs.join(", ")
+        )));
+    };
+    let mut handlers = Vec::with_capacity(opaque_codecs.len());
+    for name in opaque_codecs.iter() {
+        let Some(handler) = dialect.opaque_dyn_codec_handler(name) else {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "missing opaque dyn codec `{name}` in dialect"
+            )));
+        };
+        handlers.push(handler);
+    }
+    Ok(handlers)
 }
 
 fn validate_recompile_opaque_types(
@@ -4157,6 +4558,8 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
         ("pop_finally_normal", [_]) => Ok(Op::PopFinallyNormal),
         ("end_finally", [_]) => Ok(Op::EndFinally),
         ("try_option", [_]) => Ok(Op::TryOption),
+        ("decode", [_, idx]) => Ok(Op::Decode(decode_u32(idx)?)),
+        ("encode", [_, idx]) => Ok(Op::Encode(decode_u32(idx)?)),
         ("call", [_, n]) => Ok(Op::Call(decode_u16(n)?)),
         ("tail_call", [_, n]) => Ok(Op::TailCall(decode_u16(n)?)),
         (
@@ -4501,6 +4904,7 @@ fn verify_chunks(
     chunks: &[Chunk],
     entry_chunk: u32,
     host_pure_fns: &[CommandSig],
+    dyn_schemas_len: usize,
 ) -> Result<(), ArtifactError> {
     let num_chunks = u32::try_from(chunks.len()).unwrap_or(0);
     if entry_chunk >= num_chunks {
@@ -4525,6 +4929,11 @@ fn verify_chunks(
                 Op::LoadGlobal(gid) if *gid >= num_chunks => {
                     return Err(ArtifactError::InvalidFormat(
                         "global chunk id out of bounds".to_string(),
+                    ));
+                }
+                Op::Decode(idx) | Op::Encode(idx) if (*idx as usize) >= dyn_schemas_len => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "dyn schema index out of bounds".to_string(),
                     ));
                 }
                 Op::MakeClosure {
@@ -4741,7 +5150,7 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                 }
                 height -= 1;
             }
-            Op::Fail | Op::EndFinally | Op::TryOption => {
+            Op::Fail | Op::EndFinally | Op::TryOption | Op::Decode(_) | Op::Encode(_) => {
                 if height < 1 {
                     return Err(ArtifactError::InvalidFormat(
                         "bytecode stack underflow".to_string(),
@@ -6219,7 +6628,7 @@ mod record_artifact_tests {
                 Op::NoMatch,
             ],
         );
-        assert!(verify_chunks(&[bad_pat], 0, &[]).is_err());
+        assert!(verify_chunks(&[bad_pat], 0, &[], 0).is_err());
     }
 
     #[test]
@@ -6341,7 +6750,7 @@ mod record_artifact_tests {
                 Op::Return,
             ],
         );
-        assert!(verify_chunks(&[empty_names_op], 0, &[]).is_err());
+        assert!(verify_chunks(&[empty_names_op], 0, &[], 0).is_err());
 
         let bad_pat_slot = chunk_with(
             0,
@@ -6371,7 +6780,7 @@ mod record_artifact_tests {
                 Op::NoMatch,
             ],
         );
-        assert!(verify_chunks(&[bad_pat_slot], 0, &[]).is_err());
+        assert!(verify_chunks(&[bad_pat_slot], 0, &[], 0).is_err());
 
         let empty_names_pat = chunk_with(
             0,
@@ -6394,7 +6803,7 @@ mod record_artifact_tests {
                 Op::NoMatch,
             ],
         );
-        assert!(verify_chunks(&[empty_names_pat], 0, &[]).is_err());
+        assert!(verify_chunks(&[empty_names_pat], 0, &[], 0).is_err());
     }
 
     #[test]

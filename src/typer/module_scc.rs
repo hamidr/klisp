@@ -728,6 +728,8 @@ fn collect_free_refs_ir(
                 }
                 ExprNode::Fail(inner)
                 | ExprNode::Try(inner)
+                | ExprNode::Decode { expr: inner, .. }
+                | ExprNode::Encode(inner)
                 | ExprNode::GetField { target: inner, .. } => {
                     stack.push(Task::Expr(inner));
                 }

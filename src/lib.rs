@@ -6,6 +6,7 @@ mod budget;
 mod builtins;
 mod bytecode;
 mod contract;
+mod decode;
 mod diag;
 mod dyn_val;
 mod edn_codec;
@@ -42,6 +43,8 @@ mod compile_budget_tests;
 mod contract_tests;
 #[cfg(test)]
 mod core_tests;
+#[cfg(test)]
+mod decode_tests;
 #[cfg(test)]
 mod dyn_val_tests;
 #[cfg(test)]
@@ -109,6 +112,7 @@ pub use contract::{
     ArityConstraint, EffectPolicy, FailPolicy, IoPolicy, ParamConstraint, PipePolicy,
     ReturnConstraint, SignatureContract,
 };
+pub use decode::HostDynCodec;
 pub use diag::{Diagnostic, DiagnosticKind};
 pub use dyn_val::{DynVal, JsonError};
 pub use edn_codec::ValueTextError;
@@ -260,6 +264,7 @@ pub struct Dialect {
     pub(crate) pure_fns: Arc<Vec<CommandSig>>,
     pub(crate) pure_fn_handlers: Arc<Vec<Arc<dyn HostPureFn>>>,
     pub(crate) opaque_types: Arc<Vec<OpaqueTypeSpec>>,
+    pub(crate) opaque_dyn_codecs: Arc<Vec<(String, Arc<dyn HostDynCodec>)>>,
     pub(crate) io_capabilities: std::collections::BTreeSet<String>,
     preludes: Vec<String>,
     compiled_preludes: macros::PreludeCache,
@@ -283,6 +288,7 @@ impl std::fmt::Debug for Dialect {
         s.field("pipe_sources", &self.pipe_sources);
         s.field("pure_fns", &self.pure_fns);
         s.field("opaque_types", &self.opaque_types);
+        s.field("opaque_dyn_codecs_len", &self.opaque_dyn_codecs.len());
         s.field("io_capabilities", &self.io_capabilities);
         {
             s.field("preludes", &self.preludes);
@@ -488,10 +494,54 @@ impl Dialect {
         &self.opaque_types
     }
 
+    /// Registers a host [`HostDynCodec`] for a registered nominal opaque type.
+    pub fn opaque_dyn_codec<C: HostDynCodec + 'static>(
+        self,
+        type_name: impl Into<String>,
+        codec: C,
+    ) -> Self {
+        self.opaque_dyn_codec_arc(type_name, Arc::new(codec))
+    }
+
+    /// Registers an [`Arc`]-wrapped [`HostDynCodec`] for a registered nominal opaque type.
+    pub fn opaque_dyn_codec_arc(
+        mut self,
+        type_name: impl Into<String>,
+        codec: Arc<dyn HostDynCodec>,
+    ) -> Self {
+        Arc::make_mut(&mut self.opaque_dyn_codecs).push((type_name.into(), codec));
+        self
+    }
+
+    pub(crate) fn opaque_dyn_codec_names(&self) -> std::collections::BTreeSet<String> {
+        self.opaque_dyn_codecs
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    pub(crate) fn opaque_dyn_codec_handler(&self, name: &str) -> Option<Arc<dyn HostDynCodec>> {
+        self.opaque_dyn_codecs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, h)| Arc::clone(h))
+    }
+
+    pub(crate) fn resolve_opaque_codec_handlers(
+        &self,
+        names: &[String],
+    ) -> Vec<Arc<dyn HostDynCodec>> {
+        names
+            .iter()
+            .filter_map(|name| self.opaque_dyn_codec_handler(name))
+            .collect()
+    }
+
     /// Validates every registered host opaque type specification on this dialect.
     ///
-    /// Rejects invalid klisp type symbols, built-in type names, and duplicate
-    /// registrations.
+    /// Rejects invalid klisp type symbols, built-in type names, duplicate
+    /// registrations, and opaque dyn codecs targeting unregistered or duplicate
+    /// opaque types.
     pub fn validate_opaque_types(&self) -> Result<(), Diagnostic> {
         let mut seen = std::collections::BTreeSet::new();
         for spec in self.opaque_types.iter() {
@@ -509,6 +559,19 @@ impl Dialect {
             if !seen.insert(name) {
                 return Err(Diagnostic::unplaced(format!(
                     "duplicate opaque type `{name}`"
+                )));
+            }
+        }
+        let mut seen_codecs = std::collections::BTreeSet::new();
+        for (name, _) in self.opaque_dyn_codecs.iter() {
+            if !seen.contains(name.as_str()) {
+                return Err(Diagnostic::unplaced(format!(
+                    "opaque dyn codec `{name}` does not match any registered opaque type"
+                )));
+            }
+            if !seen_codecs.insert(name.as_str()) {
+                return Err(Diagnostic::unplaced(format!(
+                    "duplicate opaque dyn codec for `{name}`"
                 )));
             }
         }
@@ -596,6 +659,7 @@ impl Dialect {
             pure_fns: Arc::clone(&self.pure_fns),
             pure_fn_handlers: Arc::clone(&self.pure_fn_handlers),
             opaque_types: Arc::clone(&self.opaque_types),
+            opaque_dyn_codecs: Arc::clone(&self.opaque_dyn_codecs),
             io_capabilities: self.io_capabilities.clone(),
             preludes: Vec::new(),
             compiled_preludes: macros::PreludeCache::default(),
@@ -968,6 +1032,7 @@ fn compile_core_with_budget(
     };
     let resolved_contract =
         dialect.resolve_contract(&lowered.meta, lowered.ir.lambda(lowered.root).pos)?;
+    let opaque_codec_names = dialect.opaque_dyn_codec_names();
     let inferred = typer::check_lambda_with_limits(
         &lowered.ir,
         &aliases,
@@ -980,22 +1045,30 @@ fn compile_core_with_budget(
         &dialect.pipe_sources,
         &dialect.pure_fns,
         &dialect.io_capabilities,
+        &opaque_codec_names,
         resolved_contract.as_deref(),
     )
     .map_err(|e| Diagnostic::new(e.msg, e.pos).with_kind(e.kind))?;
+    let opaque_codec_handlers = dialect.resolve_opaque_codec_handlers(&inferred.used_opaque_codecs);
     let program = Program::new_single(
         Arc::from(name),
         &lowered.ir,
         lowered.root,
         &inferred.recover_pat_types,
         &inferred.effectful_lambdas,
+        &inferred.expr_dyn_schemas,
         dialect.commands.clone(),
         inferred.used_specialized_commands.clone(),
         dialect.pipe_sources.clone(),
         dialect.pure_fns.clone(),
         dialect.pure_fn_handlers.clone(),
     )?
-    .with_opaque_types(dialect.opaque_types.clone());
+    .with_opaque_types(dialect.opaque_types.clone())
+    .with_dyn_codecs(
+        inferred.dyn_schemas.clone(),
+        inferred.used_opaque_codecs.clone(),
+        opaque_codec_handlers,
+    );
     Ok(Core {
         program,
         ir: lowered.ir,

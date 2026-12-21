@@ -1509,6 +1509,7 @@ fn compile_collected(
     let target_contract = resolved_target_contract
         .as_ref()
         .map(|(name, c)| (*name, c.as_ref()));
+    let opaque_codec_names = dialect.opaque_dyn_codec_names();
     let module_inferred = typer::check_module_defs_with_limits(
         &ir,
         &type_aliases,
@@ -1523,6 +1524,7 @@ fn compile_collected(
         &dialect.pipe_sources,
         &dialect.pure_fns,
         &dialect.io_capabilities,
+        &opaque_codec_names,
         target_contract,
     )
     .map_err(|e| {
@@ -1537,6 +1539,10 @@ fn compile_collected(
     })?;
     let inferred_map = module_inferred.defs;
     let used_specialized_commands = Arc::new(module_inferred.used_specialized_commands);
+    let shared_dyn_schemas = Arc::new(module_inferred.dyn_schemas);
+    let shared_opaque_codecs = Arc::new(module_inferred.used_opaque_codecs);
+    let shared_opaque_codec_handlers =
+        Arc::new(dialect.resolve_opaque_codec_handlers(&shared_opaque_codecs));
 
     let shared_chunks = Arc::new(crate::bytecode::ChunkSet::new(
         crate::bytecode::compile_functions_with_sources(
@@ -1545,6 +1551,7 @@ fn compile_collected(
             &def_sources,
             &module_inferred.recover_pat_types,
             &module_inferred.effectful_lambdas,
+            &module_inferred.expr_dyn_schemas,
             &dialect.commands,
             &used_specialized_commands,
             &dialect.pipe_sources,
@@ -1598,6 +1605,9 @@ fn compile_collected(
                     host_pure_fns: dialect.pure_fns.clone(),
                     host_pure_handlers: dialect.pure_fn_handlers.clone(),
                     opaque_types: dialect.opaque_types.clone(),
+                    dyn_schemas: Arc::clone(&shared_dyn_schemas),
+                    opaque_codecs: Arc::clone(&shared_opaque_codecs),
+                    opaque_codec_handlers: Arc::clone(&shared_opaque_codec_handlers),
                     chunks: Arc::clone(&shared_chunks),
                     chunks_digest: std::sync::atomic::AtomicI64::new(-1),
                     entry_chunk: u32::try_from(idx).unwrap_or(0),

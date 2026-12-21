@@ -351,6 +351,8 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
     "or",
     "hmap",
     "tuple",
+    "decode",
+    "encode",
     "syntax/text",
     "syntax/line",
     "syntax/meta",
@@ -3383,6 +3385,11 @@ enum ExprTask<'a> {
     BuildFinally(Pos),
     BuildTry(Pos),
     BuildLazy(Pos),
+    BuildDecode {
+        pos: Pos,
+        hint: HintId,
+    },
+    BuildEncode(Pos),
     BuildGetField {
         pos: Pos,
         field: StrId,
@@ -3891,6 +3898,16 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     let inner = self.expr_stack.pop().expect("lazy expr");
                     self.expr_stack
                         .push(self.ir.push_expr(ExprNode::Lazy(inner), pos));
+                }
+                ExprTask::BuildDecode { pos, hint } => {
+                    let expr = self.expr_stack.pop().expect("decode arg");
+                    self.expr_stack
+                        .push(self.ir.push_expr(ExprNode::Decode { hint, expr }, pos));
+                }
+                ExprTask::BuildEncode(pos) => {
+                    let expr = self.expr_stack.pop().expect("encode arg");
+                    self.expr_stack
+                        .push(self.ir.push_expr(ExprNode::Encode(expr), pos));
                 }
                 ExprTask::BuildGetField { pos, field } => {
                     let target = self.expr_stack.pop().expect("get field target");
@@ -4881,6 +4898,40 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                         ));
                     };
                     stack.push(ExprTask::BuildTry(pos));
+                    stack.push(ExprTask::Visit(*arg));
+                    return Ok(());
+                }
+                "decode" => {
+                    let [ty_item, arg] = rest else {
+                        return Err(Diagnostic::new(
+                            format!("decode expects 2 arguments, found {}", rest.len()),
+                            pos,
+                        ));
+                    };
+                    forbid_hint(ty_item)?;
+                    forbid_hint(arg)?;
+                    let hint = lower_hint_with_mode(
+                        ty_item.node,
+                        &mut self.ir,
+                        HintMode::Resolved {
+                            aliases: self.aliases,
+                            source: "",
+                            permissive: self.permissive,
+                        },
+                    )?;
+                    stack.push(ExprTask::BuildDecode { pos, hint });
+                    stack.push(ExprTask::Visit(*arg));
+                    return Ok(());
+                }
+                "encode" => {
+                    let [arg] = rest else {
+                        return Err(Diagnostic::new(
+                            format!("encode expects 1 argument, found {}", rest.len()),
+                            pos,
+                        ));
+                    };
+                    forbid_hint(arg)?;
+                    stack.push(ExprTask::BuildEncode(pos));
                     stack.push(ExprTask::Visit(*arg));
                     return Ok(());
                 }

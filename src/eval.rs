@@ -4,7 +4,7 @@ use crate::builtins::{builtin_args_need_forcing, first_lazy_strict_arg, Builtin}
 use crate::bytecode::{compile_functions, Chunk, ChunkSet, Op, PatRule, PatRuleNode};
 use crate::ir::{IrArena, LambdaId};
 use crate::traverse::{Event, Traversal};
-use crate::typer::{EffectfulLambdas, RecoverPatTypes};
+use crate::typer::{EffectfulLambdas, ExprDynSchemas, RecoverPatTypes};
 use crate::value::{
     Callable, Func, Key, LazyState, LazyVal, ListVal, Pipe, PipeHead, PipeStage, PipeVal, Value,
 };
@@ -124,6 +124,9 @@ pub(crate) struct Program {
     pub(crate) host_pure_fns: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) host_pure_handlers: Arc<Vec<Arc<dyn crate::host_pure::HostPureFn>>>,
     pub(crate) opaque_types: Arc<Vec<crate::OpaqueTypeSpec>>,
+    pub(crate) dyn_schemas: Arc<Vec<crate::decode::DynSchema>>,
+    pub(crate) opaque_codecs: Arc<Vec<String>>,
+    pub(crate) opaque_codec_handlers: Arc<Vec<Arc<dyn crate::decode::HostDynCodec>>>,
     pub(crate) chunks: Arc<ChunkSet>,
     pub(crate) chunks_digest: std::sync::atomic::AtomicI64,
     pub(crate) entry_chunk: u32,
@@ -139,6 +142,12 @@ impl std::fmt::Debug for Program {
             .field("host_pure_fns", &self.host_pure_fns)
             .field("host_pure_handlers_len", &self.host_pure_handlers.len())
             .field("opaque_types", &self.opaque_types)
+            .field("dyn_schemas", &self.dyn_schemas)
+            .field("opaque_codecs", &self.opaque_codecs)
+            .field(
+                "opaque_codec_handlers_len",
+                &self.opaque_codec_handlers.len(),
+            )
             .field("chunks", &self.chunks)
             .field("chunks_digest", &self.chunks_digest)
             .field("entry_chunk", &self.entry_chunk)
@@ -167,6 +176,7 @@ impl Program {
         root: LambdaId,
         recover_pat_types: &RecoverPatTypes,
         effectful_lambdas: &EffectfulLambdas,
+        expr_dyn_schemas: &ExprDynSchemas,
         commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
         specialized_commands: impl Into<Arc<Vec<String>>>,
         pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
@@ -184,6 +194,7 @@ impl Program {
             &defs,
             recover_pat_types,
             effectful_lambdas,
+            expr_dyn_schemas,
             &commands,
             &specialized_commands,
             &pipe_sources,
@@ -197,6 +208,9 @@ impl Program {
             host_pure_fns,
             host_pure_handlers,
             opaque_types: Arc::new(Vec::new()),
+            dyn_schemas: Arc::new(Vec::new()),
+            opaque_codecs: Arc::new(Vec::new()),
+            opaque_codec_handlers: Arc::new(Vec::new()),
             chunks: Arc::new(ChunkSet::new(chunks)),
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk: 0,
@@ -218,6 +232,9 @@ impl Program {
             host_pure_fns: Arc::new(Vec::new()),
             host_pure_handlers: Arc::new(Vec::new()),
             opaque_types: Arc::new(Vec::new()),
+            dyn_schemas: Arc::new(Vec::new()),
+            opaque_codecs: Arc::new(Vec::new()),
+            opaque_codec_handlers: Arc::new(Vec::new()),
             chunks,
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk,
@@ -247,6 +264,18 @@ impl Program {
         opaque_types: impl Into<Arc<Vec<crate::OpaqueTypeSpec>>>,
     ) -> Self {
         self.opaque_types = opaque_types.into();
+        self
+    }
+
+    pub(crate) fn with_dyn_codecs(
+        mut self,
+        dyn_schemas: impl Into<Arc<Vec<crate::decode::DynSchema>>>,
+        opaque_codecs: impl Into<Arc<Vec<String>>>,
+        opaque_codec_handlers: impl Into<Arc<Vec<Arc<dyn crate::decode::HostDynCodec>>>>,
+    ) -> Self {
+        self.dyn_schemas = dyn_schemas.into();
+        self.opaque_codecs = opaque_codecs.into();
+        self.opaque_codec_handlers = opaque_codec_handlers.into();
         self
     }
 }
@@ -3436,6 +3465,83 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     return body_error("? expects an option value", pos);
                                 }
                             }
+                        }
+                        Op::Decode(schema_idx) => {
+                            let schema_idx = *schema_idx as usize;
+                            let val = stack.pop().expect("dyn value on stack");
+                            match &val {
+                                Value::Dyn(dyn_val) => {
+                                    let schemas = Arc::clone(&self.program.dyn_schemas);
+                                    let opaque_codecs = Arc::clone(&self.program.opaque_codecs);
+                                    let handlers = Arc::clone(&self.program.opaque_codec_handlers);
+                                    let Some(schema) = schemas.get(schema_idx) else {
+                                        return body_error("decode schema index out of range", pos);
+                                    };
+                                    let decoded = crate::decode::decode_dyn(
+                                        schema,
+                                        dyn_val,
+                                        &opaque_codecs,
+                                        &handlers,
+                                        |bytes| self.alloc(bytes),
+                                    )?;
+                                    stack.push(decoded);
+                                }
+                                Value::Lazy(lazy) => {
+                                    let lazy = lazy.clone();
+                                    *frame_pc -= 1;
+                                    match self.start_force(
+                                        lazy,
+                                        ForceTarget::Push,
+                                        pos,
+                                        frames,
+                                        stack,
+                                        base_depth,
+                                    )? {
+                                        Some(v) => {
+                                            stack.push(v);
+                                            return Ok(None);
+                                        }
+                                        None => return Ok(None),
+                                    }
+                                }
+                                _ => {
+                                    return body_error("decode expects a dyn value", pos);
+                                }
+                            }
+                        }
+                        Op::Encode(schema_idx) => {
+                            let schema_idx = *schema_idx as usize;
+                            let slot_idx = stack.len() - 1;
+                            if self.program.chunks.may_create_lazy()
+                                && contains_lazy(&stack[slot_idx])
+                            {
+                                *frame_pc -= 1;
+                                let val = stack[slot_idx].clone();
+                                self.start_deep_force(
+                                    val,
+                                    ForceTarget::ReplaceSlot(slot_idx),
+                                    pos,
+                                    frames,
+                                    base_depth,
+                                );
+                                return Ok(None);
+                            }
+                            let val = stack.pop().expect("value on stack for encode");
+                            let schemas = Arc::clone(&self.program.dyn_schemas);
+                            let opaque_codecs = Arc::clone(&self.program.opaque_codecs);
+                            let handlers = Arc::clone(&self.program.opaque_codec_handlers);
+                            let Some(schema) = schemas.get(schema_idx) else {
+                                return body_error("encode schema index out of range", pos);
+                            };
+                            let encoded = crate::decode::encode_dyn(
+                                schema,
+                                &val,
+                                &opaque_codecs,
+                                &handlers,
+                                pos,
+                                |bytes| self.alloc(bytes),
+                            )?;
+                            stack.push(encoded);
                         }
                         Op::CallBuiltin(b, argc) | Op::TailCallBuiltin(b, argc) => {
                             let is_tail = matches!(op, Op::TailCallBuiltin(_, _));

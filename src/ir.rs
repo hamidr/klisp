@@ -297,6 +297,11 @@ pub(crate) enum ExprNode {
     },
     Lambda(LambdaId),
     Lazy(ExprId),
+    Decode {
+        hint: HintId,
+        expr: ExprId,
+    },
+    Encode(ExprId),
 }
 
 const _: () = assert!(std::mem::size_of::<ExprNode>() <= 24);

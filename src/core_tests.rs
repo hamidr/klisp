@@ -2,7 +2,9 @@ use crate::eval::{run, Program, Stop};
 use crate::ir::{IrArena, LambdaId};
 use crate::lower::TypeAliases;
 use crate::testkit::IrBuilder;
-use crate::typer::{check_lambda, EffectfulLambdas, Inferred, RecoverPatTypes, TypeError};
+use crate::typer::{
+    check_lambda, EffectfulLambdas, ExprDynSchemas, Inferred, RecoverPatTypes, TypeError,
+};
 use crate::types::TypeId;
 use crate::value::Value;
 use std::sync::Arc;
@@ -26,6 +28,7 @@ fn program(name: &str, ir: IrArena, root: LambdaId) -> TestProg {
         root,
         &RecoverPatTypes::new(),
         &EffectfulLambdas::new(),
+        &ExprDynSchemas::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
