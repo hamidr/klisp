@@ -6,7 +6,7 @@ for embedding `klisp` in non-Rust hosts (ADR-031).
 ## ABI and versioning
 
 - `KLISP_ABI_VERSION` tracks the `klisp` 0.x minor version (currently `16` for
-  the upcoming `0.16.0` ABI). Check `klisp_abi_version() == KLISP_ABI_VERSION` at startup and
+  `0.16.0`). Check `klisp_abi_version() == KLISP_ABI_VERSION` at startup and
   refuse on mismatch.
 - All handle types are opaque; every FFI entry point is wrapped in a panic guard
   and returns a `klisp_status` code.

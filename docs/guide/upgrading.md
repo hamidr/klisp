@@ -3,7 +3,7 @@
 This guide lists breaking changes across `klisp`, `klisp-capi`, and
 `klisp-lazyflow` releases and how to migrate host code.
 
-## Upgrading to `0.16.0` (unreleased)
+## Upgrading to `0.16.0`
 
 ### `klisp`
 
