@@ -128,12 +128,20 @@ fn given_pure_function_errors_when_called_then_every_error_variant_matches_step(
 }
 
 #[test]
-fn given_io_function_when_called_then_fallback_matches_step_on_both_branches() {
+fn given_io_function_when_called_then_rejected_immediately_with_zero_fuel() {
     let dialect = io_dialect();
     let f = declare_with(&dialect, "maybe_io", "(fn [x] (if (= x 0) 42 (io/ping x)))").unwrap();
     let limits = Limits::unbounded(1_000);
-    assert_call_matches_step(&f, &[Value::Int(0)], &limits);
-    assert_call_matches_step(&f, &[Value::Int(7)], &limits);
+    for arg in [0, 7] {
+        let out = f.call(&[Value::Int(arg)], &limits);
+        assert_eq!(out.fuel_used, 0);
+        match out.result {
+            Err(CallError::Body { ref reason, .. }) => {
+                assert_eq!(reason, "IO function must be run with step");
+            }
+            other => panic!("expected IO body error, got {other:?}"),
+        }
+    }
 }
 
 #[test]

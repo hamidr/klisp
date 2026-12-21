@@ -1575,28 +1575,23 @@ impl CompiledFn {
 
     /// Calls a pure function with `args` under the fuel, stack, cancellation,
     /// and memory `limits`.
+    ///
+    /// Functions with the `io` effect are rejected immediately with
+    /// `CallError::Body("IO function must be run with step")` and `fuel_used: 0`.
     pub fn call(&self, args: &[Value], limits: &Limits<'_>) -> CallOutcome {
-        if !self.signature.effects.io {
-            if let Err(e) = self.check_args(args) {
-                return CallOutcome {
-                    result: Err(e),
-                    fuel_used: 0,
-                };
-            }
-            return eval::eval_pure(&self.program, args, self.signature.ret_optional, limits);
+        if let Err(e) = self.check_args(args) {
+            return CallOutcome {
+                result: Err(e),
+                fuel_used: 0,
+            };
         }
-        let outcome = self.step(args, &Journal::new(), &ChainLimits::new(*limits));
-        let result = match outcome.result {
-            Ok(StepResult::Done(v)) => Ok(v),
-            Ok(StepResult::Command { .. }) | Ok(StepResult::Pipe { .. }) => {
-                Err(Self::io_function_error())
-            }
-            Err(e) => Err(e),
-        };
-        CallOutcome {
-            result,
-            fuel_used: outcome.fuel_used,
+        if self.signature.effects.io {
+            return CallOutcome {
+                result: Err(Self::io_function_error()),
+                fuel_used: 0,
+            };
         }
+        eval::eval_pure(&self.program, args, self.signature.ret_optional, limits)
     }
 
     /// Evaluates a pure function over a batch of argument rows on a single

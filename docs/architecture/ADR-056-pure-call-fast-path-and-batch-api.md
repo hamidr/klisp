@@ -61,11 +61,12 @@ pure `klisp` UDF 10,000+ times). Today:
 ## Decision
 
 1. **Direct pure fast path in `eval.rs` and `CompiledFn::call` (`src/eval.rs`, `src/lib.rs`):**
-   - When `self.signature.effects.io` is `true`, `CompiledFn::call` keeps the
-     existing `self.step(...)` fallback (preserving 100% identical `fuel_used`
-     and conditional-branch behavior for IO functions).
-   - When `!self.signature.effects.io` (all pure functions), `CompiledFn::call`
-     checks `check_args(args)` and calls `eval::eval_pure(&self.program, args, self.signature.ret_optional, limits)`
+   - `CompiledFn::call` checks `check_args(args)`, rejects functions with
+     `self.signature.effects.io == true` immediately with
+     `CallError::Body("IO function must be run with step")` and `fuel_used: 0`
+     (matching `call_batch` / `call_batch_all` and `klisp-capi` docs; no
+     `step` fallback), and otherwise calls
+     `eval::eval_pure(&self.program, args, self.signature.ret_optional, limits)`
      directly:
      - Bypasses `Journal::new()`, `IoCache::new()`, `ChainLimits`,
        `io::drive_step`, and `args.to_vec()` via a new
