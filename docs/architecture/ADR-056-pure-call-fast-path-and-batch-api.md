@@ -1,7 +1,7 @@
 ---
 id: ADR-056
 title: Pure CompiledFn::call fast path and reusable-VM batch call API
-status: proposed
+status: accepted
 date: 2026-12-21
 status_date: 2026-12-21
 summary: Bypass step/Journal in pure CompiledFn::call and add Rust + klisp-capi batch call APIs with >=30% 10k-row speedup
@@ -68,8 +68,9 @@ pure `klisp` UDF 10,000+ times). Today:
      checks `check_args(args)` and calls `eval::eval_pure(&self.program, args, self.signature.ret_optional, limits)`
      directly:
      - Bypasses `Journal::new()`, `IoCache::new()`, `ChainLimits`,
-       `io::drive_step`, and `args.to_vec()` (writes `args` directly into the
-       root frame's `locals` slice).
+       `io::drive_step`, and `args.to_vec()` via a new
+       `Machine::call_top_slice(&mut self, args: &[Value])` that loads `&[Value]`
+       directly into the reused `self.locals` buffer.
      - Applies `wrap_optional(val, ret_optional)` (matching `src/io.rs:1690-1696`),
        enforces `Limits` (fuel, depth, pipe operators, memory budget,
        cancellation), and calls `m.release_all()` on every exit path.
@@ -97,8 +98,12 @@ pure `klisp` UDF 10,000+ times). Today:
        row. (If `self.signature.effects.io`, every row returns the IO body error
        with `fuel_used: 0`.)
 
-3. **C API and C++ wrappers (`klisp-capi/src/call.rs`, `klisp-capi/include/klisp.hpp`):**
+3. **C API and C++ wrappers (`klisp-capi/src/call.rs`, `klisp-capi/src/limits.rs`, `klisp-capi/include/klisp.hpp`):**
    Keep `KLISP_ABI_VERSION = 16` (additive symbols, zero new handle types):
+   - In `klisp_limits::apply` (`klisp-capi/src/limits.rs:114-120`), pass
+     `&klisp::Unlimited` directly when `self.memory_cap == usize::MAX && self.budget.is_none()`,
+     eliminating `CallBudget` atomic `fetch_add`/`fetch_sub` overhead on
+     unbounded calls and batches.
    - Flat row-major input: `args: *const *const klisp_value` of length
      `row_count * arity` (may be null when `row_count == 0 || arity == 0`);
      checked against overflow (`row_count.checked_mul(arity)`) and function
@@ -164,6 +169,10 @@ pure `klisp` UDF 10,000+ times). Today:
 - *Dedicated `klisp_batch` / `klisp_vm` opaque handle type:* Lost because flat
   row-major `const klisp_value *const *` arrays reuse existing handles with
   zero extra lifecycle/free calls and zero new C types.
+- *Columnar / unboxed primitive C batch buffers (e.g. raw `const int64_t *` columns):*
+  Deferred because per-type columnar APIs multiply the C ABI surface; revisit
+  only if profiling a real host workload shows `klisp_value` handle allocation
+  dominates after ADR-056.
 - *Single C function switching fail-fast vs. continue-on-error via a boolean flag:*
   Lost because `out_failed_row` vs. `out_row_errors` have different nullability
   and ownership contracts; two explicit C entry points prevent misuse.
