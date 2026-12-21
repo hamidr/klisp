@@ -1,7 +1,7 @@
 ---
 id: ADR-055
 title: First-class dyn values, Result, typed decode/encode, and opaque dyn codecs
-status: accepted
+status: implementing
 date: 2026-12-21
 status_date: 2026-12-21
 summary: Add JSON-like dyn type, first-class (result T E), symmetric decode/encode, dyn/* navigation, opaque codecs, and C ABI
