@@ -820,13 +820,12 @@ pub(crate) fn decode_dyn(
                 },
                 DynSchema::Map(val_schema) => match v {
                     DynVal::Object(entries) => {
-                        let keys: Vec<Arc<str>> =
-                            entries.keys().map(|k| Arc::from(k.as_str())).collect();
+                        let keys: Vec<Arc<str>> = entries.keys().map(Arc::clone).collect();
                         stack.push(Step::BuildMap(keys));
                         for (k, val) in entries.iter().rev() {
                             stack.push(Step::PopPath);
                             stack.push(Step::Enter(val_schema, val));
-                            stack.push(Step::PushPath(Arc::from(k.as_str())));
+                            stack.push(Step::PushPath(Arc::clone(k)));
                         }
                     }
                     _ => {
@@ -876,7 +875,7 @@ pub(crate) fn decode_dyn(
                             }
                         }
                     }
-                    DynVal::Object(entries) => match entries.get("tag") {
+                    DynVal::Object(entries) => match entries.get("tag").map(Arc::as_ref) {
                         Some(DynVal::Text(tag)) => {
                             match variants
                                 .iter()
@@ -1006,27 +1005,31 @@ pub(crate) fn encode_dyn(
     while let Some(step) = stack.pop() {
         match step {
             Step::BuildArray(len) => {
-                let items = built.split_off(built.len().saturating_sub(len));
+                let items: Vec<Arc<DynVal>> = built
+                    .split_off(built.len().saturating_sub(len))
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect();
                 charge(len.saturating_mul(std::mem::size_of::<DynVal>()))?;
-                built.push(DynVal::Array(items));
+                built.push(DynVal::Array(Arc::new(items)));
             }
             Step::BuildObject(keys) => {
                 let vals = built.split_off(built.len().saturating_sub(keys.len()));
                 let entry_overhead =
-                    std::mem::size_of::<String>().saturating_add(std::mem::size_of::<DynVal>());
+                    std::mem::size_of::<Arc<str>>().saturating_add(std::mem::size_of::<DynVal>());
                 let mut bytes = 0usize;
                 let mut map = BTreeMap::new();
                 for (k, v) in keys.into_iter().zip(vals) {
                     bytes = bytes.saturating_add(entry_overhead).saturating_add(k.len());
-                    map.insert(k, v);
+                    map.insert(Arc::from(k), Arc::new(v));
                 }
                 charge(bytes)?;
-                built.push(DynVal::Object(map));
+                built.push(DynVal::Object(Arc::new(map)));
             }
             Step::BuildTaggedVariant(tag) => {
                 let payload = built.pop().expect("encoded variant payload");
                 let entry_overhead =
-                    std::mem::size_of::<String>().saturating_add(std::mem::size_of::<DynVal>());
+                    std::mem::size_of::<Arc<str>>().saturating_add(std::mem::size_of::<DynVal>());
                 charge(
                     entry_overhead
                         .saturating_mul(2)
@@ -1034,9 +1037,9 @@ pub(crate) fn encode_dyn(
                         .saturating_add(8),
                 )?;
                 let mut map = BTreeMap::new();
-                map.insert("tag".to_string(), DynVal::Text(tag));
-                map.insert("value".to_string(), payload);
-                built.push(DynVal::Object(map));
+                map.insert(Arc::from("tag"), Arc::new(DynVal::Text(tag)));
+                map.insert(Arc::from("value"), Arc::new(payload));
+                built.push(DynVal::Object(Arc::new(map)));
             }
             Step::Enter(s, v) => match (s, v) {
                 (DynSchema::Int, Value::Int(n)) => built.push(DynVal::Int(*n)),

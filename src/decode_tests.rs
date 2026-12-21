@@ -423,7 +423,7 @@ fn given_host_opaque_dyn_codec_when_decoded_encoded_and_reloaded_then_works_and_
 #[test]
 fn given_memory_budget_when_decoding_or_encoding_large_dyn_then_charges_budget() {
     let f = declare("dec_list", "(fn [^dyn d] (decode (list text) d))").unwrap();
-    let big = DynVal::Array(
+    let big = DynVal::array(
         (0..200)
             .map(|i| DynVal::text(format!("item-{i:04}")))
             .collect(),

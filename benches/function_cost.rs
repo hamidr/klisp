@@ -282,6 +282,38 @@ fn bench_hot_loops(c: &mut Criterion, limits: &Limits<'_>) {
     assert!(!has_lazy_op(&large_container));
     assert!(matches!(&large_out, Value::List(xs) if xs.len() == LARGE_CONTAINER_LEN as usize));
 
+    let dyn_nav = declare(
+        "dyn_nav",
+        r#"(fn [^dyn doc]
+             (match (dyn/get doc "outer")
+               nil 0
+               (some outer)
+                 (match (dyn/get outer "items")
+                   nil 0
+                   (some items)
+                     (match (dyn/at items 500)
+                       nil 0
+                       (some item)
+                         (match (dyn/get item "id")
+                           nil 0
+                           (some _) 1)))))"#,
+    )
+    .expect("declare dyn_nav");
+    let mut json_buf = String::from(r#"{"outer":{"items":["#);
+    for i in 0..1000 {
+        if i > 0 {
+            json_buf.push(',');
+        }
+        json_buf.push_str(&format!(r#"{{"id":{i},"payload":"item-{i}"}}"#));
+    }
+    json_buf.push_str(r#"]}}"#);
+    let dyn_doc = Value::dyn_val(klisp::DynVal::from_json(&json_buf).expect("parse bench json"));
+    let dyn_args = [dyn_doc];
+    assert_eq!(
+        dyn_nav.call(&dyn_args, limits).result.unwrap(),
+        Value::Int(1)
+    );
+
     let mut group = c.benchmark_group("vm");
     group.bench_function("fib_20_non_tail_calls", |b| {
         b.iter(|| fib.call(black_box(&[Value::Int(20)]), limits))
@@ -303,6 +335,9 @@ fn bench_hot_loops(c: &mut Criterion, limits: &Limits<'_>) {
     });
     group.bench_function("large_container_return", |b| {
         b.iter(|| large_container.call(black_box(&large_args), limits))
+    });
+    group.bench_function("dyn_get_nested_1k", |b| {
+        b.iter(|| dyn_nav.call(black_box(&dyn_args), limits))
     });
     group.finish();
 }

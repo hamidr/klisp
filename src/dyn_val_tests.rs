@@ -343,7 +343,7 @@ fn given_dyn_and_result_when_heap_bytes_checked_then_nested_allocations_are_coun
     let obj = DynVal::object(map);
     assert_eq!(
         obj.heap_bytes(),
-        "key".len() + std::mem::size_of::<String>() + std::mem::size_of::<DynVal>() + "val".len()
+        "key".len() + std::mem::size_of::<Arc<str>>() + std::mem::size_of::<DynVal>() + "val".len()
     );
 
     let val_dyn = Value::dyn_val(obj.clone());

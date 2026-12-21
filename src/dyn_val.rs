@@ -42,8 +42,8 @@ pub enum DynVal {
     Int(i64),
     Float(f64),
     Text(Arc<str>),
-    Array(Vec<DynVal>),
-    Object(BTreeMap<String, DynVal>),
+    Array(Arc<Vec<Arc<DynVal>>>),
+    Object(Arc<BTreeMap<Arc<str>, Arc<DynVal>>>),
 }
 
 impl DynVal {
@@ -74,12 +74,17 @@ impl DynVal {
 
     /// Builds an array dynamic value.
     pub fn array(items: Vec<DynVal>) -> Self {
-        DynVal::Array(items)
+        DynVal::Array(Arc::new(items.into_iter().map(Arc::new).collect()))
     }
 
     /// Builds an object dynamic value with deterministic sorted keys.
     pub fn object(entries: BTreeMap<String, DynVal>) -> Self {
-        DynVal::Object(entries)
+        DynVal::Object(Arc::new(
+            entries
+                .into_iter()
+                .map(|(k, v)| (Arc::from(k), Arc::new(v)))
+                .collect(),
+        ))
     }
 
     /// Returns the dynamic kind name (`"null"`, `"bool"`, `"int"`, `"float"`,
@@ -112,14 +117,14 @@ impl DynVal {
                 DynVal::Array(items) => {
                     total = total
                         .saturating_add(items.len().saturating_mul(std::mem::size_of::<DynVal>()));
-                    walk.enter_all(items.iter());
+                    walk.enter_all(items.iter().map(Arc::as_ref));
                 }
                 DynVal::Object(entries) => {
-                    let entry_overhead =
-                        std::mem::size_of::<String>().saturating_add(std::mem::size_of::<DynVal>());
-                    for (k, v) in entries {
+                    let entry_overhead = std::mem::size_of::<Arc<str>>()
+                        .saturating_add(std::mem::size_of::<DynVal>());
+                    for (k, v) in entries.iter() {
                         total = total.saturating_add(entry_overhead).saturating_add(k.len());
-                        walk.enter(v);
+                        walk.enter(v.as_ref());
                     }
                 }
             }
@@ -163,10 +168,12 @@ impl DynVal {
     fn take_orphans(&mut self) -> Option<DynOrphans> {
         match self {
             DynVal::Array(items) if !items.is_empty() => {
-                Some(DynOrphans::Array(std::mem::take(items)))
+                let old = std::mem::replace(items, Arc::new(Vec::new()));
+                Arc::try_unwrap(old).ok().map(DynOrphans::Array)
             }
             DynVal::Object(entries) if !entries.is_empty() => {
-                Some(DynOrphans::Object(std::mem::take(entries)))
+                let old = std::mem::replace(entries, Arc::new(BTreeMap::new()));
+                Arc::try_unwrap(old).ok().map(DynOrphans::Object)
             }
             _ => None,
         }
@@ -174,8 +181,8 @@ impl DynVal {
 }
 
 enum DynOrphans {
-    Array(Vec<DynVal>),
-    Object(BTreeMap<String, DynVal>),
+    Array(Vec<Arc<DynVal>>),
+    Object(BTreeMap<Arc<str>, Arc<DynVal>>),
 }
 
 thread_local! {
@@ -197,7 +204,7 @@ impl DynOrphans {
 
     fn free_without_drain(self) {
         let mut pending: Traversal<DynOrphans, Infallible> = Traversal::new();
-        let mut values = Vec::new();
+        let mut values: Vec<Arc<DynVal>> = Vec::new();
         pending.enter(self);
         while let Some(event) = pending.next() {
             let orphans = match event {
@@ -208,9 +215,11 @@ impl DynOrphans {
                 DynOrphans::Array(items) => values.extend(items),
                 DynOrphans::Object(entries) => values.extend(entries.into_values()),
             }
-            for mut value in values.drain(..) {
-                if let Some(children) = value.take_orphans() {
-                    pending.enter(children);
+            for arc_val in values.drain(..) {
+                if let Ok(mut value) = Arc::try_unwrap(arc_val) {
+                    if let Some(children) = value.take_orphans() {
+                        pending.enter(children);
+                    }
                 }
             }
         }
@@ -228,64 +237,18 @@ impl Drop for DynVal {
     }
 }
 
-enum CloneExit {
-    Array(usize),
-    Object(Vec<String>),
-}
-
 impl Clone for DynVal {
+    #[inline]
     fn clone(&self) -> Self {
         match self {
-            DynVal::Null => return DynVal::Null,
-            DynVal::Bool(b) => return DynVal::Bool(*b),
-            DynVal::Int(n) => return DynVal::Int(*n),
-            DynVal::Float(x) => return DynVal::Float(*x),
-            DynVal::Text(s) => return DynVal::Text(Arc::clone(s)),
-            DynVal::Array(v) if v.is_empty() => return DynVal::Array(Vec::new()),
-            DynVal::Object(m) if m.is_empty() => return DynVal::Object(BTreeMap::new()),
-            _ => {}
+            DynVal::Null => DynVal::Null,
+            DynVal::Bool(b) => DynVal::Bool(*b),
+            DynVal::Int(n) => DynVal::Int(*n),
+            DynVal::Float(x) => DynVal::Float(*x),
+            DynVal::Text(s) => DynVal::Text(Arc::clone(s)),
+            DynVal::Array(items) => DynVal::Array(Arc::clone(items)),
+            DynVal::Object(entries) => DynVal::Object(Arc::clone(entries)),
         }
-        let mut walk: Traversal<&DynVal, CloneExit> = Traversal::new();
-        let mut built: Vec<DynVal> = Vec::new();
-        walk.enter(self);
-        while let Some(event) = walk.next() {
-            match event {
-                Event::Enter(cur) => match cur {
-                    DynVal::Null => built.push(DynVal::Null),
-                    DynVal::Bool(b) => built.push(DynVal::Bool(*b)),
-                    DynVal::Int(n) => built.push(DynVal::Int(*n)),
-                    DynVal::Float(x) => built.push(DynVal::Float(*x)),
-                    DynVal::Text(s) => built.push(DynVal::Text(Arc::clone(s))),
-                    DynVal::Array(items) => {
-                        walk.exit(CloneExit::Array(items.len()));
-                        walk.enter_all(items.iter());
-                    }
-                    DynVal::Object(entries) => {
-                        let mut keys = Vec::with_capacity(entries.len());
-                        let mut vals = Vec::with_capacity(entries.len());
-                        for (k, v) in entries {
-                            keys.push(k.clone());
-                            vals.push(v);
-                        }
-                        walk.exit(CloneExit::Object(keys));
-                        walk.enter_all(vals);
-                    }
-                },
-                Event::Exit(CloneExit::Array(len)) => {
-                    let items = built.split_off(built.len().saturating_sub(len));
-                    built.push(DynVal::Array(items));
-                }
-                Event::Exit(CloneExit::Object(keys)) => {
-                    let vals = built.split_off(built.len().saturating_sub(keys.len()));
-                    let mut map = BTreeMap::new();
-                    for (k, v) in keys.into_iter().zip(vals) {
-                        map.insert(k, v);
-                    }
-                    built.push(DynVal::Object(map));
-                }
-            }
-        }
-        built.pop().expect("clone root")
     }
 }
 
@@ -304,15 +267,19 @@ impl PartialEq for DynVal {
                 (DynVal::Int(x), DynVal::Int(y)) if x == y => {}
                 (DynVal::Float(x), DynVal::Float(y)) if x == y || (x.is_nan() && y.is_nan()) => {}
                 (DynVal::Text(x), DynVal::Text(y)) if x == y => {}
+                (DynVal::Array(x), DynVal::Array(y)) if Arc::ptr_eq(x, y) => {}
                 (DynVal::Array(x), DynVal::Array(y)) if x.len() == y.len() => {
-                    walk.enter_all(x.iter().zip(y.iter()));
+                    walk.enter_all(x.iter().map(Arc::as_ref).zip(y.iter().map(Arc::as_ref)));
                 }
+                (DynVal::Object(x), DynVal::Object(y)) if Arc::ptr_eq(x, y) => {}
                 (DynVal::Object(x), DynVal::Object(y)) if x.len() == y.len() => {
                     for ((kx, vx), (ky, vy)) in x.iter().zip(y.iter()) {
                         if kx != ky {
                             return false;
                         }
-                        walk.enter((vx, vy));
+                        if !Arc::ptr_eq(vx, vy) {
+                            walk.enter((vx.as_ref(), vy.as_ref()));
+                        }
                     }
                 }
                 _ => return false,
@@ -333,8 +300,11 @@ impl fmt::Display for DynVal {
 }
 
 enum DebugFrame<'a> {
-    Array(std::slice::Iter<'a, DynVal>, bool),
-    Object(std::collections::btree_map::Iter<'a, String, DynVal>, bool),
+    Array(std::slice::Iter<'a, Arc<DynVal>>, bool),
+    Object(
+        std::collections::btree_map::Iter<'a, Arc<str>, Arc<DynVal>>,
+        bool,
+    ),
     EntryValue(&'a DynVal),
     CloseTuple,
 }
@@ -366,8 +336,8 @@ impl fmt::Debug for DynVal {
                     };
                     out.item_start(started)?;
                     walk.enter(DebugFrame::Object(iter, true));
-                    walk.enter(DebugFrame::EntryValue(val));
-                    out.flagged(key)?;
+                    walk.enter(DebugFrame::EntryValue(val.as_ref()));
+                    out.flagged(&**key)?;
                 }
                 DebugFrame::EntryValue(val) => {
                     out.text(": ")?;
@@ -433,8 +403,11 @@ fn debug_open_dyn<'a>(
 }
 
 enum JsonWriteFrame<'a> {
-    Array(std::slice::Iter<'a, DynVal>, bool),
-    Object(std::collections::btree_map::Iter<'a, String, DynVal>, bool),
+    Array(std::slice::Iter<'a, Arc<DynVal>>, bool),
+    Object(
+        std::collections::btree_map::Iter<'a, Arc<str>, Arc<DynVal>>,
+        bool,
+    ),
 }
 
 fn write_json_fmt(root: &DynVal, out: &mut impl fmt::Write) -> fmt::Result {
@@ -523,8 +496,8 @@ fn write_json_str(out: &mut impl fmt::Write, s: &str) -> fmt::Result {
 }
 
 enum ParseFrame {
-    Array(Vec<DynVal>),
-    Object(BTreeMap<String, DynVal>, Option<String>),
+    Array(Vec<Arc<DynVal>>),
+    Object(BTreeMap<Arc<str>, Arc<DynVal>>, Option<Arc<str>>),
 }
 
 struct JsonParser<'a> {
@@ -572,7 +545,7 @@ impl<'a> JsonParser<'a> {
                     self.skip_ws();
                     if self.peek() == Some(b']') {
                         self.pos += 1;
-                        DynVal::Array(Vec::new())
+                        DynVal::Array(Arc::new(Vec::new()))
                     } else {
                         frames.push(ParseFrame::Array(Vec::new()));
                         continue;
@@ -586,9 +559,9 @@ impl<'a> JsonParser<'a> {
                     self.skip_ws();
                     if self.peek() == Some(b'}') {
                         self.pos += 1;
-                        DynVal::Object(BTreeMap::new())
+                        DynVal::Object(Arc::new(BTreeMap::new()))
                     } else {
-                        let key = self.parse_string()?;
+                        let key = Arc::from(self.parse_string()?);
                         self.skip_ws();
                         if self.peek() != Some(b':') {
                             return Err(self.syntax(self.pos, "expected ':' after object key"));
@@ -625,7 +598,7 @@ impl<'a> JsonParser<'a> {
                 };
                 match frame {
                     ParseFrame::Array(items) => {
-                        items.push(val);
+                        items.push(Arc::new(val));
                         self.skip_ws();
                         match self.peek() {
                             Some(b',') => {
@@ -637,7 +610,7 @@ impl<'a> JsonParser<'a> {
                                 let Some(ParseFrame::Array(items)) = frames.pop() else {
                                     unreachable!();
                                 };
-                                val = DynVal::Array(items);
+                                val = DynVal::Array(Arc::new(items));
                             }
                             _ => {
                                 return Err(self.syntax(self.pos, "expected ',' or ']' in array"));
@@ -646,13 +619,13 @@ impl<'a> JsonParser<'a> {
                     }
                     ParseFrame::Object(entries, pending_key) => {
                         let key = pending_key.take().expect("object pending key");
-                        entries.insert(key, val);
+                        entries.insert(key, Arc::new(val));
                         self.skip_ws();
                         match self.peek() {
                             Some(b',') => {
                                 self.pos += 1;
                                 self.skip_ws();
-                                let next_key = self.parse_string()?;
+                                let next_key = Arc::from(self.parse_string()?);
                                 self.skip_ws();
                                 if self.peek() != Some(b':') {
                                     return Err(
@@ -668,7 +641,7 @@ impl<'a> JsonParser<'a> {
                                 let Some(ParseFrame::Object(entries, _)) = frames.pop() else {
                                     unreachable!();
                                 };
-                                val = DynVal::Object(entries);
+                                val = DynVal::Object(Arc::new(entries));
                             }
                             _ => {
                                 return Err(self.syntax(self.pos, "expected ',' or '}' in object"));

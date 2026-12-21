@@ -689,11 +689,8 @@ impl Machine<'_, '_> {
                 [Value::Dyn(d), Value::Text(k)] => match d.as_ref() {
                     crate::dyn_val::DynVal::Object(map) => match map.get(k.as_ref()) {
                         Some(v) => {
-                            let bytes = std::mem::size_of::<Value>()
-                                .saturating_add(std::mem::size_of::<crate::dyn_val::DynVal>())
-                                .saturating_add(v.heap_bytes());
-                            self.alloc(bytes)?;
-                            Ok(Value::some(Value::dyn_val(v.clone())))
+                            self.alloc(std::mem::size_of::<Value>())?;
+                            Ok(Value::some(Value::Dyn(Arc::clone(v))))
                         }
                         None => Ok(Value::nil()),
                     },
@@ -706,11 +703,8 @@ impl Machine<'_, '_> {
                     crate::dyn_val::DynVal::Array(items) => {
                         match usize::try_from(*i).ok().and_then(|idx| items.get(idx)) {
                             Some(v) => {
-                                let bytes = std::mem::size_of::<Value>()
-                                    .saturating_add(std::mem::size_of::<crate::dyn_val::DynVal>())
-                                    .saturating_add(v.heap_bytes());
-                                self.alloc(bytes)?;
-                                Ok(Value::some(Value::dyn_val(v.clone())))
+                                self.alloc(std::mem::size_of::<Value>())?;
+                                Ok(Value::some(Value::Dyn(Arc::clone(v))))
                             }
                             None => Ok(Value::nil()),
                         }
