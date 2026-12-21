@@ -1172,7 +1172,7 @@ mod tests {
             {
                 StepResult::Done(_) => break,
                 StepResult::Command { command, .. } if command.name == "post" => {
-                    journal.push_error(command.name, command.args, "refused");
+                    journal.push_failed(command.name, command.args, Value::text("refused"));
                 }
                 StepResult::Command { command, .. } => {
                     assert!(run.answer(&command).is_ok(), "{}", command.name);

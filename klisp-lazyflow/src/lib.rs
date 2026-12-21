@@ -9,10 +9,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use klisp::{
-    BatchStepOutcome, BatchStepResult, Budget, BudgetExceeded, CallError, ChainLimits, CompiledFn,
-    DEFAULT_FUEL, DEFAULT_MAX_DEPTH, DEFAULT_MAX_PIPE_OPERATORS, DEFAULT_MAX_STEPS, Func,
-    FusableStage, IndexedCommand, IndexedPipe, Journal, Limits, PipeHead, PipeStage, PipeTerminal,
-    PipeVal, StagePrefixId, StepResult, Unlimited, Value,
+    Budget, BudgetExceeded, CallError, ChainLimits, Command, CompiledFn, DEFAULT_FUEL,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_PIPE_OPERATORS, DEFAULT_MAX_STEPS, Func, FusableStage, Journal,
+    Limits, PipeHead, PipeStage, PipeTerminal, PipeVal, StagePrefixId, StepOutcome, StepResult,
+    Unlimited, Value,
 };
 pub use lazyflow::prelude::{CancelToken, Pipe, PipeError, PullOperator};
 use lazyflow::prelude::{MemoryBudget, MemoryContext, MemoryExceeded};
@@ -582,7 +582,7 @@ fn eval_io_func<'a>(
                         Err(err) => {
                             journal_guard
                                 .charge(args_bytes.saturating_add(err.len()), &limits.cancel)?;
-                            sub_journal.push_error(command.name, command.args, err);
+                            sub_journal.push_failed(command.name, command.args, Value::text(&err));
                         }
                     }
                 }
@@ -633,7 +633,7 @@ fn eval_io_func<'a>(
                                 let msg = err.to_string();
                                 journal_guard
                                     .charge(args_bytes.saturating_add(msg.len()), &limits.cancel)?;
-                                sub_journal.push_error(jcmd.name, jcmd.args, msg);
+                                sub_journal.push_failed(jcmd.name, jcmd.args, Value::text(&msg));
                             }
                         },
                     }
@@ -1862,79 +1862,61 @@ impl Default for DriveOptions {
     }
 }
 
-async fn execute_batch_commands(
-    cmds: Vec<IndexedCommand>,
+async fn execute_command(
+    cmd: Command,
     journal: &mut Journal,
     registry: &PipeRegistry,
 ) -> Result<(), DriveError> {
-    let mut futs = Vec::with_capacity(cmds.len());
-    for item in cmds {
-        let Some(handler) = registry.commands.get(&item.command.name) else {
-            return Err(DriveError::Unregistered(item.command.name));
-        };
-        let fut = (handler)(item.command.args.clone());
-        futs.push((item.command, fut));
-    }
-    for (cmd, fut) in futs {
-        match fut.await {
-            Ok(res) => journal.push(cmd.name, cmd.args, res),
-            Err(err) => journal.push_error(cmd.name, cmd.args, err),
-        }
+    let Some(handler) = registry.commands.get(&cmd.name) else {
+        return Err(DriveError::Unregistered(cmd.name));
+    };
+    let fut = (handler)(cmd.args.clone());
+    match fut.await {
+        Ok(res) => journal.push(cmd.name, cmd.args, res),
+        Err(err) => journal.push_failed(cmd.name, cmd.args, Value::text(&err)),
     }
     Ok(())
 }
 
-async fn execute_batch_pipes(
-    pipes: Vec<IndexedPipe>,
+async fn execute_pipe(
+    terminal: PipeTerminal,
     compiled: &Arc<CompiledFn>,
     journal: &mut Journal,
     registry: &Arc<PipeRegistry>,
     pipe_limits: &PipeLimits,
     policy: PipeErrorPolicy,
 ) -> Result<(), DriveError> {
-    let mut join_set = tokio::task::JoinSet::new();
-    for (pos, item) in pipes.into_iter().enumerate() {
-        let compiled_c = Arc::clone(compiled);
-        let registry_c = Arc::clone(registry);
-        let limits_c = pipe_limits.clone();
-        join_set.spawn(async move {
-            let jcmd = item.terminal.to_journal_command();
-            let res = run_terminal_checked(compiled_c, &item.terminal, registry_c, &limits_c).await;
-            (pos, jcmd, res)
-        });
-    }
-    let mut results = Vec::with_capacity(join_set.len());
-    while let Some(joined) = join_set.join_next().await {
-        let (pos, jcmd, res) =
-            joined.map_err(|e| DriveError::Pipe(PipeError::Panicked(e.to_string())))?;
-        results.push((pos, jcmd, res));
-    }
-    results.sort_by_key(|(pos, _, _)| *pos);
-    for (_, jcmd, res) in results {
-        match res {
-            Ok(val) => journal.push(jcmd.name, jcmd.args, val),
-            Err(TerminalError::Failed(val)) => {
-                journal.push_failed(jcmd.name, jcmd.args, val);
-            }
-            Err(TerminalError::Pipe(err)) => match policy {
-                PipeErrorPolicy::JournalError => {
-                    journal.push_error(jcmd.name, jcmd.args, err.to_string());
-                }
-                PipeErrorPolicy::FailFast => return Err(DriveError::Pipe(err)),
-            },
+    let jcmd = terminal.to_journal_command();
+    let res = run_terminal_checked(
+        Arc::clone(compiled),
+        &terminal,
+        Arc::clone(registry),
+        pipe_limits,
+    )
+    .await;
+    match res {
+        Ok(val) => journal.push(jcmd.name, jcmd.args, val),
+        Err(TerminalError::Failed(val)) => {
+            journal.push_failed(jcmd.name, jcmd.args, val);
         }
+        Err(TerminalError::Pipe(err)) => match policy {
+            PipeErrorPolicy::JournalError => {
+                journal.push_failed(jcmd.name, jcmd.args, Value::text(&err.to_string()));
+            }
+            PipeErrorPolicy::FailFast => return Err(DriveError::Pipe(err)),
+        },
     }
     Ok(())
 }
 
-fn step_batch_with_pipe_limits(
+fn step_with_pipe_limits(
     compiled: &CompiledFn,
     args: &[Value],
     journal: &mut Journal,
     pipe_limits: &PipeLimits,
     options: &DriveOptions,
     fuel_spent: u64,
-) -> BatchStepOutcome {
+) -> StepOutcome {
     let cancel = || pipe_limits.cancel.is_cancelled();
     let budget: &dyn Budget = pipe_limits
         .budget
@@ -1948,11 +1930,11 @@ fn step_batch_with_pipe_limits(
     let chain_limits = ChainLimits::new(limits)
         .with_max_steps(options.max_steps)
         .with_fuel_spent(fuel_spent);
-    compiled.step_batch(args, journal, &chain_limits)
+    compiled.step(args, journal, &chain_limits)
 }
 
 /// Drives an `io`-effect [`CompiledFn`] to completion against `journal` and `registry`,
-/// executing frontier IO commands and [`PipeTerminal`]s and recording completed outcomes in `journal`.
+/// executing IO commands and [`PipeTerminal`]s and recording completed outcomes in `journal`.
 pub async fn drive_fn(
     compiled: Arc<CompiledFn>,
     args: &[Value],
@@ -1964,16 +1946,16 @@ pub async fn drive_fn(
     let mut fuel_spent = chain_limits.fuel_spent;
     loop {
         let cur_limits = chain_limits.with_fuel_spent(fuel_spent);
-        let outcome = compiled.step_batch(args, journal, &cur_limits);
+        let outcome = compiled.step(args, journal, &cur_limits);
         fuel_spent = fuel_spent.saturating_add(outcome.fuel_used);
         match outcome.result.map_err(DriveError::Call)? {
-            BatchStepResult::Done(val) => return Ok(val),
-            BatchStepResult::Commands(cmds) => {
-                execute_batch_commands(cmds, journal, &registry).await?;
+            StepResult::Done(val) => return Ok(val),
+            StepResult::Command { command, .. } => {
+                execute_command(command, journal, &registry).await?;
             }
-            BatchStepResult::Pipes(pipes) => {
-                execute_batch_pipes(
-                    pipes,
+            StepResult::Pipe { terminal, .. } => {
+                execute_pipe(
+                    terminal,
                     &compiled,
                     journal,
                     &registry,
@@ -1984,7 +1966,7 @@ pub async fn drive_fn(
             }
             other => {
                 return Err(DriveError::Pipe(PipeError::from(format!(
-                    "unexpected klisp batch step result: {other:?}"
+                    "unexpected klisp step result: {other:?}"
                 ))));
             }
         }
@@ -2010,7 +1992,7 @@ pub async fn drive_pipe_io(
         if pipe_limits.cancel.is_cancelled() {
             return Err(DriveError::Call(CallError::Cancelled));
         }
-        let outcome = step_batch_with_pipe_limits(
+        let outcome = step_with_pipe_limits(
             &compiled,
             args,
             &mut journal,
@@ -2020,13 +2002,13 @@ pub async fn drive_pipe_io(
         );
         fuel_spent = fuel_spent.saturating_add(outcome.fuel_used);
         match outcome.result.map_err(DriveError::Call)? {
-            BatchStepResult::Done(val) => return Ok(val),
-            BatchStepResult::Commands(cmds) => {
-                execute_batch_commands(cmds, &mut journal, &registry).await?;
+            StepResult::Done(val) => return Ok(val),
+            StepResult::Command { command, .. } => {
+                execute_command(command, &mut journal, &registry).await?;
             }
-            BatchStepResult::Pipes(pipes) => {
-                execute_batch_pipes(
-                    pipes,
+            StepResult::Pipe { terminal, .. } => {
+                execute_pipe(
+                    terminal,
                     &compiled,
                     &mut journal,
                     &registry,
@@ -2037,7 +2019,7 @@ pub async fn drive_pipe_io(
             }
             other => {
                 return Err(DriveError::Pipe(PipeError::from(format!(
-                    "unexpected klisp batch step result: {other:?}"
+                    "unexpected klisp step result: {other:?}"
                 ))));
             }
         }
