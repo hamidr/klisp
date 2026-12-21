@@ -44,6 +44,7 @@
 <hashbrown::raw::RawTable<(usize, alloc::sync::Arc<klisp::value::PipeVal>)>>::find_or_find_insert_index::<hashbrown::map::equivalent_key<usize, usize, alloc::sync::Arc<klisp::value::PipeVal>>::{closure#0}, hashbrown::map::make_hasher<usize, alloc::sync::Arc<klisp::value::PipeVal>, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
 <hashbrown::raw::RawTable<(usize, alloc::sync::Arc<klisp::value::PipeVal>)>>::reserve_rehash::<hashbrown::map::make_hasher<usize, alloc::sync::Arc<klisp::value::PipeVal>, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place	1
 <hashbrown::raw::RawTable<(usize, alloc::sync::Arc<klisp::value::PipeVal>)>>::reserve_rehash::<hashbrown::map::make_hasher<usize, alloc::sync::Arc<klisp::value::PipeVal>, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
+<klisp::BatchRunner>::eval_row	<klisp::BatchRunner>::eval_row	1
 <klisp::Dialect as core::clone::Clone>::clone	core::ptr::drop_glue::<dyn for<'a> core::ops::function::Fn<(&'a str,), Output = core::result::Result<alloc::string::String, alloc::string::String>> + core::marker::Send + core::marker::Sync>	1
 <klisp::Dialect as core::default::Default>::default	core::ptr::drop_glue::<dyn for<'a> core::ops::function::Fn<(&'a str,), Output = core::result::Result<alloc::string::String, alloc::string::String>> + core::marker::Send + core::marker::Sync>	1
 <klisp::Dialect>::resolve_contract	<klisp::Dialect>::resolve_contract	1
@@ -56,6 +57,9 @@
 <klisp::artifact::CachedSnapshotDecoder>::decode_pipe_head	<klisp::artifact::CachedSnapshotDecoder>::decode_pipe_head	3
 <klisp::budget::CompileBudgetGuard as core::ops::drop::Drop>::drop	<klisp::budget::CompileBudgetGuard as core::ops::drop::Drop>::drop	1
 <klisp::budget::CompileBudgetGuard>::charge_raw	<klisp::budget::CompileBudgetGuard>::charge_raw	1
+<klisp::budget::Limits>::unbounded	<fn() -> bool as core::ops::function::Fn<()>>::call	1
+<klisp::budget::Limits>::unbounded	<fn() -> bool as core::ops::function::FnMut<()>>::call_mut	1
+<klisp::budget::Limits>::unbounded	<fn() -> bool as core::ops::function::FnOnce<()>>::call_once	1
 <klisp::decode::DynSchema as core::fmt::Debug>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::dyn_val::JsonError as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::edn_codec::ValueTextError as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
@@ -65,6 +69,7 @@
 <klisp::eval::Machine>::release_frame	<klisp::eval::Machine>::release_frame	1
 <klisp::eval::Machine>::release_frame_owned	<klisp::eval::Machine>::release_frame_owned	1
 <klisp::eval::Machine>::spend	<klisp::eval::Machine>::spend	1
+<klisp::eval::Machine>::with_used	<klisp::eval::Machine>::with_used	1
 <klisp::host_pure::HostCallContext>::is_cancelled	<klisp::host_pure::HostCallContext>::is_cancelled	1
 <klisp::io::CommandType as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::journal::JournalError as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
@@ -259,6 +264,8 @@ klisp_capi::guard::catch_panic::<*mut klisp_capi::types::klisp_type, klisp_capi:
 klisp_capi::guard::catch_panic::<*mut klisp_capi::value::klisp_value, klisp_capi::value::klisp_value_clone::{closure#0}>::{closure#0}	core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>	1
 klisp_capi::guard::catch_panic::<core::result::Result<(), klisp_capi::error::klisp_error>, klisp_capi::artifact::klisp_artifact_expanded_text_with::{closure#0}>::{closure#0}	core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>	1
 klisp_capi::guard::catch_panic::<core::result::Result<(), klisp_capi::error::klisp_error>, klisp_capi::call::klisp_compiled_fn_call::{closure#0}>::{closure#0}	core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>	1
+klisp_capi::guard::catch_panic::<core::result::Result<(), klisp_capi::error::klisp_error>, klisp_capi::call::klisp_compiled_fn_call_batch::{closure#0}>::{closure#0}	core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>	1
+klisp_capi::guard::catch_panic::<core::result::Result<(), klisp_capi::error::klisp_error>, klisp_capi::call::klisp_compiled_fn_call_batch_all::{closure#0}>::{closure#0}	core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>	1
 klisp_capi::guard::catch_panic::<core::result::Result<(), klisp_capi::error::klisp_error>, klisp_capi::compiled_fn::compiled_status<klisp_capi::artifact::klisp_compiled_fn_from_artifact_text_with::{closure#0}>::{closure#0}>::{closure#0}	core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>	1
 klisp_capi::guard::catch_panic::<core::result::Result<(), klisp_capi::error::klisp_error>, klisp_capi::compiled_fn::compiled_status<klisp_capi::artifact::klisp_compiled_fn_from_artifact_text_with_dialect_and_limits::{closure#0}>::{closure#0}>::{closure#0}	core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>	1
 klisp_capi::guard::catch_panic::<core::result::Result<(), klisp_capi::error::klisp_error>, klisp_capi::compiled_fn::compiled_status<klisp_capi::declare::klisp_declare::{closure#0}>::{closure#0}>::{closure#0}	core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>	1

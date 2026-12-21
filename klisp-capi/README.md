@@ -39,6 +39,11 @@ for embedding `klisp` in non-Rust hosts (ADR-031).
   `klisp_value_get_is_ok`/`result_payload`, and
   `klisp_dialect_builder_add_opaque_dyn_codec` (with matching `Type`, `Value`,
   and `DialectBuilder` wrappers in `klisp.hpp`).
+- **Batch pure calls (ADR-056):** `klisp_compiled_fn_call_batch` (fail-fast
+  with `out_failed_row`) and `klisp_compiled_fn_call_batch_all`
+  (continue-on-error with per-row `out_row_errors`) over flat row-major
+  `const klisp_value *const *` argument arrays, plus `CompiledFn::call_batch` /
+  `call_batch_all` in `klisp.hpp`.
 
 ## Thread stack size
 

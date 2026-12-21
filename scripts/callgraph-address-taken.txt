@@ -83,6 +83,8 @@ address	<<hashbrown::raw::RawTable<(usize, alloc::sync::Arc<klisp::value::PipeVa
 address	<<klisp::Dialect>::with_fs_loader<alloc::string::String>::{closure#0} as core::ops::function::FnOnce<(&str,)>>::call_once::{shim:vtable#0}
 address	<<klisp::artifact::CachedSnapshotDecoder>::decode_pipe_table::{closure#0} as core::ops::function::FnOnce<(&clojure_reader::parse::Node,)>>::call_once::{shim:vtable#0}
 address	<<klisp::artifact::CachedSnapshotDecoder>::decode_pipe_tree::{closure#0} as core::ops::function::FnOnce<(&clojure_reader::parse::Node,)>>::call_once::{shim:vtable#0}
+address	<<klisp_capi::limits::klisp_limits>::apply<(), klisp_capi::call::klisp_compiled_fn_call_batch_all::{closure#0}::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+address	<<klisp_capi::limits::klisp_limits>::apply<core::result::Result<(), (usize, klisp::CallError)>, klisp_capi::call::klisp_compiled_fn_call_batch::{closure#0}::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
 address	<<klisp_capi::limits::klisp_limits>::apply<klisp::CallOutcome, klisp_capi::call::klisp_compiled_fn_call::{closure#0}::{closure#0}::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
 address	<<klisp_capi::limits::klisp_limits>::apply<klisp::CallOutcome, klisp_capi::pipe_exec::klisp_compiled_fn_apply_func::{closure#0}::{closure#0}::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
 address	<<klisp_capi::limits::klisp_limits>::apply<klisp::io::BatchStepOutcome, <klisp_capi::limits::klisp_limits>::apply_chain<klisp::io::BatchStepOutcome, klisp_capi::step::klisp_compiled_fn_step_batch::{closure#0}::{closure#0}>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
@@ -169,10 +171,8 @@ address	<klisp::artifact::ArtifactError as core::fmt::Display>::fmt
 address	<klisp::artifact::CachedSnapshotDecoder>::decode_pipe_table::{closure#0}
 address	<klisp::artifact::CachedSnapshotDecoder>::decode_pipe_tree::{closure#0}
 address	<klisp::budget::Unlimited as klisp::budget::Budget>::charge
+address	<klisp::budget::Unlimited as klisp::budget::Budget>::is_unlimited
 address	<klisp::budget::Unlimited as klisp::budget::Budget>::release
-address	<klisp::budget::never_cancelled as core::ops::function::Fn<()>>::call
-address	<klisp::budget::never_cancelled as core::ops::function::FnMut<()>>::call_mut
-address	<klisp::budget::never_cancelled as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
 address	<klisp::builtins::Builtin as core::fmt::Debug>::fmt
 address	<klisp::bytecode::PatRule as core::fmt::Debug>::fmt
 address	<klisp::contract::FailPolicy as core::fmt::Debug>::fmt
@@ -204,7 +204,10 @@ address	<klisp_capi::error::klisp_error_get_source::{closure#0}::{closure#0} as 
 address	<klisp_capi::guard::GUARD_DEPTH::{K#0}::{closure#1} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::Cell<u32>>>,)>>::call_once
 address	<klisp_capi::guard::chain_quiet_hook::{closure#0} as core::ops::function::FnOnce<(&std::panic::PanicHookInfo,)>>::call_once::{shim:vtable#0}
 address	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::charge
+address	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::is_unlimited
 address	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::release
+address	<klisp_capi::limits::klisp_limits>::apply::<(), klisp_capi::call::klisp_compiled_fn_call_batch_all::{closure#0}::{closure#0}>::{closure#0}
+address	<klisp_capi::limits::klisp_limits>::apply::<core::result::Result<(), (usize, klisp::CallError)>, klisp_capi::call::klisp_compiled_fn_call_batch::{closure#0}::{closure#0}>::{closure#0}
 address	<klisp_capi::limits::klisp_limits>::apply::<klisp::CallOutcome, klisp_capi::call::klisp_compiled_fn_call::{closure#0}::{closure#0}::{closure#0}>::{closure#0}
 address	<klisp_capi::limits::klisp_limits>::apply::<klisp::CallOutcome, klisp_capi::pipe_exec::klisp_compiled_fn_apply_func::{closure#0}::{closure#0}::{closure#0}>::{closure#0}
 address	<klisp_capi::limits::klisp_limits>::apply::<klisp::io::BatchStepOutcome, <klisp_capi::limits::klisp_limits>::apply_chain<klisp::io::BatchStepOutcome, klisp_capi::step::klisp_compiled_fn_step_batch::{closure#0}::{closure#0}>::{closure#0}>::{closure#0}
@@ -247,6 +250,7 @@ address	core::ptr::drop_glue::<klisp_capi::guard::chain_quiet_hook::{closure#0}>
 address	core::ptr::drop_glue::<klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}>
 address	core::ptr::drop_glue::<klisp_capi::pure_fn::HostPureAdapter>
 address	core::ptr::drop_glue::<std::sync::poison::PoisonError<std::sync::poison::mutex::MutexGuard<klisp::value::LazyState>>>
+address	klisp::budget::never_cancelled
 address	klisp_capi::guard::chain_quiet_hook::{closure#0}
 address	klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}
 address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::decode::DynSchemaOrphans>>
@@ -259,6 +263,7 @@ address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDr
 address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::value::Orphans>>
 address	std::sys::thread_local::native::lazy::destroy::<core::cell::RefCell<klisp::eval::VmScratch>>
 dyn-impl	<klisp::budget::Unlimited as klisp::budget::Budget>::charge
+dyn-impl	<klisp::budget::Unlimited as klisp::budget::Budget>::is_unlimited
 dyn-impl	<klisp::budget::Unlimited as klisp::budget::Budget>::release
 dyn-impl	<klisp_capi::dyn_codec::HostDynCodecAdapter as klisp::decode::HostDynCodec>::decode
 dyn-impl	<klisp_capi::dyn_codec::HostDynCodecAdapter as klisp::decode::HostDynCodec>::decode::{closure#0}
@@ -270,6 +275,7 @@ dyn-impl	<klisp_capi::limits::ByteCap as klisp::budget::Budget>::charge
 dyn-impl	<klisp_capi::limits::ByteCap as klisp::budget::Budget>::release
 dyn-impl	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::charge
 dyn-impl	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::charge::{closure#0}
+dyn-impl	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::is_unlimited
 dyn-impl	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::release
 dyn-impl	<klisp_capi::limits::HostBudget as klisp::budget::Budget>::charge
 dyn-impl	<klisp_capi::limits::HostBudget as klisp::budget::Budget>::release

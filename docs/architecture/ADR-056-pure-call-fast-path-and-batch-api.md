@@ -1,7 +1,7 @@
 ---
 id: ADR-056
 title: Pure CompiledFn::call fast path and reusable-VM batch call API
-status: implementing
+status: implemented
 date: 2026-12-21
 status_date: 2026-12-21
 summary: Bypass step/Journal in pure CompiledFn::call and add Rust + klisp-capi batch call APIs with >=30% 10k-row speedup
@@ -217,5 +217,5 @@ pure `klisp` UDF 10,000+ times). Today:
 - [x] G1 Pure fast path parity: `cargo test --all-features` passes pure `call` parity, error mapping, and IO rejection tests (after: T1)
 - [x] G2 Rust batch API: `cargo test --all-features` passes `call_batch` fail-fast, `call_batch_all` per-row outcomes, per-row fuel/memory reset, and cancellation tests (after: T1)
 - [x] G3 C API and C++ parity: `cargo test --manifest-path klisp-capi/Cargo.toml` and C++ `ctest` pass `call_batch` and `call_batch_all` (after: T2)
-- [ ] G4 10,000-row benchmark: `batch_10k` and C-ABI 10k-row comparison measure >= 30% per-row wall-clock overhead reduction (after: T3)
-- [ ] G5 Full gates: `scripts/gates.sh` passes with updated callgraph baselines (after: T3)
+- [x] G4 10,000-row benchmark: `batch_10k` and C-ABI 10k-row comparison measure >= 30% per-row wall-clock overhead reduction (after: T3)
+- [x] G5 Full gates: `scripts/gates.sh` passes with updated callgraph baselines (after: T3)
