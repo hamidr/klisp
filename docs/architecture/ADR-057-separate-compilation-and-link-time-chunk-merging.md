@@ -5,7 +5,7 @@ status: proposed
 date: 2026-12-29
 status_date: 2026-12-29
 summary: Compile functions against extern Signatures with Op::LoadExtern and merge chunks at link time in artifact v5
-depends_on: [ADR-006, ADR-036, ADR-037, ADR-039, ADR-049, ADR-055]
+depends_on: [ADR-006, ADR-022, ADR-031, ADR-036, ADR-037, ADR-039, ADR-049, ADR-050, ADR-053, ADR-054, ADR-055, ADR-056]
 supersedes: []
 superseded_by: []
 ---
@@ -43,12 +43,14 @@ Reaching this objective satisfies the Demand because a host can update a helper 
 
 1. **Extern signature typing (`src/typer.rs`):**
    - Extend the typer with an `externs: &[(String, Signature)]` table alongside `pure_fns` (`src/typer.rs:4415-4419`).
-   - Calling or referencing an extern symbol converts its monomorphic `Signature` (parameters, return type, and `EffectRow`) into `intern_fn(&params, ret, effects)` and records it as a direct extern dependency.
-   - Add `declare_with_externs` (under `modules`) accepting `externs: &BTreeMap<String, Signature>` (or a signature resolver callback) and returning a `CompiledFn` carrying `externs: Vec<(String, Signature)>`.
+   - Calling or referencing an extern symbol converts its full `Signature` (`src/signature.rs:2299-2304`: `params`, `ret` wrapped in `(option T)` when `ret_optional` is true, `BoundaryType::OpenRecord` instantiated with fresh row variables as in `command_sig_params`, `BoundaryType::Pipe`, and full `Effects` including `io`, `io_untagged`, `io_caps`, and `fails`) into `intern_fn(&params, ret, effects)` and records it as a direct extern dependency. Both pure and effectful (`io`, `io_caps`, `fail`, `pipe`) externs are supported from day one.
+   - Add `declare_with_externs<F>(dialect, name, source, resolver) -> Result<CompiledFn, Diagnostic>` (under `modules`), where `F: FnMut(&str) -> Result<Option<Signature>, String>` resolves only the free symbols the body actually references and returns a `CompiledFn` carrying `externs: Vec<(String, Signature)>`.
 
-2. **Unlinked bytecode op (`src/bytecode.rs`):**
+2. **Unlinked bytecode op and single `CompiledFn` type (`src/bytecode.rs`, `src/lib.rs`):**
+   - Keep a single `CompiledFn` type with `externs() -> &[(String, Signature)]` and `is_linked() -> bool` (`externs.is_empty()`).
    - Add `Op::LoadExtern(u32)` (preserving `size_of::<Op>() == 16`), indexing `Program.externs`.
    - Calling an unlinked `CompiledFn` (one with non-empty `externs`) directly via `call`, `call_batch`, `call_batch_all`, or `step` fails immediately with a clear `CallError` naming the unlinked extern.
+   - Track a `linked_from_externs: bool` flag on linked outputs and refuse artifact serialization on linked outputs (via `try_to_artifact_text(&self) -> Result<String, ArtifactError>`, keeping `to_artifact_text` for standalone/unlinked units) because a linked output's `:expanded` source does not include its merged helpers' sources.
 
 3. **Artifact v5 (`src/artifact.rs`):**
    - Bump `ARTIFACT_VERSION` from `4` to `5`.
@@ -59,16 +61,25 @@ Reaching this objective satisfies the Demand because a host can update a helper 
    - Add `CompiledFn::link<F>(&self, resolver: F) -> Result<CompiledFn, LinkError>` where `F: FnMut(&str) -> Result<Option<Arc<CompiledFn>>, String>` resolves transitive externs from the host's cache or snapshot.
    - `link` walks the transitive `:externs` graph, rejects missing externs, dependency cycles, and `Signature` mismatches, and merges all unique units into one flat `Program`:
      - Appends each dependency's `Chunk`s, `dyn_schemas`, and `host_pure_fns`/`host_pure_handlers` (deduplicating host pure functions by name/signature), enforcing `u32`/`u16` index bounds.
+     - Merges and deduplicates the remaining `Program`-level capability tables (`commands`, `specialized_commands`, `pipe_sources`, `opaque_types`, and `opaque_codecs`/`opaque_codec_handlers`), rejecting conflicting specs for the same name.
      - Rewrites `Op::LoadExtern(i)` to `Op::LoadGlobal(target_entry_chunk)`.
      - Rebases `Op::LoadGlobal`, `ClosureDesc.chunk_id`, `Op::Decode`/`Op::Encode`, and `Op::CallHostPure`/`Op::TailCallHostPure` for each merged dependency.
      - Sets `Chunk.source` (`src/bytecode.rs:186`) to the dependency name so runtime `Body` errors attribute to the helper's source.
      - Recomputes `ChunkSet::may_create_lazy` and leaves `chunks_digest` to hash the full linked `ChunkSet`.
    - Keep `declare_with_resolver` (`ADR-036-on-demand-helper-resolution`) intact for callers that want single-step source bundling (such as polymorphic helpers).
 
+5. **C ABI and C++ wrapper (`klisp-capi`, `klisp.h`, `klisp.hpp`):**
+   - Bump `KLISP_ABI_VERSION` from `16` to `17` (`klisp-capi/src/build_info.rs:6`, `klisp-capi/include/klisp.h:22`).
+   - Expose C entry points and `klisp.hpp` wrappers for `declare_with_externs` (signature resolver callback), `link` (compiled-fn resolver callback), `is_linked` / `externs` inspection, and fallible artifact serialization (`try_to_artifact_text`).
+
 ### Rejected alternatives
 
 - **Multi-program `CallFrame` / `Callable` (`prog_idx` per frame):** Ripples through `eval.rs` hot-path dispatch, `CallFrame::Bytecode`, `Callable::Closure`, `Pipe`/`LazyVal` closures, `CachedSnapshot` EDN codecs, and `chunks_digest` for little gain over link-time merging.
 - **Content-addressed artifact chunks with static caller references:** Deduplicates storage bytes, but updating a helper still forces rewriting every transitive caller's hash references in one transaction.
+- **Restricting `Op::LoadExtern` to pure/`fail` helpers first:** Artificially rejects valid `Signature`s even though `Signature` already carries full `Effects`/`Pipe` and `link` already merges command/pipe-source tables, forcing a follow-up change for effectful helpers.
+- **Deferring `klisp-capi` bindings to a follow-up ADR:** Leaves non-Rust hosts without separate compilation and linking parity with Rust hosts.
+- **Static `&BTreeMap<String, Signature>` parameter for `declare_with_externs`:** Forces catalog hosts to materialize every eligible function header up front and cannot return targeted host errors (such as refusing a non-helper role) during lookup.
+- **Separate `UnlinkedFn` type:** Enforces link-before-call at compile time, but splits artifact loading and host caches into two types even when a host stores all functions in one catalog table.
 - **Host-side chunked/async caller recompilation:** Avoids `klisp` changes, but breaks atomic helper updates (callers run mixed old/new versions during rollout) and leaves bytecode duplication unsolved.
 
 ## Consequences
@@ -82,14 +93,8 @@ Reaching this objective satisfies the Demand because a host can update a helper 
 ## Measurement plan
 
 1. **Separate compilation and artifact size:** `cargo test --features modules` includes a test compiling `caller` against `helper`'s `Signature` via `declare_with_externs`, asserting that `caller.to_artifact_text()` contains no bytecode from `helper` and records `:externs` with `helper`'s signature.
-2. **Link-time merging and execution:** `cargo test --features modules` verifies direct calls, transitive calls (`A -> B -> C`), diamond dependencies (`A -> B, C -> D`), first-class extern values (`(map helper xs)`), closures inside linked helpers, `host_pure_fns` and `dyn_schemas` rebasing, lazy fast path (`may_create_lazy`), and runtime error `source` attribution.
+2. **Link-time merging and execution:** `cargo test --features modules` verifies direct calls, transitive calls (`A -> B -> C`), diamond dependencies (`A -> B, C -> D`), first-class extern values (`(map helper xs)`), closures inside linked helpers, effectful (`io` / `io_caps` / `fail` / `pipe`) externs, `host_pure_fns` and `dyn_schemas` rebasing, lazy fast path (`may_create_lazy`), and runtime error `source` attribution.
 3. **Link-time safety guards:** `cargo test --features modules` verifies that calling an unlinked `CompiledFn` fails cleanly, and `CompiledFn::link` rejects missing externs, dependency cycles, and `Signature` mismatches with structured `LinkError` variants.
 4. **Artifact v5 round-trip and fallback recompile:** `cargo test --features modules` verifies `to_artifact_text` -> `from_artifact_text_with_dialect` -> `link` -> `call`, and verifies `recompile_artifact_with` upgrades an unlinked artifact using `:externs` from `ArtifactFallbackInfo` without helper sources.
-5. **No VM regression:** `cargo test --workspace` passes all existing `klisp`, `klisp-spec`, `klisp-lazyflow`, and `klisp-capi` tests, and `scripts/callgraph-gate.sh` stays clean.
-
-## Open questions
-
-1. Should unlinked functions be a distinct Rust type (`UnlinkedFn`) so the type system prevents calling an unlinked function, or a state on `CompiledFn` (simpler API, runtime error if called unlinked)?
-2. Should `declare_with_externs` take a static `&BTreeMap<String, Signature>` or a lazy callback `FnMut(&str) -> Result<Option<Signature>, String>` matching `declare_with_resolver`?
-3. Does `klisp-capi` need C ABI bindings for `declare_with_externs` and `link` in this ADR, or in a follow-up ADR?
-4. Should `Op::LoadExtern` support effectful externs (`io`, `fail`, `pipe`) from day one, or restrict to pure/`fail` helpers first?
+5. **C ABI and C++ parity:** `cargo test -p klisp-capi` verifies `KLISP_ABI_VERSION == 17` and round-trips `declare_with_externs` -> artifact v5 -> `link` -> `call` through both the C ABI and `klisp.hpp`.
+6. **No VM regression:** `cargo test --workspace` passes all existing `klisp`, `klisp-spec`, `klisp-lazyflow`, and `klisp-capi` tests, and `scripts/callgraph-gate.sh` stays clean.
