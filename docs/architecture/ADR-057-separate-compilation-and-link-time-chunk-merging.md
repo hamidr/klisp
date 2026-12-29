@@ -1,7 +1,7 @@
 ---
 id: ADR-057
 title: Separate compilation against extern signatures and link-time chunk merging
-status: implementing
+status: implemented
 date: 2026-12-29
 status_date: 2026-12-29
 summary: Compile functions against extern Signatures with Op::LoadExtern and merge chunks at link time in artifact v5
@@ -114,5 +114,5 @@ Reaching this objective satisfies the Demand because a host can update a helper 
 - [x] G2 Link-time merging and `LinkedBundle` sharing: `cargo test --features modules` multi-entry `LinkedBundle`, `CompiledFn::link`, transitive/diamond, first-class extern, closure, effectful (`io`/`io_caps`/`fail`/`pipe`), `host_pure_fns`/`dyn_schemas` rebasing, `may_create_lazy`, and `Chunk.source` tests pass (after: T4)
 - [x] G3 Link-time safety guards: `cargo test --features modules` unlinked call rejection and `LinkError` missing/cycle/signature/conflict tests pass (after: T4)
 - [x] G4 Artifact v5 round-trip and fallback recompile: `cargo test --features modules` v5 `to_artifact_text` -> `from_artifact_text_with_dialect` -> `link` -> `call` and `recompile_artifact_with` `:externs` upgrade tests pass (after: T4)
-- [ ] G5 C ABI and C++ parity: `cargo test -p klisp-capi` passes with `KLISP_ABI_VERSION == 17` and C/C++ round-trip tests (after: T5)
-- [ ] G6 No VM regression: `cargo test --workspace` and `scripts/callgraph-gate.sh` pass cleanly (after: T5)
+- [x] G5 C ABI and C++ parity: `cargo test -p klisp-capi` passes with `KLISP_ABI_VERSION == 17` and C/C++ round-trip tests (after: T5)
+- [x] G6 No VM regression: `cargo test --workspace` and `scripts/callgraph-gate.sh` pass cleanly (after: T5)
