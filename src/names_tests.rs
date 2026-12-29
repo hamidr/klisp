@@ -489,10 +489,10 @@ mod adr_048_t1_kebab_case_and_v4 {
         let compiled = declare("inc", "(fn [^int x] (+ x 1))").expect("compile succeeds");
         let text = compiled.to_artifact_text();
         assert!(
-            text.starts_with("{:version 4 "),
-            "expected v4 artifact, got: {text}"
+            text.starts_with("{:version 5 "),
+            "expected v5 artifact, got: {text}"
         );
-        let v3 = text.replacen("{:version 4 ", "{:version 3 ", 1);
+        let v3 = text.replacen("{:version 5 ", "{:version 3 ", 1);
         assert_eq!(
             CompiledFn::from_artifact_text(&v3).unwrap_err(),
             ArtifactError::UnsupportedVersion(3)

@@ -5430,7 +5430,7 @@ fn given_v1_io_cache_snapshot_when_resumed_on_v2_artifact_then_matching_digest_r
     )
     .unwrap();
     let artifact_text = f.to_artifact_text();
-    assert!(artifact_text.starts_with("{:version 4 "));
+    assert!(artifact_text.starts_with("{:version 5 "));
 
     let args = [Value::text("https://example.test")];
     let mut journal = Journal::new();

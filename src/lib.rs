@@ -996,7 +996,7 @@ pub(crate) fn compile_core_with(
     source: &str,
 ) -> Result<Core, Diagnostic> {
     let mut budget = budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
-    compile_core_with_budget(dialect, name, source, false, &mut budget)
+    compile_core_with_budget(dialect, name, source, false, &[], &mut budget)
 }
 
 #[allow(unused_variables)]
@@ -1005,6 +1005,7 @@ fn compile_core_with_budget(
     name: &str,
     source: &str,
     allow_root_type_defs: bool,
+    externs: &[(String, Signature)],
     budget: &mut budget::CompileBudgetGuard<'_>,
 ) -> Result<Core, Diagnostic> {
     #[cfg(test)]
@@ -1046,7 +1047,7 @@ fn compile_core_with_budget(
         &dialect.specialized_commands,
         &dialect.pipe_sources,
         &dialect.pure_fns,
-        &[],
+        externs,
         &dialect.io_capabilities,
         &opaque_codec_names,
         resolved_contract.as_deref(),
@@ -1065,6 +1066,7 @@ fn compile_core_with_budget(
         dialect.pipe_sources.clone(),
         dialect.pure_fns.clone(),
         dialect.pure_fn_handlers.clone(),
+        externs.to_vec(),
     )?
     .with_opaque_types(dialect.opaque_types.clone())
     .with_dyn_codecs(
@@ -1093,7 +1095,7 @@ pub(crate) fn compile_with(
     name: &str,
     source: &str,
 ) -> Result<Compiled, Diagnostic> {
-    compile_with_mode(dialect, name, source, false)
+    compile_with_mode(dialect, name, source, false, &[])
 }
 
 fn compile_with_mode(
@@ -1101,9 +1103,17 @@ fn compile_with_mode(
     name: &str,
     source: &str,
     allow_root_type_defs: bool,
+    externs: &[(String, Signature)],
 ) -> Result<Compiled, Diagnostic> {
     let mut budget = budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
-    let core = compile_core_with_budget(dialect, name, source, allow_root_type_defs, &mut budget)?;
+    let core = compile_core_with_budget(
+        dialect,
+        name,
+        source,
+        allow_root_type_defs,
+        externs,
+        &mut budget,
+    )?;
     let signature =
         signature::from_inferred(&core.inferred, Some(&core.aliases), &core.ir, core.root)?;
     Ok(Compiled {
@@ -1119,6 +1129,7 @@ pub(crate) fn declare_expanded_with(
     name: &str,
     artifact_name: Option<&str>,
     source: &str,
+    externs: &[(String, Signature)],
 ) -> Result<CompiledFn, Diagnostic> {
     #[cfg(feature = "modules")]
     {
@@ -1135,12 +1146,18 @@ pub(crate) fn declare_expanded_with(
             )
         });
         if is_module_expanded {
-            return module::recompile_expanded_module(dialect, name, artifact_name, source);
+            return module::recompile_expanded_module(
+                dialect,
+                name,
+                artifact_name,
+                source,
+                externs,
+            );
         }
     }
     #[cfg(not(feature = "modules"))]
     let _ = artifact_name;
-    let c = compile_with_mode(dialect, name, source, true)?;
+    let c = compile_with_mode(dialect, name, source, true, externs)?;
     Ok(CompiledFn {
         program: c.program,
         signature: c.signature,

@@ -166,6 +166,84 @@ fn given_linked_from_externs_fn_when_try_to_artifact_text_then_returns_artifact_
     );
 }
 
+#[test]
+fn given_v4_artifact_when_decoded_and_recompiled_then_returns_unsupported_version_4_and_upgrades() {
+    use crate::{artifact_fallback_info, recompile_artifact_with, Dialect, SourceLimits};
+
+    let standalone = declare("inc", "(fn [^int x] (+ x 1))").expect("declare standalone fn");
+    let v5_text = standalone.to_artifact_text();
+    assert!(
+        v5_text.starts_with("{:version 5 "),
+        "expected v5 artifact, got: {v5_text}"
+    );
+    let v4_text = v5_text.replacen("{:version 5 ", "{:version 4 ", 1);
+    assert_eq!(
+        CompiledFn::from_artifact_text(&v4_text).unwrap_err(),
+        ArtifactError::UnsupportedVersion(4)
+    );
+
+    let info = artifact_fallback_info(&v4_text).expect("v4 fallback info must still parse");
+    assert_eq!(info.expanded, standalone.expanded());
+    assert_eq!(&info.signature, standalone.signature());
+    assert!(info.externs.is_empty());
+
+    let recompiled =
+        recompile_artifact_with(&Dialect::new(), "inc", &v4_text, SourceLimits::default())
+            .expect("v4 artifact must recompile via fallback");
+    assert_eq!(recompiled.signature(), standalone.signature());
+    assert!(recompiled.externs().is_empty());
+    assert!(recompiled.is_linked());
+    assert_eq!(
+        recompiled
+            .call(&[Value::Int(41)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Int(42)
+    );
+}
+
+#[test]
+fn given_unlinked_artifact_when_round_tripped_verified_and_recompiled_without_modules_then_externs_preserved(
+) {
+    use crate::{artifact_fallback_info_with, recompile_artifact_with, Dialect, SourceLimits};
+
+    let unlinked = unlinked_fn("helper");
+    let text = unlinked
+        .try_to_artifact_text()
+        .expect("unlinked artifact serialization");
+    assert!(text.starts_with("{:version 5 "), "expected v5: {text}");
+    assert!(text.contains(":externs ["), "expected :externs in {text}");
+
+    let restored = CompiledFn::from_artifact_text_with_dialect(&Dialect::new(), &text)
+        .expect("unlinked v5 artifact should round-trip");
+    assert_eq!(restored.externs(), unlinked.externs());
+    assert!(!restored.is_linked());
+
+    let oob_text = text.replacen(r#"["load_extern" 0]"#, r#"["load_extern" 1]"#, 1);
+    let oob_err = CompiledFn::from_artifact_text_with_dialect(&Dialect::new(), &oob_text)
+        .expect_err("out-of-bounds LoadExtern must be rejected");
+    assert!(
+        matches!(oob_err, ArtifactError::InvalidFormat(ref msg) if msg.contains("extern")),
+        "expected InvalidFormat mentioning extern, got {oob_err:?}"
+    );
+
+    let future_text = text.replacen("{:version 5 ", "{:version 999 ", 1);
+    let info = artifact_fallback_info_with(&future_text, SourceLimits::default())
+        .expect("future version fallback info must extract :externs");
+    assert_eq!(info.externs, unlinked.externs());
+
+    let recompiled = recompile_artifact_with(
+        &Dialect::new(),
+        "caller",
+        &future_text,
+        SourceLimits::default(),
+    )
+    .expect("recompile_artifact_with must recompile unlinked artifact without helper source");
+    assert_eq!(recompiled.signature(), unlinked.signature());
+    assert_eq!(recompiled.externs(), unlinked.externs());
+    assert!(!recompiled.is_linked());
+}
+
 #[cfg(feature = "modules")]
 mod declare_with_externs_tests {
     use crate::bytecode::Op;
@@ -559,5 +637,101 @@ mod declare_with_externs_tests {
         assert!(compiled.is_linked());
         let out = compiled.call(&[Value::Int(41)], &Limits::unbounded(DEFAULT_FUEL));
         assert_eq!(out.result.expect("should execute directly"), Value::Int(42));
+    }
+
+    #[test]
+    fn given_declare_with_externs_when_serialized_round_tripped_and_recompiled_then_omits_helper_and_preserves_externs(
+    ) {
+        use crate::{
+            artifact_fallback_info_with, declare, recompile_artifact_with, ArtifactError,
+            CompiledFn, SourceLimits,
+        };
+
+        let helper = declare(
+            "secret_helper",
+            r#"(fn [^int x] (let [tag "HELPER_ONLY_SENTINEL_STRING"] (if (= tag "") 0 (+ x 1))))"#,
+        )
+        .expect("declare helper");
+        let helper_sig = helper.signature().clone();
+
+        let dialect = Dialect::new();
+        let caller = declare_with_externs(
+            &dialect,
+            "caller",
+            "(fn [^int x] (+ (secret_helper x) 1))",
+            |sym| match sym {
+                "secret_helper" => Ok(Some(helper_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare_with_externs");
+
+        let artifact = caller.to_artifact_text();
+        assert_eq!(
+            caller.try_to_artifact_text().expect("try_to_artifact_text"),
+            artifact
+        );
+        assert!(
+            artifact.starts_with("{:version 5 "),
+            "expected v5 artifact, got: {artifact}"
+        );
+        assert!(
+            artifact.contains(":externs ["),
+            "expected :externs in artifact, got: {artifact}"
+        );
+        assert!(
+            artifact.contains("secret_helper"),
+            "expected extern name in artifact"
+        );
+        assert!(
+            !artifact.contains("HELPER_ONLY_SENTINEL_STRING"),
+            "caller artifact must not contain helper string/bytecode"
+        );
+        assert_eq!(
+            caller.program.chunks.len(),
+            1,
+            "caller should have only its own chunk"
+        );
+
+        let restored = CompiledFn::from_artifact_text_with_dialect(&dialect, &artifact)
+            .expect("v5 unlinked artifact round-trips");
+        assert_eq!(restored.signature(), caller.signature());
+        assert_eq!(
+            restored.externs(),
+            &[("secret_helper".to_string(), helper_sig.clone())]
+        );
+        assert!(!restored.is_linked());
+
+        let oob = artifact.replacen(r#"["load_extern" 0]"#, r#"["load_extern" 1]"#, 1);
+        assert!(matches!(
+            CompiledFn::from_artifact_text_with_dialect(&dialect, &oob),
+            Err(ArtifactError::InvalidFormat(_))
+        ));
+
+        let future = artifact.replacen("{:version 5 ", "{:version 999 ", 1);
+        assert_eq!(
+            CompiledFn::from_artifact_text_with_dialect(&dialect, &future).unwrap_err(),
+            ArtifactError::UnsupportedVersion(999)
+        );
+        let info = artifact_fallback_info_with(&future, SourceLimits::default())
+            .expect("fallback info from future v999 artifact");
+        assert_eq!(
+            info.externs,
+            vec![("secret_helper".to_string(), helper_sig.clone())]
+        );
+
+        let recompiled =
+            recompile_artifact_with(&dialect, "caller", &future, SourceLimits::default()).expect(
+                "recompile_artifact_with should upgrade unlinked artifact without helper source",
+            );
+        assert_eq!(recompiled.signature(), caller.signature());
+        assert_eq!(
+            recompiled.externs(),
+            &[("secret_helper".to_string(), helper_sig)]
+        );
+        assert!(!recompiled.is_linked());
+        assert!(recompiled.program.chunks[0]
+            .code
+            .contains(&Op::LoadExtern(0)));
     }
 }

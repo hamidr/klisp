@@ -434,7 +434,7 @@ assert!(text.contains(":meta "));
 let restored = CompiledFn::from_artifact_text(&text).expect("restores :meta");
 assert_eq!(restored.meta(), tagged.meta());
 
-let stale = text.replacen(":version 4", ":version 3", 1);
+let stale = text.replacen(":version 5", ":version 3", 1);
 let recompiled = recompile_artifact(&Dialect::new(), "inc", &stale)
     .expect("recompiles with preserved metadata");
 assert_eq!(recompiled.meta(), tagged.meta());
@@ -510,7 +510,7 @@ let dialect = Dialect::new().command(CommandSig::new(
 
 let compiled = declare_with(&dialect, "notify", r#"(fn [msg] (log! msg))"#)
     .expect("effectful function compiles");
-let stale = compiled.to_artifact_text().replacen(":version 4", ":version 3", 1);
+let stale = compiled.to_artifact_text().replacen(":version 5", ":version 3", 1);
 
 assert_eq!(
     CompiledFn::from_artifact_text(&stale).unwrap_err(),

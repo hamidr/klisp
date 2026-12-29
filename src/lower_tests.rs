@@ -411,11 +411,11 @@ fn artifact_version_fallback() {
                    :else         "bronze"))"#,
     )
     .expect("declare tier");
-    let artifact_v4 = orig.to_artifact_text();
-    assert!(artifact_v4.starts_with("{:version 4 "));
+    let artifact_v5 = orig.to_artifact_text();
+    assert!(artifact_v5.starts_with("{:version 5 "));
 
-    for bumped_ver in [0i64, 1, 2, 3, 5, 999] {
-        let bumped = artifact_v4.replacen("{:version 4 ", &format!("{{:version {bumped_ver} "), 1);
+    for bumped_ver in [0i64, 1, 2, 3, 4, 6, 999] {
+        let bumped = artifact_v5.replacen("{:version 5 ", &format!("{{:version {bumped_ver} "), 1);
         let err =
             CompiledFn::from_artifact_text_with(&bumped, SourceLimits::default()).unwrap_err();
         assert_eq!(err, ArtifactError::UnsupportedVersion(bumped_ver));
@@ -450,7 +450,7 @@ fn artifact_version_fallback() {
         let future_artifact =
             pred_fn
                 .to_artifact_text()
-                .replacen("{:version 4 ", "{:version 42 ", 1);
+                .replacen("{:version 5 ", "{:version 42 ", 1);
         assert_eq!(
             CompiledFn::from_artifact_text(&future_artifact).unwrap_err(),
             ArtifactError::UnsupportedVersion(42)

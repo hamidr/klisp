@@ -503,13 +503,20 @@ pub(crate) fn recompile_expanded_module(
     target_name: &str,
     artifact_name: Option<&str>,
     source: &str,
+    externs: &[(String, crate::Signature)],
 ) -> Result<CompiledFn, Diagnostic> {
     let mut state = CollectState::new(dialect.source_limits.max_bytes);
     #[cfg(feature = "include")]
     state.active_set.insert(target_name.to_string());
     collect_source(dialect, target_name, source, &mut state)?;
     let lookup_name = artifact_name.unwrap_or(target_name);
-    let mut module = compile_collected(dialect, target_name, state, Some(lookup_name))?;
+    let mut module = compile_collected_with_externs(
+        dialect,
+        target_name,
+        state,
+        Some(lookup_name),
+        externs.to_vec(),
+    )?;
     let mut compiled = module
         .public_fns
         .remove(target_name)

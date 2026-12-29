@@ -190,12 +190,14 @@ impl Program {
         pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
         host_pure_fns: impl Into<Arc<Vec<crate::io::CommandSig>>>,
         host_pure_handlers: impl Into<Arc<Vec<Arc<dyn crate::host_pure::HostPureFn>>>>,
+        externs: impl Into<Arc<Vec<(String, crate::Signature)>>>,
     ) -> Result<Self, crate::Diagnostic> {
         let commands = commands.into();
         let specialized_commands = specialized_commands.into();
         let pipe_sources = pipe_sources.into();
         let host_pure_fns = host_pure_fns.into();
         let host_pure_handlers = host_pure_handlers.into();
+        let externs = externs.into();
         let defs = [(Arc::clone(&name), root)];
         let chunks = compile_functions(
             ir,
@@ -207,7 +209,7 @@ impl Program {
             &specialized_commands,
             &pipe_sources,
             &host_pure_fns,
-            &[],
+            &externs,
         )?;
         Ok(Program {
             name,
@@ -220,7 +222,7 @@ impl Program {
             dyn_schemas: Arc::new(Vec::new()),
             opaque_codecs: Arc::new(Vec::new()),
             opaque_codec_handlers: Arc::new(Vec::new()),
-            externs: Arc::new(Vec::new()),
+            externs,
             chunks: Arc::new(ChunkSet::new(chunks)),
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk: 0,
@@ -287,6 +289,14 @@ impl Program {
         self.dyn_schemas = dyn_schemas.into();
         self.opaque_codecs = opaque_codecs.into();
         self.opaque_codec_handlers = opaque_codec_handlers.into();
+        self
+    }
+
+    pub(crate) fn with_externs(
+        mut self,
+        externs: impl Into<Arc<Vec<(String, crate::Signature)>>>,
+    ) -> Self {
+        self.externs = externs.into();
         self
     }
 }

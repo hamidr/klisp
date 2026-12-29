@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-const ARTIFACT_VERSION: i64 = 4;
+const ARTIFACT_VERSION: i64 = 5;
 const CACHE_VERSION: i64 = 2;
 
 /// Error returned when decoding a serialized bytecode artifact or [`IoCache`] snapshot.
@@ -73,6 +73,8 @@ pub struct ArtifactFallbackInfo {
     pub specialized_commands: Vec<String>,
     /// Host opaque types declared by the artifact.
     pub opaque_types: Vec<OpaqueTypeSpec>,
+    /// External function signatures referenced by the artifact.
+    pub externs: Vec<(String, Signature)>,
 }
 
 /// Error returned by [`recompile_artifact`] and [`recompile_artifact_with`].
@@ -165,47 +167,22 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
     write_str(&mut out, f.name());
     out.push_str(" :expanded ");
     write_str(&mut out, f.artifact_expanded());
-    out.push_str(" :signature {:params [");
-    for (i, p) in f.signature.params.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
+    out.push_str(" :signature ");
+    write_signature(&mut out, &f.signature);
+    if !f.program.externs.is_empty() {
+        out.push_str(" :externs [");
+        for (i, (ext_name, ext_sig)) in f.program.externs.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str("{:name ");
+            write_str(&mut out, ext_name);
+            out.push_str(" :sig ");
+            write_signature(&mut out, ext_sig);
+            out.push('}');
         }
-        write_boundary_type(&mut out, p);
+        out.push(']');
     }
-    out.push_str("] :ret ");
-    write_boundary_type(&mut out, &f.signature.ret);
-    out.push_str(" :ret_optional ");
-    out.push_str(if f.signature.ret_optional {
-        "true"
-    } else {
-        "false"
-    });
-    out.push_str(" :effects {:io ");
-    out.push_str(if f.signature.effects.io {
-        "true"
-    } else {
-        "false"
-    });
-    if !f.signature.effects.io_caps.is_empty()
-        || (f.signature.effects.io && !f.signature.effects.io_untagged)
-    {
-        out.push_str(" :io-untagged ");
-        out.push_str(if f.signature.effects.io_untagged {
-            "true"
-        } else {
-            "false"
-        });
-        write_io_caps(&mut out, &f.signature.effects.io_caps);
-    }
-    out.push_str(" :fails [");
-    for (i, ty) in f.signature.effects.fails.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        write_boundary_type(&mut out, ty);
-    }
-    out.push_str("]}");
-    out.push('}');
     {
         out.push_str(" :commands [");
         for (i, cmd) in f.program.commands.iter().enumerate() {
@@ -299,6 +276,39 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
     }
     out.push_str("]}");
     out
+}
+
+fn write_signature(out: &mut String, sig: &Signature) {
+    out.push_str("{:params [");
+    for (i, p) in sig.params.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        write_boundary_type(out, p);
+    }
+    out.push_str("] :ret ");
+    write_boundary_type(out, &sig.ret);
+    out.push_str(" :ret_optional ");
+    out.push_str(if sig.ret_optional { "true" } else { "false" });
+    out.push_str(" :effects {:io ");
+    out.push_str(if sig.effects.io { "true" } else { "false" });
+    if !sig.effects.io_caps.is_empty() || (sig.effects.io && !sig.effects.io_untagged) {
+        out.push_str(" :io-untagged ");
+        out.push_str(if sig.effects.io_untagged {
+            "true"
+        } else {
+            "false"
+        });
+        write_io_caps(out, &sig.effects.io_caps);
+    }
+    out.push_str(" :fails [");
+    for (i, ty) in sig.effects.fails.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        write_boundary_type(out, ty);
+    }
+    out.push_str("]}}");
 }
 
 fn write_opaque_type_spec(out: &mut String, spec: &OpaqueTypeSpec) {
@@ -2623,6 +2633,7 @@ fn artifact_fallback_info_and_name_with(
     };
     let expanded = decode_str_field(pairs, "expanded")?;
     let signature = decode_signature(pairs)?;
+    let externs = decode_externs(pairs)?;
     let commands = decode_cmd_sig_list(pairs, "commands", "command")?;
     let pipe_sources = decode_cmd_sig_list(pairs, "pipe_sources", "pipe source")?;
     let host_pure_fns = decode_cmd_sig_list(pairs, "host_pure_fns", "pure host function")?;
@@ -2631,6 +2642,7 @@ fn artifact_fallback_info_and_name_with(
     validate_artifact_opaque_refs(
         &opaque_types,
         &signature,
+        &externs,
         &commands,
         &pipe_sources,
         &host_pure_fns,
@@ -2644,6 +2656,7 @@ fn artifact_fallback_info_and_name_with(
             host_pure_fns,
             specialized_commands,
             opaque_types,
+            externs,
         },
         artifact_name,
     ))
@@ -2724,6 +2737,7 @@ pub fn recompile_artifact_with(
         name,
         artifact_name.as_deref(),
         &info.expanded,
+        &info.externs,
     )
     .map_err(ArtifactRecompileError::Compile)?;
     if compiled.signature() != &info.signature {
@@ -2777,6 +2791,7 @@ pub(crate) fn fn_from_text_with_dialect(
     let name = decode_str_field(pairs, "name")?;
     let expanded = decode_str_field(pairs, "expanded")?;
     let signature = decode_signature(pairs)?;
+    let externs = decode_externs(pairs)?;
     let commands = decode_cmd_sig_list(pairs, "commands", "command")?;
     validate_commands_against_dialect(&commands, dialect)?;
     let pipe_sources = decode_cmd_sig_list(pairs, "pipe_sources", "pipe source")?;
@@ -2788,6 +2803,7 @@ pub(crate) fn fn_from_text_with_dialect(
     validate_artifact_opaque_refs(
         &opaque_types,
         &signature,
+        &externs,
         &commands,
         &pipe_sources,
         &host_pure_fns,
@@ -2813,7 +2829,13 @@ pub(crate) fn fn_from_text_with_dialect(
     for cn in chunk_nodes {
         chunks.push(decode_chunk(cn)?);
     }
-    verify_chunks(&chunks, entry_chunk, &host_pure_fns, dyn_schemas.len())?;
+    verify_chunks(
+        &chunks,
+        entry_chunk,
+        &host_pure_fns,
+        dyn_schemas.len(),
+        externs.len(),
+    )?;
 
     let program = Program::from_bytecode(
         Arc::from(name.as_str()),
@@ -2825,7 +2847,8 @@ pub(crate) fn fn_from_text_with_dialect(
     .with_host_pure(host_pure_fns, host_pure_handlers)
     .with_specialized_commands(specialized_commands)
     .with_opaque_types(opaque_types)
-    .with_dyn_codecs(dyn_schemas, opaque_codecs, opaque_codec_handlers);
+    .with_dyn_codecs(dyn_schemas, opaque_codecs, opaque_codec_handlers)
+    .with_externs(externs);
     Ok(CompiledFn {
         program,
         signature,
@@ -2882,6 +2905,10 @@ fn decode_signature(pairs: &[(Node, Node)]) -> Result<Signature, ArtifactError> 
             "missing map :signature".to_string(),
         ));
     };
+    decode_signature_map(sig_pairs)
+}
+
+fn decode_signature_map(sig_pairs: &[(Node, Node)]) -> Result<Signature, ArtifactError> {
     let Some(Node {
         kind: NodeKind::Vector(param_nodes, _),
         ..
@@ -2981,6 +3008,49 @@ fn decode_signature(pairs: &[(Node, Node)]) -> Result<Signature, ArtifactError> 
         ret_optional,
         effects,
     })
+}
+
+fn decode_externs(pairs: &[(Node, Node)]) -> Result<Vec<(String, Signature)>, ArtifactError> {
+    let Some(field) = find_field(pairs, "externs") else {
+        return Ok(Vec::new());
+    };
+    let NodeKind::Vector(nodes, _) = &field.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            ":externs must be a vector".to_string(),
+        ));
+    };
+    let mut externs = Vec::with_capacity(nodes.len());
+    let mut seen = BTreeSet::new();
+    for node in nodes {
+        let NodeKind::Map(entry_pairs, _) = &node.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "extern entry must be a map".to_string(),
+            ));
+        };
+        let name = decode_str_field(entry_pairs, "name")?;
+        if name.is_empty() {
+            return Err(ArtifactError::InvalidFormat(
+                "extern name cannot be empty".to_string(),
+            ));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "duplicate extern `{name}` in :externs"
+            )));
+        }
+        let Some(Node {
+            kind: NodeKind::Map(sig_pairs, _),
+            ..
+        }) = find_field(entry_pairs, "sig")
+        else {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "extern `{name}` missing map :sig"
+            )));
+        };
+        let sig = decode_signature_map(sig_pairs)?;
+        externs.push((name, sig));
+    }
+    Ok(externs)
 }
 
 fn decode_cmd_sig_list(
@@ -3120,6 +3190,7 @@ fn decode_opaque_type_specs(pairs: &[(Node, Node)]) -> Result<Vec<OpaqueTypeSpec
 fn validate_artifact_opaque_refs(
     opaque_types: &[OpaqueTypeSpec],
     signature: &Signature,
+    externs: &[(String, Signature)],
     commands: &[CommandSig],
     pipe_sources: &[CommandSig],
     host_pure_fns: &[CommandSig],
@@ -3130,18 +3201,9 @@ fn validate_artifact_opaque_refs(
             .find(|spec| spec.name() == name)
             .map(OpaqueTypeSpec::is_key)
     };
-    for param in &signature.params {
-        param
-            .validate_opaque_types(&lookup)
-            .map_err(|msg| ArtifactError::InvalidFormat(format!("signature param {msg}")))?;
-    }
-    signature
-        .ret
-        .validate_opaque_types(&lookup)
-        .map_err(|msg| ArtifactError::InvalidFormat(format!("signature return {msg}")))?;
-    for fail in &signature.effects.fails {
-        fail.validate_opaque_types(&lookup)
-            .map_err(|msg| ArtifactError::InvalidFormat(format!("signature failure {msg}")))?;
+    validate_signature_opaque_refs(signature, "signature", &lookup)?;
+    for (ext_name, ext_sig) in externs {
+        validate_signature_opaque_refs(ext_sig, &format!("extern `{ext_name}`"), &lookup)?;
     }
     for sig in commands {
         sig.validate_opaque_types("command", lookup)
@@ -3154,6 +3216,30 @@ fn validate_artifact_opaque_refs(
     for sig in host_pure_fns {
         sig.validate_opaque_types("pure host function", lookup)
             .map_err(ArtifactError::InvalidFormat)?;
+    }
+    Ok(())
+}
+
+fn validate_signature_opaque_refs<F>(
+    signature: &Signature,
+    context: &str,
+    lookup: &F,
+) -> Result<(), ArtifactError>
+where
+    F: Fn(&str) -> Option<bool>,
+{
+    for param in &signature.params {
+        param
+            .validate_opaque_types(lookup)
+            .map_err(|msg| ArtifactError::InvalidFormat(format!("{context} param {msg}")))?;
+    }
+    signature
+        .ret
+        .validate_opaque_types(lookup)
+        .map_err(|msg| ArtifactError::InvalidFormat(format!("{context} return {msg}")))?;
+    for fail in &signature.effects.fails {
+        fail.validate_opaque_types(lookup)
+            .map_err(|msg| ArtifactError::InvalidFormat(format!("{context} failure {msg}")))?;
     }
     Ok(())
 }
@@ -4900,6 +4986,7 @@ fn verify_chunks(
     entry_chunk: u32,
     host_pure_fns: &[CommandSig],
     dyn_schemas_len: usize,
+    externs_len: usize,
 ) -> Result<(), ArtifactError> {
     let num_chunks = u32::try_from(chunks.len()).unwrap_or(0);
     if entry_chunk >= num_chunks {
@@ -4925,6 +5012,12 @@ fn verify_chunks(
                     return Err(ArtifactError::InvalidFormat(
                         "global chunk id out of bounds".to_string(),
                     ));
+                }
+                Op::LoadExtern(idx) if (*idx as usize) >= externs_len => {
+                    return Err(ArtifactError::InvalidFormat(format!(
+                        "extern index {} out of bounds (table len {})",
+                        idx, externs_len
+                    )));
                 }
                 Op::Decode(idx) | Op::Encode(idx) if (*idx as usize) >= dyn_schemas_len => {
                     return Err(ArtifactError::InvalidFormat(
@@ -6658,7 +6751,7 @@ mod record_artifact_tests {
                 Op::NoMatch,
             ]
         });
-        assert!(verify_chunks(&[bad_pat], 0, &[], 0).is_err());
+        assert!(verify_chunks(&[bad_pat], 0, &[], 0, 0).is_err());
     }
 
     #[test]
@@ -6773,7 +6866,7 @@ mod record_artifact_tests {
             });
             vec![Op::MakeVariant(v), Op::Return]
         });
-        assert!(verify_chunks(&[empty_names_op], 0, &[], 0).is_err());
+        assert!(verify_chunks(&[empty_names_op], 0, &[], 0, 0).is_err());
 
         let bad_pat_slot = chunk_with_pools(0, 1, |p| {
             let v = p.add_variant(VariantDesc {
@@ -6803,7 +6896,7 @@ mod record_artifact_tests {
                 Op::NoMatch,
             ]
         });
-        assert!(verify_chunks(&[bad_pat_slot], 0, &[], 0).is_err());
+        assert!(verify_chunks(&[bad_pat_slot], 0, &[], 0, 0).is_err());
 
         let empty_names_pat = chunk_with_pools(0, 1, |p| {
             let v = p.add_variant(VariantDesc {
@@ -6826,7 +6919,7 @@ mod record_artifact_tests {
                 Op::NoMatch,
             ]
         });
-        assert!(verify_chunks(&[empty_names_pat], 0, &[], 0).is_err());
+        assert!(verify_chunks(&[empty_names_pat], 0, &[], 0, 0).is_err());
     }
 
     #[test]
@@ -7225,7 +7318,7 @@ mod record_artifact_tests {
             "(fn [^int x] (let [s (math/scale x) w (db/write s)] (pipe/collect (events/nums w))))";
         let orig = crate::declare_with(&dialect, "workflow", src).expect("declare workflow");
         let artifact = orig.to_artifact_text();
-        let stale = artifact.replacen("{:version 4 ", "{:version 99 ", 1);
+        let stale = artifact.replacen("{:version 5 ", "{:version 99 ", 1);
 
         assert_eq!(
             CompiledFn::from_artifact_text_with_dialect(&dialect, &stale).unwrap_err(),
@@ -7266,7 +7359,7 @@ mod record_artifact_tests {
         let stale = crate::declare_with(&dialect, "workflow", src)
             .expect("declare")
             .to_artifact_text()
-            .replacen("{:version 4 ", "{:version 99 ", 1);
+            .replacen("{:version 5 ", "{:version 99 ", 1);
 
         let no_cmd = Dialect::new()
             .pipe_source(dialect.pipe_sources()[0].clone())
@@ -7316,7 +7409,7 @@ mod record_artifact_tests {
         let stale = crate::declare_with(&dialect, "workflow", src)
             .expect("declare")
             .to_artifact_text()
-            .replacen("{:version 4 ", "{:version 99 ", 1);
+            .replacen("{:version 5 ", "{:version 99 ", 1);
 
         let wrong_cmd = CommandSig::new(
             "db/write",
@@ -7390,7 +7483,7 @@ mod record_artifact_tests {
         let orig = crate::declare("inc", "(fn [^int x] (+ x 1))").expect("declare");
         let drifted = orig
             .to_artifact_text()
-            .replacen("{:version 4 ", "{:version 99 ", 1)
+            .replacen("{:version 5 ", "{:version 99 ", 1)
             .replacen(":ret \"int\"", ":ret \"text\"", 1);
 
         let err = recompile_artifact(&Dialect::new(), "inc", &drifted).unwrap_err();
@@ -7418,7 +7511,7 @@ mod record_artifact_tests {
             .expect("declare open-record trigger");
         let stale = orig
             .to_artifact_text()
-            .replacen("{:version 4 ", "{:version 99 ", 1);
+            .replacen("{:version 5 ", "{:version 99 ", 1);
 
         let recompiled = recompile_artifact(&Dialect::new(), "trigger", &stale)
             .expect("recompile_artifact must unify stored OpenRecord base fields automatically");
@@ -7451,7 +7544,7 @@ mod record_artifact_tests {
             .expect("declare with old prelude");
         let stale = orig
             .to_artifact_text()
-            .replacen("{:version 4 ", "{:version 99 ", 1);
+            .replacen("{:version 5 ", "{:version 99 ", 1);
 
         let new_dialect = Dialect::new().prelude("(defsyntax + ([?a ?b] \"broken\"))");
         let recompiled =
@@ -7468,7 +7561,7 @@ mod record_artifact_tests {
         let orig = crate::declare("f", "(fn [^int x] (+ x 1))").expect("declare");
         let tampered = orig
             .to_artifact_text()
-            .replacen("{:version 4 ", "{:version 99 ", 1)
+            .replacen("{:version 5 ", "{:version 99 ", 1)
             .replacen("(+ x 1)", "(do (defsyntax m ([?a] ?a)) (m (+ x 1)))", 1);
         assert!(matches!(
             recompile_artifact(&Dialect::new(), "f", &tampered).unwrap_err(),
@@ -7563,7 +7656,7 @@ mod record_artifact_tests {
         let loaded = CompiledFn::from_artifact_text(&artifact).expect("from_artifact_text bytes");
         assert_eq!(loaded.signature(), f.signature());
 
-        let stale = artifact.replacen("{:version 4 ", "{:version 99 ", 1);
+        let stale = artifact.replacen("{:version 5 ", "{:version 99 ", 1);
         let recompiled =
             recompile_artifact(&dialect, "run_bytes", &stale).expect("recompile bytes");
         assert_eq!(recompiled.signature(), f.signature());
