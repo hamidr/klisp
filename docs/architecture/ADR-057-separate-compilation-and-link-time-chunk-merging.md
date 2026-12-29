@@ -57,23 +57,27 @@ Reaching this objective satisfies the Demand because a host can update a helper 
    - Serialize `:externs` (list of `{:name ... :sig ...}`) on `CompiledFn` artifacts and expose `externs: Vec<(String, Signature)>` on `ArtifactFallbackInfo` (`src/artifact.rs:61-76`).
    - Update `recompile_artifact_with` (`ADR-039-effectful-artifact-recompilation`) to supply the recorded `:externs` signatures when recompiling `:expanded`, so version-upgrade fallback works standalone without helper sources.
 
-4. **Load-time chunk merging linker (`src/module.rs`, `src/lib.rs`):**
-   - Add `CompiledFn::link<F>(&self, resolver: F) -> Result<CompiledFn, LinkError>` where `F: FnMut(&str) -> Result<Option<Arc<CompiledFn>>, String>` resolves transitive externs from the host's cache or snapshot.
-   - `link` walks the transitive `:externs` graph, rejects missing externs, dependency cycles, and `Signature` mismatches, and merges all unique units into one flat `Program`:
-     - Appends each dependency's `Chunk`s, `dyn_schemas`, and `host_pure_fns`/`host_pure_handlers` (deduplicating host pure functions by name/signature), enforcing `u32`/`u16` index bounds.
+4. **Load-time chunk merging via `Linker` and `LinkedBundle` (`src/module.rs`, `src/lib.rs`):**
+   - Add `Linker` and `LinkedBundle` (under `modules`):
+     - `Linker::new()` accepts one or more root entries (`add(name, Arc<CompiledFn>)`) and resolves their transitive `:externs` via `link<F>(resolver: F) -> Result<LinkedBundle, LinkError>`, where `F: FnMut(&str) -> Result<Option<Arc<CompiledFn>>, String>` fetches dependencies from the host's cache or snapshot.
+     - `LinkedBundle` owns one shared, deduplicated `Arc<ChunkSet>` and merged capability tables across all linked roots and transitive helpers, and exposes `get(&self, name: &str) -> Option<CompiledFn>` returning lightweight `CompiledFn` handles that each point at their own `entry_chunk` (`src/eval.rs:138`) in the shared `Arc<ChunkSet>`.
+     - Keep `CompiledFn::link<F>(&self, resolver: F) -> Result<CompiledFn, LinkError>` as a thin single-entry convenience wrapper over `Linker`.
+   - `Linker::link` walks the transitive `:externs` graph across all roots, rejects missing externs, dependency cycles, and `Signature` mismatches, and merges all unique units once into one flat shared `Program`:
+     - Appends each unique unit's `Chunk`s, `dyn_schemas`, and `host_pure_fns`/`host_pure_handlers` (deduplicating host pure functions by name/signature), enforcing `u32`/`u16` index bounds.
      - Merges and deduplicates the remaining `Program`-level capability tables (`commands`, `specialized_commands`, `pipe_sources`, `opaque_types`, and `opaque_codecs`/`opaque_codec_handlers`), rejecting conflicting specs for the same name.
      - Rewrites `Op::LoadExtern(i)` to `Op::LoadGlobal(target_entry_chunk)`.
-     - Rebases `Op::LoadGlobal`, `ClosureDesc.chunk_id`, `Op::Decode`/`Op::Encode`, and `Op::CallHostPure`/`Op::TailCallHostPure` for each merged dependency.
-     - Sets `Chunk.source` (`src/bytecode.rs:186`) to the dependency name so runtime `Body` errors attribute to the helper's source.
+     - Rebases `Op::LoadGlobal`, `ClosureDesc.chunk_id`, `Op::Decode`/`Op::Encode`, and `Op::CallHostPure`/`Op::TailCallHostPure` for each merged unit.
+     - Sets `Chunk.source` (`src/bytecode.rs:186`) to the unit's name so runtime `Body` errors attribute to the helper's source.
      - Recomputes `ChunkSet::may_create_lazy` and leaves `chunks_digest` to hash the full linked `ChunkSet`.
    - Keep `declare_with_resolver` (`ADR-036-on-demand-helper-resolution`) intact for callers that want single-step source bundling (such as polymorphic helpers).
 
 5. **C ABI and C++ wrapper (`klisp-capi`, `klisp.h`, `klisp.hpp`):**
    - Bump `KLISP_ABI_VERSION` from `16` to `17` (`klisp-capi/src/build_info.rs:6`, `klisp-capi/include/klisp.h:22`).
-   - Expose C entry points and `klisp.hpp` wrappers for `declare_with_externs` (signature resolver callback), `link` (compiled-fn resolver callback), `is_linked` / `externs` inspection, and fallible artifact serialization (`try_to_artifact_text`).
+   - Expose C entry points and `klisp.hpp` wrappers for `declare_with_externs` (signature resolver callback), `Linker` / `LinkedBundle` (plus single-entry `link`), `is_linked` / `externs` inspection, and fallible artifact serialization (`try_to_artifact_text`).
 
 ### Rejected alternatives
 
+- **Registering externs on `Dialect`:** `Dialect` is static host language configuration cached `'static` with precompiled preludes (`knot-lisp/src/declare.rs:394-407`), whereas externs are dynamic per-snapshot catalog state; conflating them would force cloning `Dialect` per snapshot.
 - **Multi-program `CallFrame` / `Callable` (`prog_idx` per frame):** Ripples through `eval.rs` hot-path dispatch, `CallFrame::Bytecode`, `Callable::Closure`, `Pipe`/`LazyVal` closures, `CachedSnapshot` EDN codecs, and `chunks_digest` for little gain over link-time merging.
 - **Content-addressed artifact chunks with static caller references:** Deduplicates storage bytes, but updating a helper still forces rewriting every transitive caller's hash references in one transaction.
 - **Restricting `Op::LoadExtern` to pure/`fail` helpers first:** Artificially rejects valid `Signature`s even though `Signature` already carries full `Effects`/`Pipe` and `link` already merges command/pipe-source tables, forcing a follow-up change for effectful helpers.
@@ -93,7 +97,7 @@ Reaching this objective satisfies the Demand because a host can update a helper 
 ## Measurement plan
 
 1. **Separate compilation and artifact size:** `cargo test --features modules` includes a test compiling `caller` against `helper`'s `Signature` via `declare_with_externs`, asserting that `caller.to_artifact_text()` contains no bytecode from `helper` and records `:externs` with `helper`'s signature.
-2. **Link-time merging and execution:** `cargo test --features modules` verifies direct calls, transitive calls (`A -> B -> C`), diamond dependencies (`A -> B, C -> D`), first-class extern values (`(map helper xs)`), closures inside linked helpers, effectful (`io` / `io_caps` / `fail` / `pipe`) externs, `host_pure_fns` and `dyn_schemas` rebasing, lazy fast path (`may_create_lazy`), and runtime error `source` attribution.
+2. **Link-time merging and `LinkedBundle` sharing:** `cargo test --features modules` verifies multi-entry `Linker` / `LinkedBundle` sharing one `Arc<ChunkSet>` across multiple roots, single-entry `CompiledFn::link`, direct calls, transitive calls (`A -> B -> C`), diamond dependencies (`A -> B, C -> D`), first-class extern values (`(map helper xs)`), closures inside linked helpers, effectful (`io` / `io_caps` / `fail` / `pipe`) externs, `host_pure_fns` and `dyn_schemas` rebasing, lazy fast path (`may_create_lazy`), and runtime error `source` attribution.
 3. **Link-time safety guards:** `cargo test --features modules` verifies that calling an unlinked `CompiledFn` fails cleanly, and `CompiledFn::link` rejects missing externs, dependency cycles, and `Signature` mismatches with structured `LinkError` variants.
 4. **Artifact v5 round-trip and fallback recompile:** `cargo test --features modules` verifies `to_artifact_text` -> `from_artifact_text_with_dialect` -> `link` -> `call`, and verifies `recompile_artifact_with` upgrades an unlinked artifact using `:externs` from `ArtifactFallbackInfo` without helper sources.
 5. **C ABI and C++ parity:** `cargo test -p klisp-capi` verifies `KLISP_ABI_VERSION == 17` and round-trips `declare_with_externs` -> artifact v5 -> `link` -> `call` through both the C ABI and `klisp.hpp`.
