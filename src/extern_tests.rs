@@ -165,3 +165,399 @@ fn given_linked_from_externs_fn_when_try_to_artifact_text_then_returns_artifact_
         "expected ArtifactError::InvalidFormat mentioning linked, got {err:?}"
     );
 }
+
+#[cfg(feature = "modules")]
+mod declare_with_externs_tests {
+    use crate::bytecode::Op;
+    use crate::{
+        declare_with_externs, BoundaryType, CallError, CommandSig, CommandType, DiagnosticKind,
+        Dialect, EffectPolicy, Effects, HostCallContext, HostPureError, Limits, Signature,
+        SignatureContract, Value, DEFAULT_FUEL,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn pure_sig(params: Vec<BoundaryType>, ret: BoundaryType, ret_optional: bool) -> Signature {
+        Signature {
+            params,
+            ret,
+            ret_optional,
+            effects: Effects::default(),
+        }
+    }
+
+    #[test]
+    fn given_pure_scalar_extern_when_declared_then_emits_load_extern_and_guards_unlinked_call() {
+        let dialect = Dialect::new();
+        let helper_sig = pure_sig(vec![BoundaryType::Int], BoundaryType::Int, false);
+        let compiled = declare_with_externs(
+            &dialect,
+            "caller",
+            "(fn [^int x] (+ (double x) 1))",
+            |sym| match sym {
+                "double" => Ok(Some(helper_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare_with_externs should succeed");
+
+        assert_eq!(compiled.signature().to_string(), "(int) -> int");
+        assert_eq!(compiled.externs(), &[("double".to_string(), helper_sig)]);
+        assert!(!compiled.is_linked());
+        assert!(
+            compiled.program.chunks[0].code.contains(&Op::LoadExtern(0)),
+            "expected Op::LoadExtern(0) in caller bytecode"
+        );
+
+        let out = compiled.call(&[Value::Int(5)], &Limits::unbounded(DEFAULT_FUEL));
+        assert_eq!(out.fuel_used, 0);
+        assert!(
+            matches!(out.result, Err(CallError::Body { ref reason, .. }) if reason.contains("double")),
+            "expected unlinked CallError naming double, got {:?}",
+            out.result
+        );
+    }
+
+    #[test]
+    fn given_first_class_extern_when_passed_to_map_then_types_and_emits_load_extern() {
+        let dialect = Dialect::new();
+        let inc_sig = pure_sig(vec![BoundaryType::Int], BoundaryType::Int, false);
+        let compiled =
+            declare_with_externs(
+                &dialect,
+                "inc_all",
+                "(fn [xs] (map inc xs))",
+                |sym| match sym {
+                    "inc" => Ok(Some(inc_sig.clone())),
+                    _ => Ok(None),
+                },
+            )
+            .expect("first-class extern should compile");
+
+        assert_eq!(
+            compiled.signature().to_string(),
+            "((list int)) -> (list int)"
+        );
+        assert_eq!(compiled.externs(), &[("inc".to_string(), inc_sig)]);
+        assert!(!compiled.is_linked());
+        assert!(compiled.program.chunks[0].code.contains(&Op::LoadExtern(0)));
+    }
+
+    #[test]
+    fn given_optional_return_extern_when_declared_then_wraps_ret_in_option() {
+        let dialect = Dialect::new();
+        let lookup_sig = pure_sig(vec![BoundaryType::Text], BoundaryType::Int, true);
+
+        let unwrapped = declare_with_externs(
+            &dialect,
+            "lookup_or_zero",
+            "(fn [k] (match (lookup k) (some v) (+ v 1) nil 0))",
+            |sym| match sym {
+                "lookup" => Ok(Some(lookup_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("matching optional extern return should succeed");
+        assert_eq!(unwrapped.signature().to_string(), "(text) -> int");
+
+        let passthrough = declare_with_externs(
+            &dialect,
+            "forward_lookup",
+            "(fn [k] (lookup k))",
+            |sym| match sym {
+                "lookup" => Ok(Some(lookup_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("forwarding optional extern return should succeed");
+        assert!(passthrough.signature().ret_optional);
+        assert_eq!(passthrough.signature().ret, BoundaryType::Int);
+    }
+
+    #[test]
+    fn given_open_record_extern_when_called_with_extra_fields_then_instantiates_fresh_row_vars() {
+        let dialect = Dialect::new();
+        let mut req = BTreeMap::new();
+        req.insert("a".to_string(), BoundaryType::Int);
+        let get_a_sig = pure_sig(
+            vec![BoundaryType::OpenRecord(req)],
+            BoundaryType::Int,
+            false,
+        );
+
+        let compiled = declare_with_externs(
+            &dialect,
+            "sum_two_records",
+            r#"(fn [] (+ (get_a {:a 1 :b "x"}) (get_a {:a 2 :c true})))"#,
+            |sym| match sym {
+                "get_a" => Ok(Some(get_a_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("open record extern should accept distinct extra fields per call");
+        assert_eq!(compiled.signature().to_string(), "() -> int");
+
+        let err = declare_with_externs(
+            &dialect,
+            "missing_field",
+            r#"(fn [] (get_a {:b "x"}))"#,
+            |sym| match sym {
+                "get_a" => Ok(Some(get_a_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect_err("missing required field should fail type checking");
+        assert_eq!(err.kind, DiagnosticKind::Type);
+    }
+
+    #[test]
+    fn given_pipe_extern_when_taking_and_returning_pipe_then_types_correctly() {
+        let dialect = Dialect::new();
+        let make_pipe_sig = pure_sig(
+            vec![BoundaryType::Int],
+            BoundaryType::Pipe(Box::new(BoundaryType::Int)),
+            false,
+        );
+        let sum_pipe_sig = pure_sig(
+            vec![BoundaryType::Pipe(Box::new(BoundaryType::Int))],
+            BoundaryType::Int,
+            false,
+        );
+
+        let compiled = declare_with_externs(
+            &dialect,
+            "pipeline_sum",
+            "(fn [^int n] (sum_pipe (make_pipe n)))",
+            |sym| match sym {
+                "make_pipe" => Ok(Some(make_pipe_sig.clone())),
+                "sum_pipe" => Ok(Some(sum_pipe_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("pipe externs should compose");
+        assert_eq!(compiled.signature().to_string(), "(int) -> int");
+        assert_eq!(compiled.externs().len(), 2);
+        assert_eq!(compiled.externs()[0].0, "make_pipe");
+        assert_eq!(compiled.externs()[1].0, "sum_pipe");
+    }
+
+    #[test]
+    fn given_effectful_externs_when_declared_then_effects_propagate_and_contract_enforces() {
+        let dialect = Dialect::new();
+
+        let io_sig = Signature {
+            params: vec![BoundaryType::Int],
+            ret: BoundaryType::Int,
+            ret_optional: false,
+            effects: Effects {
+                io: true,
+                io_untagged: true,
+                io_caps: BTreeSet::new(),
+                fails: Vec::new(),
+            },
+        };
+        let io_caller =
+            declare_with_externs(
+                &dialect,
+                "io_caller",
+                "(fn [x] (do_io x))",
+                |sym| match sym {
+                    "do_io" => Ok(Some(io_sig.clone())),
+                    _ => Ok(None),
+                },
+            )
+            .expect("untagged io extern should compile");
+        assert!(io_caller.signature().effects.io);
+        assert!(io_caller.signature().effects.io_untagged);
+        assert!(io_caller.signature().effects.io_caps.is_empty());
+
+        let mut caps = BTreeSet::new();
+        caps.insert("db/read".to_string());
+        let cap_sig = Signature {
+            params: vec![BoundaryType::Int],
+            ret: BoundaryType::Text,
+            ret_optional: false,
+            effects: Effects {
+                io: true,
+                io_untagged: false,
+                io_caps: caps.clone(),
+                fails: Vec::new(),
+            },
+        };
+        let cap_caller = declare_with_externs(
+            &dialect,
+            "cap_caller",
+            "(fn [id] (db_read id))",
+            |sym| match sym {
+                "db_read" => Ok(Some(cap_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("capability-tagged io extern should compile");
+        assert!(cap_caller.signature().effects.io);
+        assert!(!cap_caller.signature().effects.io_untagged);
+        assert_eq!(cap_caller.signature().effects.io_caps, caps);
+
+        let fail_sig = Signature {
+            params: vec![BoundaryType::Int],
+            ret: BoundaryType::Int,
+            ret_optional: false,
+            effects: Effects {
+                io: false,
+                io_untagged: false,
+                io_caps: BTreeSet::new(),
+                fails: vec![BoundaryType::Text],
+            },
+        };
+        let fail_caller = declare_with_externs(
+            &dialect,
+            "fail_caller",
+            "(fn [x] (may_fail x))",
+            |sym| match sym {
+                "may_fail" => Ok(Some(fail_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("failing extern should compile");
+        assert_eq!(
+            fail_caller.signature().effects.fails,
+            vec![BoundaryType::Text]
+        );
+
+        let recovered = declare_with_externs(
+            &dialect,
+            "recovered_caller",
+            "(fn [x] (recover (may_fail x) _ 0))",
+            |sym| match sym {
+                "may_fail" => Ok(Some(fail_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("recovering failing extern should compile");
+        assert!(recovered.signature().effects.is_pure());
+
+        let pure_dialect = Dialect::new()
+            .with_contract(SignatureContract::new().with_effects(EffectPolicy::pure()));
+        let contract_err = declare_with_externs(
+            &pure_dialect,
+            "bad_pure",
+            "(fn [x] (do_io x))",
+            |sym| match sym {
+                "do_io" => Ok(Some(io_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect_err("pure contract must reject io extern");
+        assert_eq!(contract_err.kind, DiagnosticKind::Contract);
+    }
+
+    #[test]
+    fn given_resolver_laziness_and_errors_when_declaring_then_only_free_symbols_queried() {
+        let dialect = Dialect::new()
+            .with_core_prelude()
+            .command(CommandSig::new(
+                "host/log",
+                vec![CommandType::Scalar(BoundaryType::Text)],
+                CommandType::unit(),
+            ))
+            .pure_fn(
+                CommandSig::new(
+                    "host/double",
+                    vec![CommandType::Scalar(BoundaryType::Int)],
+                    CommandType::Scalar(BoundaryType::Int),
+                ),
+                |args: &[Value], _ctx: &mut HostCallContext<'_>| match args {
+                    [Value::Int(n)] => Ok(Value::Int(n * 2)),
+                    _ => Err(HostPureError::new("bad args")),
+                },
+            );
+
+        let helper_sig = pure_sig(vec![BoundaryType::Int], BoundaryType::Int, false);
+        let mut queried = Vec::new();
+        let compiled = declare_with_externs(
+            &dialect,
+            "self_rec",
+            r#"(fn [^int n]
+                 (let [shadowed 10]
+                   (if (<= n 0)
+                     (+ shadowed (+ (-> n (ext_fn) (host/double)) (ext_fn 1)))
+                     (do (host/log "step") (self_rec (- n 1))))))"#,
+            |sym| {
+                queried.push(sym.to_string());
+                match sym {
+                    "ext_fn" => Ok(Some(helper_sig.clone())),
+                    _ => Ok(None),
+                }
+            },
+        )
+        .expect("declare_with_externs should skip locals, self, builtins, commands, pure_fns");
+        assert_eq!(queried, vec!["ext_fn".to_string()]);
+        assert_eq!(compiled.externs().len(), 1);
+
+        let none_err = declare_with_externs(&dialect, "missing", "(fn [x] (nope x))", |_| Ok(None))
+            .expect_err("Ok(None) must fail with unknown symbol");
+        assert_eq!(none_err.kind, DiagnosticKind::Type);
+        assert!(
+            none_err.message.contains("unknown symbol"),
+            "expected unknown symbol diagnostic, got: {}",
+            none_err.message
+        );
+
+        let resolver_err = declare_with_externs(&dialect, "broken", "(fn [x] (bad_ext x))", |_| {
+            Err("catalog unavailable".to_string())
+        })
+        .expect_err("Err(msg) must fail with DiagnosticKind::Resolver");
+        assert_eq!(resolver_err.kind, DiagnosticKind::Resolver);
+        assert!(
+            resolver_err.message.contains("catalog unavailable"),
+            "expected resolver message, got: {}",
+            resolver_err.message
+        );
+    }
+
+    #[test]
+    fn given_type_mismatch_against_extern_when_declared_then_rejected_at_declare_time() {
+        let dialect = Dialect::new();
+        let helper_sig = pure_sig(vec![BoundaryType::Int], BoundaryType::Int, false);
+
+        let bad_arg = declare_with_externs(
+            &dialect,
+            "bad_arg",
+            r#"(fn [] (helper "not-an-int"))"#,
+            |sym| match sym {
+                "helper" => Ok(Some(helper_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect_err("wrong arg type should fail");
+        assert_eq!(bad_arg.kind, DiagnosticKind::Type);
+
+        let bad_arity = declare_with_externs(
+            &dialect,
+            "bad_arity",
+            "(fn [] (helper 1 2))",
+            |sym| match sym {
+                "helper" => Ok(Some(helper_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect_err("wrong arity should fail");
+        assert_eq!(bad_arity.kind, DiagnosticKind::Type);
+    }
+
+    #[test]
+    fn given_zero_externs_when_declared_with_externs_then_immediately_linked_and_callable() {
+        let dialect = Dialect::new();
+        let mut called = false;
+        let compiled = declare_with_externs(&dialect, "add_one", "(fn [x] (+ x 1))", |_| {
+            called = true;
+            Ok(None)
+        })
+        .expect("zero-extern function should compile");
+
+        assert!(!called);
+        assert!(compiled.externs().is_empty());
+        assert!(compiled.is_linked());
+        let out = compiled.call(&[Value::Int(41)], &Limits::unbounded(DEFAULT_FUEL));
+        assert_eq!(out.result.expect("should execute directly"), Value::Int(42));
+    }
+}

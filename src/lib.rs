@@ -132,8 +132,8 @@ pub use macros::{ExpansionLimits, DEFAULT_MAX_EXPANSION_DEPTH, DEFAULT_MAX_EXPAN
 pub use module::read_confined_file;
 #[cfg(feature = "modules")]
 pub use module::{
-    declare_module, declare_with_helpers, declare_with_resolver, Module, ResolvedFn,
-    ResolverOptions,
+    declare_module, declare_with_externs, declare_with_helpers, declare_with_resolver, Module,
+    ResolvedFn, ResolverOptions,
 };
 pub use signature::{BoundaryType, Effects, KeyType, Signature};
 pub use syntax::{
@@ -1046,6 +1046,7 @@ fn compile_core_with_budget(
         &dialect.specialized_commands,
         &dialect.pipe_sources,
         &dialect.pure_fns,
+        &[],
         &dialect.io_capabilities,
         &opaque_codec_names,
         resolved_contract.as_deref(),

@@ -298,6 +298,7 @@ struct Checker<'a, 'b, 'g> {
     used_specialized_commands: BTreeSet<String>,
     pipe_sources: &'a [crate::io::CommandSig],
     pure_fns: &'a [crate::io::CommandSig],
+    externs: &'a [(String, crate::signature::Signature)],
     known_io_caps: BTreeSet<String>,
     opaque_codecs: BTreeSet<String>,
     codec_sites: Vec<(ExprId, TypeId, Pos, Option<usize>, &'static str)>,
@@ -905,6 +906,7 @@ pub(crate) fn check_lambda(
         &[],
         pipe_sources,
         pure_fns,
+        &[],
         &empty_caps,
         &empty_codecs,
         None,
@@ -923,6 +925,7 @@ pub(crate) fn check_lambda_with_limits(
     specialized_commands: &[crate::io::SpecializedCommand],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
+    externs: &[(String, crate::signature::Signature)],
     dialect_io_caps: &BTreeSet<String>,
     opaque_codecs: &BTreeSet<String>,
     contract: Option<&crate::contract::SignatureContract>,
@@ -947,6 +950,7 @@ pub(crate) fn check_lambda_with_limits(
         used_specialized_commands: BTreeSet::new(),
         pipe_sources,
         pure_fns,
+        externs,
         known_io_caps,
         opaque_codecs: opaque_codecs.clone(),
         codec_sites: Vec::new(),
@@ -1056,6 +1060,7 @@ pub(crate) fn check_module_defs_with_limits(
     specialized_commands: &[crate::io::SpecializedCommand],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
+    externs: &[(String, crate::signature::Signature)],
     dialect_io_caps: &BTreeSet<String>,
     opaque_codecs: &BTreeSet<String>,
     target_contract: Option<(&str, &crate::contract::SignatureContract)>,
@@ -1101,6 +1106,7 @@ pub(crate) fn check_module_defs_with_limits(
         used_specialized_commands: BTreeSet::new(),
         pipe_sources,
         pure_fns,
+        externs,
         known_io_caps,
         opaque_codecs: opaque_codecs.clone(),
         codec_sites: Vec::new(),
@@ -4417,6 +4423,9 @@ impl Checker<'_, '_, '_> {
             let ret = pf.ret.to_type_id(&mut self.infer.arena);
             return Ok(self.infer.arena.intern_fn(&params, ret, EffectRowId::PURE));
         }
+        if let Some((_, sig)) = self.externs.iter().find(|(n, _)| n == name_str) {
+            return Ok(self.extern_sig_type(sig, self.ir.str_arc(name), pos));
+        }
         let msg = match clojure_hint(name_str) {
             Some(hint) if hint.starts_with("declare") => {
                 format!("unknown symbol `{name_str}`: {hint}")
@@ -4447,6 +4456,50 @@ impl Checker<'_, '_, '_> {
             self.require(any_ty, pos, Want::AnyCommandValue);
         }
         params
+    }
+
+    fn extern_sig_type(
+        &mut self,
+        sig: &crate::signature::Signature,
+        call_name: Arc<str>,
+        pos: Pos,
+    ) -> TypeId {
+        let params: Vec<TypeId> = sig
+            .params
+            .iter()
+            .map(|p| p.to_type_id_with_infer(&mut self.infer))
+            .collect();
+        let mut ret = sig.ret.to_type_id(&mut self.infer.arena);
+        if sig.ret_optional {
+            ret = self.infer.arena.intern_option(ret);
+        }
+        let eff = if sig.effects.is_pure() {
+            EffectRowId::PURE
+        } else {
+            let io_untagged =
+                sig.effects.io_untagged || (sig.effects.io && sig.effects.io_caps.is_empty());
+            let fails = sig
+                .effects
+                .fails
+                .iter()
+                .map(|bt| crate::types::ArenaFailEffect {
+                    ty: bt.to_type_id(&mut self.infer.arena),
+                    origin: None,
+                })
+                .collect();
+            let row = ArenaEffectRow {
+                io_untagged,
+                io_caps: sig.effects.io_caps.clone(),
+                io_origin: None,
+                io_cap_origins: BTreeMap::new(),
+                fails,
+                tail: None,
+                tail_origin: None,
+            }
+            .with_origin(call_name, pos);
+            self.infer.arena.intern_effect_row(row)
+        };
+        self.infer.arena.intern_fn(&params, ret, eff)
     }
 
     fn builtin_scheme(&mut self, b: Builtin, pos: Pos) -> TypeId {
@@ -5612,6 +5665,7 @@ mod tests {
             used_specialized_commands: BTreeSet::new(),
             pipe_sources: &[],
             pure_fns: &[],
+            externs: &[],
             known_io_caps: BTreeSet::new(),
             opaque_codecs: BTreeSet::new(),
             codec_sites: Vec::new(),

@@ -740,6 +740,76 @@ where
     })
 }
 
+/// Declares and type-checks a single target function `name` against `dialect`,
+/// resolving referenced external functions on demand to their [`crate::Signature`]
+/// without requiring their source code.
+///
+/// Each free symbol not bound locally, by a builtin, by a registered command,
+/// pipe source, or pure host function, by a prelude macro, by an included `def`,
+/// or by `name` itself is queried in `resolver` at most once in deterministic
+/// sorted order. Returning `Ok(None)` leaves the symbol unbound (producing the
+/// standard `unknown symbol` type error); returning `Err(msg)` aborts with a
+/// [`Diagnostic`] of kind [`crate::DiagnosticKind::Resolver`]; returning
+/// `Ok(Some(sig))` records `(sym, sig)` on the returned [`CompiledFn::externs`]
+/// and compiles references to `sym` as `Op::LoadExtern`.
+///
+/// If no extern symbols are referenced, [`CompiledFn::externs`] is empty and
+/// [`CompiledFn::is_linked`] is `true` so the returned function is immediately
+/// callable.
+#[cfg(feature = "modules")]
+pub fn declare_with_externs<F>(
+    dialect: &Dialect,
+    name: &str,
+    source: &str,
+    mut resolver: F,
+) -> Result<CompiledFn, Diagnostic>
+where
+    F: FnMut(&str) -> Result<Option<crate::Signature>, String>,
+{
+    let mut state = CollectState::new(dialect.source_limits.max_bytes);
+    collect_named_single_source(dialect, name, source, &mut state)?;
+    let target_form_idx = state.raw_forms.len() - 1;
+    let mut free = {
+        let mut budget = crate::budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
+        expand_and_collect_free_symbols(dialect, &mut state, target_form_idx, name, &mut budget)?
+    };
+    for rf in &state.raw_forms {
+        if let Some(ref pre) = rf.pre_named {
+            free.remove(pre.as_ref());
+        } else if let syntax::SyntaxKind::List(items) = &rf.form.kind {
+            if let (Some(syntax::SyntaxKind::Symbol(head)), Some(syntax::SyntaxKind::Symbol(sym))) = (
+                items.first().map(|n| &n.kind),
+                items.get(1).map(|n| &n.kind),
+            ) {
+                if head.as_ref() == "def" {
+                    free.remove(sym.as_ref());
+                }
+            }
+        }
+    }
+    let mut externs = Vec::new();
+    for sym in free {
+        match resolver(&sym) {
+            Ok(None) => {}
+            Err(msg) => {
+                return Err(Diagnostic::unplaced(format!(
+                    "failed to resolve extern `{sym}`: {msg}"
+                ))
+                .with_kind(crate::diag::DiagnosticKind::Resolver));
+            }
+            Ok(Some(sig)) => {
+                externs.push((sym, sig));
+            }
+        }
+    }
+    let mut module = compile_collected_with_externs(dialect, name, state, Some(name), externs)?;
+    let compiled = module
+        .public_fns
+        .remove(name)
+        .expect("required target export");
+    Ok(compiled)
+}
+
 #[cfg(feature = "modules")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VisitState {
@@ -1295,12 +1365,23 @@ fn expand_top_level_def(
 }
 
 #[cfg(feature = "modules")]
-#[allow(unused_variables)]
 fn compile_collected(
     dialect: &Dialect,
     module_name: &str,
     state: CollectState,
     required_export: Option<&str>,
+) -> Result<Module, Diagnostic> {
+    compile_collected_with_externs(dialect, module_name, state, required_export, Vec::new())
+}
+
+#[cfg(feature = "modules")]
+#[allow(unused_variables)]
+fn compile_collected_with_externs(
+    dialect: &Dialect,
+    module_name: &str,
+    state: CollectState,
+    required_export: Option<&str>,
+    externs: Vec<(String, crate::Signature)>,
 ) -> Result<Module, Diagnostic> {
     #[allow(unused_variables)]
     let CollectState {
@@ -1523,6 +1604,7 @@ fn compile_collected(
         &dialect.specialized_commands,
         &dialect.pipe_sources,
         &dialect.pure_fns,
+        &externs,
         &dialect.io_capabilities,
         &opaque_codec_names,
         target_contract,
@@ -1556,8 +1638,10 @@ fn compile_collected(
             &used_specialized_commands,
             &dialect.pipe_sources,
             &dialect.pure_fns,
+            &externs,
         )?,
     ));
+    let shared_externs = Arc::new(externs);
     let module_expanded: Option<Arc<str>> =
         if expanded_header_forms.is_empty() && lowered_defs.len() == 1 {
             None
@@ -1608,7 +1692,7 @@ fn compile_collected(
                     dyn_schemas: Arc::clone(&shared_dyn_schemas),
                     opaque_codecs: Arc::clone(&shared_opaque_codecs),
                     opaque_codec_handlers: Arc::clone(&shared_opaque_codec_handlers),
-                    externs: Arc::new(Vec::new()),
+                    externs: Arc::clone(&shared_externs),
                     chunks: Arc::clone(&shared_chunks),
                     chunks_digest: std::sync::atomic::AtomicI64::new(-1),
                     entry_chunk: u32::try_from(idx).unwrap_or(0),

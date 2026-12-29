@@ -247,6 +247,7 @@ pub(crate) fn compile_functions(
     specialized_commands: &[String],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
+    externs: &[(String, crate::signature::Signature)],
 ) -> Result<Vec<Chunk>, Diagnostic> {
     compile_functions_with_sources(
         ir,
@@ -259,6 +260,7 @@ pub(crate) fn compile_functions(
         specialized_commands,
         pipe_sources,
         pure_fns,
+        externs,
     )
 }
 
@@ -274,6 +276,7 @@ pub(crate) fn compile_functions_with_sources(
     specialized_commands: &[String],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
+    externs: &[(String, crate::signature::Signature)],
 ) -> Result<Vec<Chunk>, Diagnostic> {
     let mut globals = BTreeMap::new();
     for (idx, (name, _)) in defs.iter().enumerate() {
@@ -317,6 +320,15 @@ pub(crate) fn compile_functions_with_sources(
             pure_fn_indices.insert(sid, (fn_idx, arity));
         }
     }
+    if externs.len() > usize::try_from(u32::MAX).unwrap_or(usize::MAX) {
+        return Err(Diagnostic::new("too many extern functions", Pos::default()));
+    }
+    let mut extern_indices = BTreeMap::new();
+    for (idx, (name, _)) in externs.iter().enumerate() {
+        if let Some(sid) = ir.lookup_str(name) {
+            extern_indices.insert(sid, u32::try_from(idx).unwrap_or(u32::MAX));
+        }
+    }
 
     let mut chunks = vec![Chunk::empty(); defs.len()];
     let mut pending_lambdas = VecDeque::new();
@@ -341,6 +353,7 @@ pub(crate) fn compile_functions_with_sources(
             &cmd_names,
             &pipe_src_names,
             &pure_fn_indices,
+            &extern_indices,
             &mut chunks,
             &mut pending_lambdas,
             &mut non_const_gen,
@@ -361,6 +374,7 @@ pub(crate) fn compile_functions_with_sources(
                 &cmd_names,
                 &pipe_src_names,
                 &pure_fn_indices,
+                &extern_indices,
                 &mut chunks,
                 &mut pending_lambdas,
                 &mut non_const_gen,
@@ -956,6 +970,7 @@ struct Compiler<'a> {
     cmd_names: &'a BTreeSet<StrId>,
     pipe_src_names: &'a BTreeSet<StrId>,
     pure_fn_indices: &'a BTreeMap<StrId, (u16, u16)>,
+    extern_indices: &'a BTreeMap<StrId, u32>,
     chunks: &'a mut Vec<Chunk>,
     pending_lambdas: &'a mut VecDeque<PendingLambda>,
     non_const_gen: &'a mut Vec<u32>,
@@ -985,6 +1000,7 @@ fn compile_chunk(
     cmd_names: &BTreeSet<StrId>,
     pipe_src_names: &BTreeSet<StrId>,
     pure_fn_indices: &BTreeMap<StrId, (u16, u16)>,
+    extern_indices: &BTreeMap<StrId, u32>,
     chunks: &mut Vec<Chunk>,
     pending_lambdas: &mut VecDeque<PendingLambda>,
     non_const_gen: &mut Vec<u32>,
@@ -998,6 +1014,7 @@ fn compile_chunk(
         cmd_names,
         pipe_src_names,
         pure_fn_indices,
+        extern_indices,
         chunks,
         pending_lambdas,
         non_const_gen,
@@ -1506,6 +1523,10 @@ impl Compiler<'_> {
             }
             if let Some(&(fn_idx, arity)) = self.pure_fn_indices.get(&name) {
                 self.emit_host_pure_thunk(fn_idx, arity, pos);
+                return;
+            }
+            if let Some(&ext_idx) = self.extern_indices.get(&name) {
+                self.emit(Op::LoadExtern(ext_idx), pos);
                 return;
             }
             self.emit(Op::LoadNil, pos);
@@ -3124,6 +3145,7 @@ mod variant_bytecode_tests {
             &[],
             &[],
             &[],
+            &[],
         )
         .expect("compile");
         assert!(chunks[0].code.iter().any(|op| matches!(
@@ -3187,6 +3209,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &ExprDynSchemas::new(),
+            &[],
             &[],
             &[],
             &[],
@@ -3364,6 +3387,7 @@ mod stack_safe_bytecode_tests {
                 &[],
                 &[],
                 &[],
+                &[],
             )
             .expect("compile");
             assert_eq!(chunks.len(), 501);
@@ -3501,6 +3525,7 @@ mod stack_safe_bytecode_tests {
             &[],
             &[],
             &[],
+            &[],
         )
         .expect("65,535 simultaneous locals must succeed");
         assert_eq!(chunks[0].locals_count, u16::MAX);
@@ -3562,6 +3587,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &ExprDynSchemas::new(),
+            &[],
             &[],
             &[],
             &[],

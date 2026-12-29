@@ -207,6 +207,7 @@ impl Program {
             &specialized_commands,
             &pipe_sources,
             &host_pure_fns,
+            &[],
         )?;
         Ok(Program {
             name,
