@@ -150,7 +150,7 @@ impl Linker {
                     signature: unit.signature.clone(),
                     expanded: unit.expanded.clone(),
                     artifact_expanded: unit.artifact_expanded.clone(),
-                    meta: unit.meta.clone(),
+                    meta: clone_meta(&unit.meta),
                     linked_from_externs,
                 },
             );
@@ -234,7 +234,7 @@ impl LinkedBundle {
             signature: entry.signature.clone(),
             expanded: entry.expanded.clone(),
             artifact_expanded: entry.artifact_expanded.clone(),
-            meta: entry.meta.clone(),
+            meta: clone_meta(&entry.meta),
             linked_from_externs: entry.linked_from_externs,
         })
     }
@@ -279,7 +279,7 @@ impl CompiledFn {
             signature: self.signature.clone(),
             expanded: self.expanded.clone(),
             artifact_expanded: self.artifact_expanded.clone(),
-            meta: self.meta.clone(),
+            meta: clone_meta(&self.meta),
             linked_from_externs: self.linked_from_externs,
         }
     }
@@ -339,8 +339,16 @@ where
     Ok(graph)
 }
 
+fn clone_meta(meta: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for (k, v) in meta {
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
 fn visit_unit<F>(
-    unit_idx: usize,
+    start_idx: usize,
     graph: &mut ResolvedGraph,
     state: &mut BTreeMap<String, VisitState>,
     path: &mut Vec<String>,
@@ -349,14 +357,27 @@ fn visit_unit<F>(
 where
     F: FnMut(&str) -> Result<Option<Arc<CompiledFn>>, String>,
 {
-    let caller_name = graph.units[unit_idx].0.clone();
-    let externs: Vec<(String, Signature)> =
-        graph.units[unit_idx].1.program.externs.as_ref().clone();
+    let start_name = graph.units[start_idx].0.clone();
+    state.insert(start_name.clone(), VisitState::Visiting);
+    path.push(start_name);
+    let mut frames: Vec<(usize, usize)> = vec![(start_idx, 0)];
 
-    state.insert(caller_name.clone(), VisitState::Visiting);
-    path.push(caller_name.clone());
+    while let Some((unit_idx, next_ext)) = frames.last_mut() {
+        let cur_idx = *unit_idx;
+        let ext_pos = *next_ext;
+        let ext_len = graph.units[cur_idx].1.program.externs.len();
+        if ext_pos >= ext_len {
+            frames.pop();
+            let done_name = graph.units[cur_idx].0.clone();
+            path.pop();
+            state.insert(done_name, VisitState::Done);
+            continue;
+        }
+        *next_ext += 1;
 
-    for (ext_name, expected_sig) in externs {
+        let caller_name = graph.units[cur_idx].0.clone();
+        let (ext_name, expected_sig) = graph.units[cur_idx].1.program.externs[ext_pos].clone();
+
         if state.get(&ext_name) == Some(&VisitState::Visiting) {
             let start = path.iter().position(|n| n == &ext_name).unwrap_or(0);
             let mut cycle = path[start..].to_vec();
@@ -374,7 +395,7 @@ where
             })?;
             let Some(dep_unit) = resolved else {
                 return Err(LinkError::MissingExtern {
-                    caller: caller_name.clone(),
+                    caller: caller_name,
                     extern_name: ext_name,
                 });
             };
@@ -395,12 +416,12 @@ where
         }
 
         if state.get(&ext_name) != Some(&VisitState::Done) {
-            visit_unit(target_idx, graph, state, path, resolver)?;
+            state.insert(ext_name.clone(), VisitState::Visiting);
+            path.push(ext_name);
+            frames.push((target_idx, 0));
         }
     }
 
-    path.pop();
-    state.insert(caller_name, VisitState::Done);
     Ok(())
 }
 
