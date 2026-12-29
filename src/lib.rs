@@ -17,6 +17,8 @@ mod host_pure;
 mod io;
 mod ir;
 mod journal;
+#[cfg(feature = "modules")]
+mod linker;
 mod lower;
 mod macros;
 #[cfg(any(feature = "modules", feature = "include"))]
@@ -127,6 +129,8 @@ pub use io::{
     JournalEntry, LiteralArg, SpecializedCall, StepOutcome, StepResult, DEFAULT_MAX_STEPS,
 };
 pub use journal::JournalError;
+#[cfg(feature = "modules")]
+pub use linker::{LinkError, LinkedBundle, Linker};
 pub use macros::{ExpansionLimits, DEFAULT_MAX_EXPANSION_DEPTH, DEFAULT_MAX_EXPANSION_NODES};
 #[cfg(feature = "fs-loader")]
 pub use module::read_confined_file;

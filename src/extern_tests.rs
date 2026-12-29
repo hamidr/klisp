@@ -735,3 +735,867 @@ mod declare_with_externs_tests {
             .contains(&Op::LoadExtern(0)));
     }
 }
+
+#[cfg(feature = "modules")]
+mod linker_tests {
+    use crate::{
+        declare, declare_with, declare_with_externs, recompile_artifact_with, ArtifactError,
+        BoundaryType, CallError, ChainLimits, CommandSig, CommandType, CompiledFn, Dialect, DynVal,
+        HostCallContext, HostPureError, Journal, Limits, LinkError, Linker, ListVal,
+        OpaqueTypeSpec, PipeStage, PipeTerminal, SourceLimits, StepResult, Value, DEFAULT_FUEL,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn given_two_roots_sharing_helper_when_linked_via_bundle_then_share_chunkset_and_execute() {
+        let dialect = Dialect::new();
+        let helper = Arc::new(
+            declare_with(&dialect, "shared_inc", "(fn [^int x] (+ x 1))").expect("declare helper"),
+        );
+        let helper_sig = helper.signature().clone();
+
+        let root_a = Arc::new(
+            declare_with_externs(
+                &dialect,
+                "root_a",
+                "(fn [^int x] (* (shared_inc x) 2))",
+                |sym| match sym {
+                    "shared_inc" => Ok(Some(helper_sig.clone())),
+                    _ => Ok(None),
+                },
+            )
+            .expect("declare root_a"),
+        );
+        let root_b = Arc::new(
+            declare_with_externs(
+                &dialect,
+                "root_b",
+                "(fn [^int x] (+ (shared_inc x) 10))",
+                |sym| match sym {
+                    "shared_inc" => Ok(Some(helper_sig.clone())),
+                    _ => Ok(None),
+                },
+            )
+            .expect("declare root_b"),
+        );
+
+        let mut linker = Linker::new();
+        linker
+            .add("root_a", Arc::clone(&root_a))
+            .expect("add root_a")
+            .add("root_b", Arc::clone(&root_b))
+            .expect("add root_b");
+
+        let dup_err = linker
+            .add("root_a", Arc::clone(&root_a))
+            .expect_err("duplicate root must be rejected");
+        assert_eq!(
+            dup_err,
+            LinkError::DuplicateRoot {
+                name: "root_a".to_string()
+            }
+        );
+
+        let mut resolve_count = 0usize;
+        let bundle = linker
+            .link(|sym| {
+                resolve_count += 1;
+                match sym {
+                    "shared_inc" => Ok(Some(Arc::clone(&helper))),
+                    _ => Ok(None),
+                }
+            })
+            .expect("bundle link should succeed");
+
+        assert_eq!(resolve_count, 1, "shared helper should be resolved once");
+        let names: Vec<&str> = bundle.names().collect();
+        assert_eq!(names, vec!["root_a", "root_b"]);
+
+        let linked_a = bundle.get("root_a").expect("root_a in bundle");
+        let linked_b = bundle.get("root_b").expect("root_b in bundle");
+        assert!(bundle.get("missing").is_none());
+
+        assert!(
+            Arc::ptr_eq(&linked_a.program.chunks, &linked_b.program.chunks),
+            "bundle roots must share the exact same Arc<ChunkSet>"
+        );
+        assert!(linked_a.is_linked());
+        assert!(linked_b.is_linked());
+        assert!(linked_a.externs().is_empty());
+        assert!(linked_b.externs().is_empty());
+        assert_eq!(linked_a.name(), "root_a");
+        assert_eq!(linked_b.name(), "root_b");
+
+        let limits = Limits::unbounded(DEFAULT_FUEL);
+        assert_eq!(
+            linked_a.call(&[Value::Int(5)], &limits).result.unwrap(),
+            Value::Int(12)
+        );
+        assert_eq!(
+            linked_b.call(&[Value::Int(5)], &limits).result.unwrap(),
+            Value::Int(16)
+        );
+
+        assert!(matches!(
+            linked_a.try_to_artifact_text(),
+            Err(ArtifactError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn given_direct_transitive_diamond_first_class_and_closure_externs_when_linked_then_execute() {
+        let dialect = Dialect::new();
+
+        let d_fn =
+            Arc::new(declare_with(&dialect, "leaf_d", "(fn [^int x] (+ x 3))").expect("declare d"));
+        let d_sig = d_fn.signature().clone();
+
+        let b_fn = Arc::new(
+            declare_with_externs(&dialect, "mid_b", "(fn [^int x] (* (leaf_d x) 2))", |sym| {
+                match sym {
+                    "leaf_d" => Ok(Some(d_sig.clone())),
+                    _ => Ok(None),
+                }
+            })
+            .expect("declare b"),
+        );
+        let b_sig = b_fn.signature().clone();
+
+        let c_fn = Arc::new(
+            declare_with_externs(
+                &dialect,
+                "mid_c",
+                "(fn [^int x] (+ (leaf_d x) 10))",
+                |sym| match sym {
+                    "leaf_d" => Ok(Some(d_sig.clone())),
+                    _ => Ok(None),
+                },
+            )
+            .expect("declare c"),
+        );
+        let c_sig = c_fn.signature().clone();
+
+        let a_fn = declare_with_externs(
+            &dialect,
+            "top_a",
+            "(fn [^int x] (+ (mid_b x) (mid_c x)))",
+            |sym| match sym {
+                "mid_b" => Ok(Some(b_sig.clone())),
+                "mid_c" => Ok(Some(c_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare a");
+
+        let mut d_resolves = 0usize;
+        let linked_a = a_fn
+            .link(|sym| match sym {
+                "mid_b" => Ok(Some(Arc::clone(&b_fn))),
+                "mid_c" => Ok(Some(Arc::clone(&c_fn))),
+                "leaf_d" => {
+                    d_resolves += 1;
+                    Ok(Some(Arc::clone(&d_fn)))
+                }
+                _ => Ok(None),
+            })
+            .expect("diamond link should succeed");
+        assert_eq!(d_resolves, 1, "diamond leaf must be resolved once");
+        assert_eq!(
+            linked_a.program.chunks.len(),
+            a_fn.program.chunks.len()
+                + b_fn.program.chunks.len()
+                + c_fn.program.chunks.len()
+                + d_fn.program.chunks.len(),
+            "diamond leaf chunks must be merged once"
+        );
+        let limits = Limits::unbounded(DEFAULT_FUEL);
+        assert_eq!(
+            linked_a.call(&[Value::Int(4)], &limits).result.unwrap(),
+            Value::Int((4 + 3) * 2 + (4 + 3 + 10))
+        );
+
+        let chain_top = declare_with_externs(
+            &dialect,
+            "chain_top",
+            "(fn [^int x] (+ (mid_b x) 1))",
+            |sym| match sym {
+                "mid_b" => Ok(Some(b_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare chain_top");
+        let linked_chain = chain_top
+            .link(|sym| match sym {
+                "mid_b" => Ok(Some(Arc::clone(&b_fn))),
+                "leaf_d" => Ok(Some(Arc::clone(&d_fn))),
+                _ => Ok(None),
+            })
+            .expect("transitive chain link");
+        assert_eq!(
+            linked_chain.call(&[Value::Int(5)], &limits).result.unwrap(),
+            Value::Int((5 + 3) * 2 + 1)
+        );
+
+        let map_caller =
+            declare_with_externs(&dialect, "map_caller", "(fn [xs] (map leaf_d xs))", |sym| {
+                match sym {
+                    "leaf_d" => Ok(Some(d_sig.clone())),
+                    _ => Ok(None),
+                }
+            })
+            .expect("declare map_caller");
+        let linked_map = map_caller
+            .link(|sym| match sym {
+                "leaf_d" => Ok(Some(Arc::clone(&d_fn))),
+                _ => Ok(None),
+            })
+            .expect("first-class extern link");
+        let list_arg = Value::List(ListVal::new(vec![Value::Int(1), Value::Int(2)]));
+        assert_eq!(
+            linked_map.call(&[list_arg], &limits).result.unwrap(),
+            Value::List(ListVal::new(vec![Value::Int(4), Value::Int(5)]))
+        );
+
+        let closure_helper = Arc::new(
+            declare_with(
+                &dialect,
+                "add_offset_all",
+                "(fn [^int offset ^(list int) xs] (map (fn [y] (+ y offset)) xs))",
+            )
+            .expect("declare closure_helper"),
+        );
+        let closure_sig = closure_helper.signature().clone();
+        let closure_caller = declare_with_externs(
+            &dialect,
+            "closure_caller",
+            "(fn [^int offset ^(list int) xs] (add_offset_all offset xs))",
+            |sym| match sym {
+                "add_offset_all" => Ok(Some(closure_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare closure_caller");
+        let linked_closure = closure_caller
+            .link(|sym| match sym {
+                "add_offset_all" => Ok(Some(Arc::clone(&closure_helper))),
+                _ => Ok(None),
+            })
+            .expect("closure helper link");
+        assert_eq!(
+            linked_closure
+                .call(
+                    &[
+                        Value::Int(10),
+                        Value::List(ListVal::new(vec![Value::Int(1), Value::Int(2)])),
+                    ],
+                    &limits,
+                )
+                .result
+                .unwrap(),
+            Value::List(ListVal::new(vec![Value::Int(11), Value::Int(12)]))
+        );
+
+        let standalone = declare("standalone", "(fn [^int x] (+ x 1))").expect("standalone");
+        let linked_standalone = standalone
+            .link(|_| Ok(None))
+            .expect("zero-extern link succeeds");
+        assert!(linked_standalone.is_linked());
+        assert_eq!(
+            linked_standalone
+                .call(&[Value::Int(9)], &limits)
+                .result
+                .unwrap(),
+            Value::Int(10)
+        );
+    }
+
+    #[test]
+    fn given_effectful_io_fail_and_pipe_externs_when_linked_then_execute() {
+        let dialect = Dialect::new()
+            .io_capability("db/read")
+            .command(
+                CommandSig::new(
+                    "db/get",
+                    vec![CommandType::Scalar(BoundaryType::Int)],
+                    CommandType::Scalar(BoundaryType::Int),
+                )
+                .with_io_capability("db/read"),
+            )
+            .pipe_source(CommandSig::new(
+                "nums/stream",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ));
+
+        let io_helper = Arc::new(
+            declare_with(
+                &dialect,
+                "fetch_plus_one",
+                "(fn [^int id] (+ (db/get id) 1))",
+            )
+            .expect("declare io_helper"),
+        );
+        let io_sig = io_helper.signature().clone();
+        let io_caller = declare_with_externs(
+            &dialect,
+            "io_caller",
+            "(fn [^int id] (* (fetch_plus_one id) 10))",
+            |sym| match sym {
+                "fetch_plus_one" => Ok(Some(io_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare io_caller");
+        let linked_io = io_caller
+            .link(|sym| match sym {
+                "fetch_plus_one" => Ok(Some(Arc::clone(&io_helper))),
+                _ => Ok(None),
+            })
+            .expect("link io_caller");
+
+        let chain_limits = ChainLimits::unbounded(DEFAULT_FUEL);
+        let mut journal = Journal::new();
+        let step1 = linked_io
+            .step(&[Value::Int(7)], &journal, &chain_limits)
+            .result
+            .expect("step1");
+        match step1 {
+            StepResult::Command { command: cmd, .. } => {
+                assert_eq!(cmd.name, "db/get");
+                assert_eq!(cmd.args, vec![Value::Int(7)]);
+                journal.push(cmd.name, cmd.args, Value::Int(41));
+            }
+            other => panic!("expected Command(db/get), got {other:?}"),
+        }
+        let step2 = linked_io
+            .step(&[Value::Int(7)], &journal, &chain_limits)
+            .result
+            .expect("step2");
+        assert_eq!(step2, StepResult::Done(Value::Int(420)));
+
+        let fail_helper = Arc::new(
+            declare_with(
+                &dialect,
+                "risky",
+                r#"(fn [^int x] (if (< x 0) (fail "neg") (+ x 1)))"#,
+            )
+            .expect("declare fail_helper"),
+        );
+        let fail_sig = fail_helper.signature().clone();
+        let recover_caller = declare_with_externs(
+            &dialect,
+            "safe_caller",
+            "(fn [^int x] (recover (risky x) _ 0))",
+            |sym| match sym {
+                "risky" => Ok(Some(fail_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare recover_caller");
+        let linked_recover = recover_caller
+            .link(|sym| match sym {
+                "risky" => Ok(Some(Arc::clone(&fail_helper))),
+                _ => Ok(None),
+            })
+            .expect("link recover_caller");
+        let limits = Limits::unbounded(DEFAULT_FUEL);
+        assert_eq!(
+            linked_recover
+                .call(&[Value::Int(-5)], &limits)
+                .result
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            linked_recover
+                .call(&[Value::Int(5)], &limits)
+                .result
+                .unwrap(),
+            Value::Int(6)
+        );
+
+        let pipe_helper = Arc::new(
+            declare_with(
+                &dialect,
+                "make_doubled_pipe",
+                "(fn [^(list int) xs] (pipe/map (pipe/from-list xs) (fn [x] (* x 2))))",
+            )
+            .expect("declare pipe_helper"),
+        );
+        let pipe_sig = pipe_helper.signature().clone();
+        let pipe_caller = declare_with_externs(
+            &dialect,
+            "pipe_caller",
+            "(fn [^(list int) xs] (pipe/collect (make_doubled_pipe xs)))",
+            |sym| match sym {
+                "make_doubled_pipe" => Ok(Some(pipe_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare pipe_caller");
+        let linked_pipe = pipe_caller
+            .link(|sym| match sym {
+                "make_doubled_pipe" => Ok(Some(Arc::clone(&pipe_helper))),
+                _ => Ok(None),
+            })
+            .expect("link pipe_caller");
+        let xs = Value::List(ListVal::new(vec![Value::Int(2), Value::Int(5)]));
+        match linked_pipe
+            .step(&[xs], &Journal::new(), &chain_limits)
+            .result
+            .unwrap()
+        {
+            StepResult::Pipe {
+                terminal: PipeTerminal::Collect(pipe_val),
+                ..
+            } => {
+                assert_eq!(pipe_val.stages().len(), 1);
+                match pipe_val.stages().next().expect("map stage") {
+                    PipeStage::Map(f) => {
+                        assert_eq!(
+                            linked_pipe
+                                .apply_func(f, &[Value::Int(5)], &limits)
+                                .result
+                                .unwrap(),
+                            Value::Int(10)
+                        );
+                    }
+                    other => panic!("expected PipeStage::Map, got {other:?}"),
+                }
+            }
+            other => panic!("expected StepResult::Pipe(Collect), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn given_host_pure_fns_and_dyn_schemas_in_both_units_when_linked_then_rebased_correctly() {
+        let host_add10 = |args: &[Value], _ctx: &mut HostCallContext<'_>| match args {
+            [Value::Int(n)] => Ok(Value::Int(n + 10)),
+            _ => Err(HostPureError::new("bad args")),
+        };
+        let host_mul3 = |args: &[Value], _ctx: &mut HostCallContext<'_>| match args {
+            [Value::Int(n)] => Ok(Value::Int(n * 3)),
+            _ => Err(HostPureError::new("bad args")),
+        };
+        let sig_add10 = CommandSig::new(
+            "host/add10",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        );
+        let sig_mul3 = CommandSig::new(
+            "host/mul3",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        );
+
+        let helper_dialect = Dialect::new().pure_fn(sig_mul3.clone(), host_mul3);
+        let caller_dialect = Dialect::new().pure_fn(sig_add10.clone(), host_add10);
+
+        let helper = Arc::new(
+            declare_with(
+                &helper_dialect,
+                "helper_pure_dyn",
+                r#"(fn [^dyn d]
+                     (match (decode {:b int} d)
+                       (ok r) (host/mul3 (:b r))
+                       (err _) 0))"#,
+            )
+            .expect("declare helper_pure_dyn"),
+        );
+        let helper_sig = helper.signature().clone();
+
+        let caller = declare_with_externs(
+            &caller_dialect,
+            "caller_pure_dyn",
+            r#"(fn [^dyn d1 ^dyn d2]
+                 (+ (match (decode {:a int} d1)
+                      (ok r) (host/add10 (:a r))
+                      (err _) 0)
+                    (helper_pure_dyn d2)))"#,
+            |sym| match sym {
+                "helper_pure_dyn" => Ok(Some(helper_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare caller_pure_dyn");
+
+        let linked = caller
+            .link(|sym| match sym {
+                "helper_pure_dyn" => Ok(Some(Arc::clone(&helper))),
+                _ => Ok(None),
+            })
+            .expect("link with rebased host_pure_fns and dyn_schemas");
+
+        let mut m1 = BTreeMap::new();
+        m1.insert("a".to_string(), DynVal::Int(5));
+        let mut m2 = BTreeMap::new();
+        m2.insert("b".to_string(), DynVal::Int(7));
+        let limits = Limits::unbounded(DEFAULT_FUEL);
+        let out = linked
+            .call(
+                &[
+                    Value::Dyn(Arc::new(DynVal::object(m1))),
+                    Value::Dyn(Arc::new(DynVal::object(m2))),
+                ],
+                &limits,
+            )
+            .result
+            .expect("call linked");
+        assert_eq!(out, Value::Int((5 + 10) + (7 * 3)));
+    }
+
+    #[test]
+    fn given_lazy_helper_and_strict_caller_when_linked_then_may_create_lazy_and_digest_updated() {
+        let dialect = Dialect::new();
+        let lazy_helper_v1 = Arc::new(
+            declare_with(
+                &dialect,
+                "lazy_h",
+                "(fn [^int x] (let [t '(+ x 1)] (+ t 0)))",
+            )
+            .expect("declare lazy_h v1"),
+        );
+        let lazy_helper_v2 = Arc::new(
+            declare_with(
+                &dialect,
+                "lazy_h",
+                "(fn [^int x] (let [t '(+ x 2)] (+ t 0)))",
+            )
+            .expect("declare lazy_h v2"),
+        );
+        assert!(lazy_helper_v1.program.chunks.may_create_lazy());
+
+        let sig = lazy_helper_v1.signature().clone();
+        let caller = declare_with_externs(
+            &dialect,
+            "strict_caller",
+            "(fn [^int x] (lazy_h x))",
+            |sym| match sym {
+                "lazy_h" => Ok(Some(sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare strict_caller");
+        assert!(!caller.program.chunks.may_create_lazy());
+
+        let linked_v1 = caller
+            .link(|sym| match sym {
+                "lazy_h" => Ok(Some(Arc::clone(&lazy_helper_v1))),
+                _ => Ok(None),
+            })
+            .expect("link v1");
+        let linked_v2 = caller
+            .link(|sym| match sym {
+                "lazy_h" => Ok(Some(Arc::clone(&lazy_helper_v2))),
+                _ => Ok(None),
+            })
+            .expect("link v2");
+
+        assert!(linked_v1.program.chunks.may_create_lazy());
+        assert_ne!(
+            linked_v1.program.chunks_digest(),
+            linked_v2.program.chunks_digest(),
+            "chunks_digest must reflect linked helper bytecode"
+        );
+
+        let limits = Limits::unbounded(DEFAULT_FUEL);
+        assert_eq!(
+            linked_v1.call(&[Value::Int(10)], &limits).result.unwrap(),
+            Value::Int(11)
+        );
+        assert_eq!(
+            linked_v2.call(&[Value::Int(10)], &limits).result.unwrap(),
+            Value::Int(12)
+        );
+    }
+
+    #[test]
+    fn given_body_error_in_linked_helper_when_called_then_attributes_source_to_helper() {
+        let helper = Arc::new(
+            declare("div_helper", "(fn [^int x ^int y] (/ x y))").expect("declare div_helper"),
+        );
+        let sig = helper.signature().clone();
+        let caller = declare_with_externs(
+            &Dialect::new(),
+            "div_caller",
+            "(fn [^int x] (div_helper x 0))",
+            |sym| match sym {
+                "div_helper" => Ok(Some(sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare div_caller");
+
+        let linked = caller
+            .link(|sym| match sym {
+                "div_helper" => Ok(Some(Arc::clone(&helper))),
+                _ => Ok(None),
+            })
+            .expect("link div_caller");
+
+        let err = linked
+            .call(&[Value::Int(10)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .expect_err("division by zero must error");
+        assert!(
+            matches!(err, CallError::Body { source: Some(ref src), .. } if src == "div_helper"),
+            "expected Body error attributed to div_helper, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn given_link_safety_violations_when_linking_then_returns_structured_link_errors() {
+        let dialect = Dialect::new();
+        let helper = Arc::new(declare("h", "(fn [^int x] (+ x 1))").expect("declare h"));
+        let h_sig = helper.signature().clone();
+
+        let caller = declare_with_externs(&dialect, "c", "(fn [^int x] (h x))", |sym| match sym {
+            "h" => Ok(Some(h_sig.clone())),
+            _ => Ok(None),
+        })
+        .expect("declare c");
+
+        let missing = caller
+            .link(|_| Ok(None))
+            .expect_err("missing extern must fail");
+        assert_eq!(
+            missing,
+            LinkError::MissingExtern {
+                caller: "c".to_string(),
+                extern_name: "h".to_string(),
+            }
+        );
+
+        let resolver_err = caller
+            .link(|_| Err("db offline".to_string()))
+            .expect_err("resolver error must fail");
+        assert_eq!(
+            resolver_err,
+            LinkError::Resolver {
+                caller: "c".to_string(),
+                extern_name: "h".to_string(),
+                message: "db offline".to_string(),
+            }
+        );
+
+        let wrong_helper =
+            Arc::new(declare("h", r#"(fn [^text s] (str s "!"))"#).expect("declare wrong_helper"));
+        let sig_mismatch = caller
+            .link(|sym| match sym {
+                "h" => Ok(Some(Arc::clone(&wrong_helper))),
+                _ => Ok(None),
+            })
+            .expect_err("signature mismatch must fail");
+        assert_eq!(
+            sig_mismatch,
+            LinkError::SignatureMismatch {
+                caller: "c".to_string(),
+                extern_name: "h".to_string(),
+                expected: Box::new(h_sig.clone()),
+                found: Box::new(wrong_helper.signature().clone()),
+            }
+        );
+
+        let cyc_a = Arc::new(
+            declare_with_externs(
+                &dialect,
+                "cyc_a",
+                "(fn [^int x] (cyc_b x))",
+                |sym| match sym {
+                    "cyc_b" => Ok(Some(h_sig.clone())),
+                    _ => Ok(None),
+                },
+            )
+            .expect("declare cyc_a"),
+        );
+        let cyc_b = Arc::new(
+            declare_with_externs(
+                &dialect,
+                "cyc_b",
+                "(fn [^int x] (cyc_a x))",
+                |sym| match sym {
+                    "cyc_a" => Ok(Some(h_sig.clone())),
+                    _ => Ok(None),
+                },
+            )
+            .expect("declare cyc_b"),
+        );
+        let cycle_err = cyc_a
+            .link(|sym| match sym {
+                "cyc_b" => Ok(Some(Arc::clone(&cyc_b))),
+                "cyc_a" => Ok(Some(Arc::clone(&cyc_a))),
+                _ => Ok(None),
+            })
+            .expect_err("cycle must be rejected");
+        assert_eq!(
+            cycle_err,
+            LinkError::Cycle {
+                path: vec![
+                    "cyc_a".to_string(),
+                    "cyc_b".to_string(),
+                    "cyc_a".to_string(),
+                ],
+            }
+        );
+
+        let d1 = Dialect::new().pure_fn(
+            CommandSig::new(
+                "host/f",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ),
+            |args: &[Value], _ctx: &mut HostCallContext<'_>| Ok(args[0].clone()),
+        );
+        let d2 = Dialect::new().pure_fn(
+            CommandSig::new(
+                "host/f",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Text),
+            ),
+            |_args: &[Value], _ctx: &mut HostCallContext<'_>| Ok(Value::Text("x".into())),
+        );
+        let h_conflict =
+            Arc::new(declare_with(&d2, "hc", "(fn [^int x] (host/f x))").expect("declare hc"));
+        let hc_sig = h_conflict.signature().clone();
+        let c_conflict = declare_with_externs(
+            &d1,
+            "cc",
+            "(fn [^int x] (let [_ (host/f x)] (hc x)))",
+            |sym| match sym {
+                "hc" => Ok(Some(hc_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare cc");
+        let conflict_err = c_conflict
+            .link(|sym| match sym {
+                "hc" => Ok(Some(Arc::clone(&h_conflict))),
+                _ => Ok(None),
+            })
+            .expect_err("conflicting host_pure_fn must fail");
+        assert_eq!(
+            conflict_err,
+            LinkError::CapabilityConflict {
+                kind: "host_pure_fn",
+                name: "host/f".to_string(),
+            }
+        );
+
+        let od1 = Dialect::new().opaque_type(OpaqueTypeSpec::new("Tok").with_key(true));
+        let od2 = Dialect::new().opaque_type(OpaqueTypeSpec::new("Tok").with_key(false));
+        let oh = Arc::new(declare_with(&od2, "oh", "(fn [^int x] (+ x 1))").expect("declare oh"));
+        let oh_sig = oh.signature().clone();
+        let oc = declare_with_externs(&od1, "oc", "(fn [^int x] (oh x))", |sym| match sym {
+            "oh" => Ok(Some(oh_sig.clone())),
+            _ => Ok(None),
+        })
+        .expect("declare oc");
+        let opaque_err = oc
+            .link(|sym| match sym {
+                "oh" => Ok(Some(Arc::clone(&oh))),
+                _ => Ok(None),
+            })
+            .expect_err("conflicting opaque_type must fail");
+        assert_eq!(
+            opaque_err,
+            LinkError::CapabilityConflict {
+                kind: "opaque_type",
+                name: "Tok".to_string(),
+            }
+        );
+
+        let cd1 = Dialect::new().command(CommandSig::new(
+            "io/cmd",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+        let cd2 = Dialect::new().command(CommandSig::new(
+            "io/cmd",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Text),
+        ));
+        let ch =
+            Arc::new(declare_with(&cd2, "ch", "(fn [^int x] (io/cmd x))").expect("declare ch"));
+        let ch_sig = ch.signature().clone();
+        let cc = declare_with_externs(&cd1, "cc_cmd", "(fn [^int x] (ch x))", |sym| match sym {
+            "ch" => Ok(Some(ch_sig.clone())),
+            _ => Ok(None),
+        })
+        .expect("declare cc_cmd");
+        let cmd_err = cc
+            .link(|sym| match sym {
+                "ch" => Ok(Some(Arc::clone(&ch))),
+                _ => Ok(None),
+            })
+            .expect_err("conflicting command must fail");
+        assert_eq!(
+            cmd_err,
+            LinkError::CapabilityConflict {
+                kind: "command",
+                name: "io/cmd".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn given_v5_artifact_roundtrip_and_recompile_when_linked_then_executes() {
+        let dialect = Dialect::new();
+        let helper = Arc::new(
+            declare_with(&dialect, "triple", "(fn [^int x] (* x 3))").expect("declare triple"),
+        );
+        let triple_sig = helper.signature().clone();
+
+        let caller = declare_with_externs(
+            &dialect,
+            "triple_plus_one",
+            "(fn [^int x] (+ (triple x) 1))",
+            |sym| match sym {
+                "triple" => Ok(Some(triple_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare_with_externs");
+
+        let artifact = caller.to_artifact_text();
+        let restored = CompiledFn::from_artifact_text_with_dialect(&dialect, &artifact)
+            .expect("restore v5 artifact");
+        let linked_restored = restored
+            .link(|sym| match sym {
+                "triple" => Ok(Some(Arc::clone(&helper))),
+                _ => Ok(None),
+            })
+            .expect("link restored");
+
+        let limits = Limits::unbounded(DEFAULT_FUEL);
+        assert_eq!(
+            linked_restored
+                .call(&[Value::Int(10)], &limits)
+                .result
+                .unwrap(),
+            Value::Int(31)
+        );
+
+        let future_artifact = artifact.replacen("{:version 5 ", "{:version 999 ", 1);
+        let recompiled = recompile_artifact_with(
+            &dialect,
+            "triple_plus_one",
+            &future_artifact,
+            SourceLimits::default(),
+        )
+        .expect("recompile future artifact");
+        let linked_recompiled = recompiled
+            .link(|sym| match sym {
+                "triple" => Ok(Some(Arc::clone(&helper))),
+                _ => Ok(None),
+            })
+            .expect("link recompiled");
+        assert_eq!(
+            linked_recompiled
+                .call(&[Value::Int(10)], &limits)
+                .result
+                .unwrap(),
+            Value::Int(31)
+        );
+    }
+}
