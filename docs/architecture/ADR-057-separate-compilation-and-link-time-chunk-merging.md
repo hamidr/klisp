@@ -1,7 +1,7 @@
 ---
 id: ADR-057
 title: Separate compilation against extern signatures and link-time chunk merging
-status: proposed
+status: accepted
 date: 2026-12-29
 status_date: 2026-12-29
 summary: Compile functions against extern Signatures with Op::LoadExtern and merge chunks at link time in artifact v5
