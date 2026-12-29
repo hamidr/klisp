@@ -107,6 +107,113 @@ let out = resolved
 assert_eq!(out.result.unwrap(), Value::Int(10));
 ```
 
+## Separate compilation and link-time chunk merging (`declare_with_externs`, `Linker`)
+
+When a catalog host stores one artifact per function and wants O(1) helper
+updates without duplicating transitive helper bytecode in every caller's
+artifact, `declare_with_externs` (`modules` feature) compiles a function
+against external `Signature`s without loading helper source code:
+
+- The callback `resolver: FnMut(&str) -> Result<Option<Signature>, String>` is
+  queried at most once per free symbol in deterministic sorted order.
+  `Ok(Some(sig))` records `(sym, sig)` on `CompiledFn::externs()` and compiles
+  references to `sym` as `Op::LoadExtern`; `Ok(None)` leaves the symbol unbound
+  (`unknown symbol`); `Err(msg)` aborts with a `DiagnosticKind::Resolver`
+  diagnostic.
+- Both pure and effectful (`io`, `io_caps`, `fail`, `pipe`) extern signatures
+  are supported, and externs work in first-class value position (such as
+  `(map helper xs)`).
+- Calling an unlinked `CompiledFn` (`!compiled.is_linked()`) fails immediately
+  with `CallError::Body` naming the unlinked extern.
+- Unlinked functions serialize to artifact v5 with `:externs` (omitting helper
+  bytecode) via `to_artifact_text()` or `try_to_artifact_text()`. Linked
+  outputs refuse `try_to_artifact_text()` with `ArtifactError::InvalidFormat`
+  because their `:expanded` source does not include merged helpers' sources.
+- At load or snapshot time, `Linker` (`Linker::new()`, `add(name, Arc<CompiledFn>)`,
+  `link(resolver)`) resolves transitive `:externs` into a `LinkedBundle`
+  sharing one deduplicated `Arc<ChunkSet>` and merged capability tables across
+  all roots (`bundle.get(name)` returns lightweight `CompiledFn` handles).
+  `CompiledFn::link(resolver)` is a single-entry convenience wrapper over
+  `Linker`.
+- `LinkError` (`#[non_exhaustive]`) reports `MissingExtern`, `Resolver`,
+  `Cycle`, `SignatureMismatch`, `CapabilityConflict`, `DuplicateRoot`, and
+  `LimitExceeded`.
+
+```rust
+use klisp::{
+    declare_with, declare_with_externs, ArtifactError, CompiledFn, Dialect, Limits, LinkError,
+    Linker, Value, DEFAULT_FUEL,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+let dialect = Dialect::new();
+let helper = Arc::new(
+    declare_with(&dialect, "double", "(fn ^int [^int x] (* x 2))").expect("helper compiles"),
+);
+assert!(helper.is_linked());
+
+let sigs = BTreeMap::from([("double", helper.signature().clone())]);
+let caller = declare_with_externs(
+    &dialect,
+    "double_plus_one",
+    "(fn ^int [^int x] (+ (double x) 1))",
+    |sym| Ok(sigs.get(sym).cloned()),
+)
+.expect("caller compiles against extern signature");
+
+assert!(!caller.is_linked());
+assert_eq!(caller.externs().len(), 1);
+assert_eq!(caller.externs()[0].0, "double");
+
+let artifact = caller.try_to_artifact_text().expect("unlinked artifact serializes");
+assert!(artifact.contains(":externs"));
+
+let restored = Arc::new(
+    CompiledFn::from_artifact_text_with_dialect(&dialect, &artifact)
+        .expect("v5 artifact restores"),
+);
+assert!(!restored.is_linked());
+
+let units = BTreeMap::from([("double", Arc::clone(&helper))]);
+let mut linker = Linker::new();
+linker
+    .add("double_plus_one", Arc::clone(&restored))
+    .unwrap()
+    .add("double", Arc::clone(&helper))
+    .unwrap();
+let bundle = linker
+    .link(|sym| Ok(units.get(sym).cloned()))
+    .expect("bundle links");
+assert_eq!(bundle.len(), 2);
+
+let linked = bundle.get("double_plus_one").expect("root in bundle");
+assert!(linked.is_linked());
+assert!(matches!(
+    linked.try_to_artifact_text(),
+    Err(ArtifactError::InvalidFormat(_))
+));
+
+let out = linked.call(&[Value::Int(20)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::Int(41));
+
+let single = restored
+    .link(|sym| Ok(units.get(sym).cloned()))
+    .expect("single-entry link");
+assert_eq!(
+    single
+        .call(&[Value::Int(5)], &Limits::unbounded(DEFAULT_FUEL))
+        .result
+        .unwrap(),
+    Value::Int(11)
+);
+
+assert!(matches!(
+    restored.link(|_| Ok(None)),
+    Err(LinkError::MissingExtern { ref extern_name, .. }) if extern_name == "double"
+));
+```
+
 ## Sharing code with `include` and `fs-loader`
 
 - `include`: enables `(include "name")` via a host-supplied loader callback

@@ -5,12 +5,24 @@ for embedding `klisp` in non-Rust hosts (ADR-031).
 
 ## ABI and versioning
 
-- `KLISP_ABI_VERSION` tracks the `klisp` 0.x minor version (currently `16` for
-  `0.16.0`). Check `klisp_abi_version() == KLISP_ABI_VERSION` at startup and
-  refuse on mismatch.
+- `KLISP_ABI_VERSION` tracks the `klisp` 0.x minor version (currently `17`).
+  Check `klisp_abi_version() == KLISP_ABI_VERSION` at startup and refuse on
+  mismatch.
 - All handle types are opaque; every FFI entry point is wrapped in a panic guard
   and returns a `klisp_status` code.
 - `klisp_features()` reports the compiled feature bitmask (`KLISP_FEATURE_BIT_*`).
+
+## Key capabilities in ABI 17
+
+- **Separate compilation and link-time chunk merging (ADR-057):**
+  `KLISP_STATUS_LINK_ERROR` / `KLISP_ERROR_KIND_LINK`,
+  `klisp_compiled_fn_is_linked`, `klisp_compiled_fn_extern_count`,
+  `klisp_compiled_fn_extern_name`, `klisp_compiled_fn_extern_signature`,
+  `klisp_compiled_fn_try_to_artifact_text`, `klisp_declare_with_externs`,
+  `klisp_compiled_fn_link`, and `klisp_linker_*` / `klisp_linked_bundle_*`
+  (with `CompiledFn::is_linked`, `extern_count`, `extern_name`,
+  `extern_signature`, `try_to_artifact_text`, `link`, `declare_with_externs`,
+  `Linker`, and `LinkedBundle` in `klisp.hpp`).
 
 ## Key capabilities in ABI 16
 

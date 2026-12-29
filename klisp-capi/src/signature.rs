@@ -34,6 +34,11 @@ impl klisp_signature {
             .collect();
         Box::into_raw(Box::new(klisp_signature { signature, io_caps }))
     }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn signature(&self) -> &Signature {
+        &self.signature
+    }
 }
 
 /// Reads one output from the signature behind `signature` under the status

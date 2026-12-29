@@ -44,6 +44,21 @@ application. For full type signatures and rustdoc comments, run
   `direct_deps`). Compile-time diagnostics in any source unit preserve its
   `Diagnostic.source` (`name`, `helper_name`, or `include` target) and local
   `(line, col)` position.
+- `declare_with_externs(dialect, name, source, resolver) -> Result<CompiledFn, Diagnostic>`
+  (`modules` feature): compile a single function `name` against external
+  function `Signature`s via `resolver: FnMut(&str) -> Result<Option<Signature>, String>`
+  without helper source code. Referenced externs are recorded in
+  `CompiledFn::externs()` and compiled as `Op::LoadExtern`; if any externs are
+  referenced, `CompiledFn::is_linked()` returns `false` until linked via
+  `Linker` or `CompiledFn::link`.
+- `Linker` / `LinkedBundle` / `LinkError` (`modules` feature): merge one or
+  more root `Arc<CompiledFn>` units (`Linker::new()`, `add(name, unit)`,
+  `link(resolver)`) and their transitive `:externs` into a `LinkedBundle`
+  sharing one deduplicated `Arc<ChunkSet>` and merged capability tables
+  (`LinkedBundle::get(name)`, `names()`, `len()`, `is_empty()`). `LinkError`
+  (`#[non_exhaustive]`) reports `MissingExtern`, `Resolver`, `Cycle`,
+  `SignatureMismatch`, `CapabilityConflict`, `DuplicateRoot`, and
+  `LimitExceeded`.
 
 ## Language names
 
@@ -255,6 +270,11 @@ assert_eq!(type_err.pos.map(|p| p.line), Some(2));
   is an `Effects { io: bool, io_untagged: bool, io_caps: BTreeSet<String>,
   fails: Vec<BoundaryType> }` with `Effects::is_pure()` and
   `Signature::effects_text()`)
+- `externs() -> &[(String, Signature)]`, `is_linked() -> bool`, and
+  `link(resolver) -> Result<CompiledFn, LinkError>` (`modules` feature):
+  inspect unresolved extern dependencies from `declare_with_externs` and link
+  a single function against its transitive dependencies. Calling an unlinked
+  function fails immediately with `CallError::Body`.
 - `meta() -> &BTreeMap<String, Value>`: compile-time literal metadata attached
   by a top-level `(syntax/meta {:k lit ...} (fn ...))` wrapper (empty when
   absent). Keyword keys are stored without the leading `:`, keyword values are
@@ -359,6 +379,10 @@ assert_eq!(Value::from_edn_text(&text), Ok(v));
 Compiled functions serialize to inspectable plain-text bytecode artifacts:
 
 - `CompiledFn::to_artifact_text() -> String`
+- `CompiledFn::try_to_artifact_text() -> Result<String, ArtifactError>`:
+  serialize a standalone or unlinked function to artifact v5 (including
+  `:externs` when present), returning `ArtifactError::InvalidFormat` on linked
+  outputs whose `:expanded` source omits merged helpers.
 - `CompiledFn::from_artifact_text(text) -> Result<CompiledFn, ArtifactError>`
 - `CompiledFn::from_artifact_text_with(text, limits) -> Result<CompiledFn, ArtifactError>`
 - `CompiledFn::from_artifact_text_with_dialect(dialect, text) -> Result<CompiledFn, ArtifactError>`
@@ -373,16 +397,17 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
 - `artifact_fallback_info(text) -> Result<ArtifactFallbackInfo, ArtifactError>`
   / `artifact_fallback_info_with(text, limits) -> Result<ArtifactFallbackInfo, ArtifactError>`:
   extract `ArtifactFallbackInfo { expanded, signature, commands, pipe_sources,
-  host_pure_fns }` without decoding bytecode chunks or enforcing the current
+  host_pure_fns, externs }` without decoding bytecode chunks or enforcing the current
   artifact `:version`, so hosts can inspect a stale-version artifact's required
-  capabilities before recompiling.
+  capabilities and extern signatures before recompiling.
 - `recompile_artifact(dialect, name, text) -> Result<CompiledFn, ArtifactRecompileError>`
   / `recompile_artifact_with(dialect, name, text, limits) -> Result<CompiledFn, ArtifactRecompileError>`:
   recompile a stored artifact across bytecode versions by extracting
   `ArtifactFallbackInfo`, validating up front that `dialect` supplies every
   recorded entry in `commands`, `pipe_sources`, and `host_pure_fns` with an
   identical `CommandSig` (plus every name in `specialized_commands`), compiling
-  `:expanded` against a clone of `dialect`
+  `:expanded` (supplying any recorded `:externs` signatures standalone without
+  helper sources when `modules` is enabled) against a clone of `dialect`
   with preludes stripped and `forbid_user_macros(true)` applied (so prelude
   edits since declaration cannot alter `:expanded`), automatically synthesizing
   `ParamConstraint::Exact(BoundaryType::OpenRecord(..))` floors from stored

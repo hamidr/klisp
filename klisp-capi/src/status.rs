@@ -34,3 +34,7 @@ pub const KLISP_STATUS_JOURNAL_ERROR: klisp_status = 6;
 /// A value's EDN text could not be read. The error is
 /// `KLISP_ERROR_KIND_VALUE_TEXT`.
 pub const KLISP_STATUS_VALUE_TEXT_ERROR: klisp_status = 7;
+
+/// Linking one or more compiled functions against their external dependencies
+/// failed (`modules` feature). The error is `KLISP_ERROR_KIND_LINK`.
+pub const KLISP_STATUS_LINK_ERROR: klisp_status = 8;

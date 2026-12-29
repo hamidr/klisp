@@ -47,6 +47,40 @@ pub unsafe extern "C" fn klisp_compiled_fn_to_artifact_text(
     }
 }
 
+/// Writes the function as versioned EDN artifact text to `*out_text` as a new
+/// `klisp_string`, returning `KLISP_STATUS_ARTIFACT_ERROR` if `function` was
+/// produced by linking external dependencies
+/// (`CompiledFn::try_to_artifact_text`). The caller frees `*out_text` with
+/// `klisp_string_free`.
+///
+/// Linked outputs cannot be serialized as standalone artifacts because their
+/// `:expanded` source does not include merged helpers' sources.
+///
+/// # Safety
+///
+/// `function` is null or a live compiled function handle. `out_text` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_try_to_artifact_text(
+    function: *const klisp_compiled_fn,
+    out_text: *mut *mut klisp_string,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(
+            function,
+            "function",
+            out_text,
+            ptr::null_mut(),
+            out_error,
+            |handle| {
+                let text = handle.function().try_to_artifact_text()?;
+                Ok(klisp_string::into_raw(text))
+            },
+        )
+    }
+}
+
 /// Restores a compiled function from `len` bytes of UTF-8 artifact text at
 /// `text`, written by `klisp_compiled_fn_to_artifact_text`, under the
 /// default byte limit `KLISP_DEFAULT_MAX_SOURCE_BYTES`

@@ -22,6 +22,8 @@ mod handle;
 mod io_cache;
 mod journal;
 mod limits;
+#[cfg(feature = "modules")]
+mod linker;
 #[cfg(feature = "include")]
 mod loader;
 #[cfg(feature = "modules")]
@@ -52,7 +54,7 @@ pub use artifact::{
     klisp_compiled_fn_from_artifact_text, klisp_compiled_fn_from_artifact_text_with,
     klisp_compiled_fn_from_artifact_text_with_dialect,
     klisp_compiled_fn_from_artifact_text_with_dialect_and_limits,
-    klisp_compiled_fn_to_artifact_text,
+    klisp_compiled_fn_to_artifact_text, klisp_compiled_fn_try_to_artifact_text,
 };
 pub use build_info::{
     KLISP_ABI_VERSION, KLISP_FEATURE_BIT_FS_LOADER, KLISP_FEATURE_BIT_INCLUDE,
@@ -63,8 +65,10 @@ pub use call::{
     klisp_compiled_fn_call, klisp_compiled_fn_call_batch, klisp_compiled_fn_call_batch_all,
 };
 pub use compiled_fn::{
-    klisp_compiled_fn, klisp_compiled_fn_clone, klisp_compiled_fn_free,
+    klisp_compiled_fn, klisp_compiled_fn_clone, klisp_compiled_fn_extern_count,
+    klisp_compiled_fn_extern_name, klisp_compiled_fn_extern_signature, klisp_compiled_fn_free,
     klisp_compiled_fn_get_expanded, klisp_compiled_fn_get_name, klisp_compiled_fn_get_signature,
+    klisp_compiled_fn_is_linked,
 };
 #[cfg(feature = "modules")]
 pub use declare::klisp_declare_with_helpers;
@@ -105,9 +109,9 @@ pub use error::{
     KLISP_CALL_ERROR_JOURNAL, KLISP_CALL_ERROR_MEMORY, KLISP_CALL_ERROR_NONE,
     KLISP_CALL_ERROR_RESULT_TYPE, KLISP_CALL_ERROR_STEPS, KLISP_CALL_ERROR_UNKNOWN,
     KLISP_ERROR_KIND_ARTIFACT, KLISP_ERROR_KIND_CALL, KLISP_ERROR_KIND_DIAGNOSTIC,
-    KLISP_ERROR_KIND_INVALID_ARGUMENT, KLISP_ERROR_KIND_JOURNAL, KLISP_ERROR_KIND_NONE,
-    KLISP_ERROR_KIND_PANIC, KLISP_ERROR_KIND_VALUE_TEXT, klisp_call_error, klisp_error,
-    klisp_error_free, klisp_error_get_call_error, klisp_error_get_failed_value,
+    KLISP_ERROR_KIND_INVALID_ARGUMENT, KLISP_ERROR_KIND_JOURNAL, KLISP_ERROR_KIND_LINK,
+    KLISP_ERROR_KIND_NONE, KLISP_ERROR_KIND_PANIC, KLISP_ERROR_KIND_VALUE_TEXT, klisp_call_error,
+    klisp_error, klisp_error_free, klisp_error_get_call_error, klisp_error_get_failed_value,
     klisp_error_get_kind, klisp_error_get_message, klisp_error_get_position,
     klisp_error_get_source, klisp_error_kind,
 };
@@ -131,6 +135,15 @@ pub use limits::{
     klisp_limits_set_memory_cap,
 };
 pub use limits::{KLISP_DEFAULT_MAX_STEPS, klisp_limits_set_max_steps};
+#[cfg(feature = "modules")]
+pub use linker::{
+    klisp_compiled_fn_link, klisp_declare_with_externs, klisp_extern_sig_resolver_fn,
+    klisp_extern_sig_result, klisp_extern_sig_result_set_error,
+    klisp_extern_sig_result_set_signature, klisp_link_resolver_fn, klisp_link_result,
+    klisp_link_result_set_error, klisp_link_result_set_fn, klisp_linked_bundle,
+    klisp_linked_bundle_free, klisp_linked_bundle_get, klisp_linked_bundle_len, klisp_linker,
+    klisp_linker_add, klisp_linker_free, klisp_linker_link, klisp_linker_new,
+};
 #[cfg(feature = "include")]
 pub use loader::{
     klisp_dialect_builder_set_loader, klisp_loader_fn, klisp_loader_result,
@@ -186,8 +199,8 @@ pub use signature::{
 };
 pub use status::{
     KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_CALL_ERROR, KLISP_STATUS_DIAGNOSTIC,
-    KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
-    KLISP_STATUS_VALUE_TEXT_ERROR, klisp_status,
+    KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_LINK_ERROR,
+    KLISP_STATUS_OK, KLISP_STATUS_PANIC, KLISP_STATUS_VALUE_TEXT_ERROR, klisp_status,
 };
 pub use step::{klisp_compiled_fn_step, klisp_compiled_fn_step_cached};
 pub use step_outcome::{

@@ -3,8 +3,8 @@ use klisp_capi::{
     KLISP_FEATURE_BIT_MODULES, KLISP_MIN_STACK_ASAN_MULTIPLIER, KLISP_MIN_STACK_BYTES,
     KLISP_MIN_STACK_DEBUG_MULTIPLIER, KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_CALL_ERROR,
     KLISP_STATUS_DIAGNOSTIC, KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR,
-    KLISP_STATUS_OK, KLISP_STATUS_PANIC, KLISP_STATUS_VALUE_TEXT_ERROR, klisp_abi_version,
-    klisp_features,
+    KLISP_STATUS_LINK_ERROR, KLISP_STATUS_OK, KLISP_STATUS_PANIC, KLISP_STATUS_VALUE_TEXT_ERROR,
+    klisp_abi_version, klisp_features,
 };
 
 fn compiled_feature_bits() -> u32 {
@@ -32,7 +32,7 @@ fn abi_version_tracks_the_crate_minor_while_on_0x() {
         "KLISP_ABI_VERSION ({KLISP_ABI_VERSION}) should match minor ({minor}) or next minor ({})",
         minor + 1
     );
-    assert_eq!(KLISP_ABI_VERSION, 16);
+    assert_eq!(KLISP_ABI_VERSION, 17);
 }
 
 #[test]
@@ -70,11 +70,12 @@ fn status_ok_is_zero_and_failure_statuses_are_distinct() {
         KLISP_STATUS_ARTIFACT_ERROR,
         KLISP_STATUS_JOURNAL_ERROR,
         KLISP_STATUS_VALUE_TEXT_ERROR,
+        KLISP_STATUS_LINK_ERROR,
     ];
     assert!(failures.iter().all(|status| *status != KLISP_STATUS_OK));
     failures.sort();
     failures.dedup();
-    assert_eq!(failures.len(), 7);
+    assert_eq!(failures.len(), 8);
 }
 
 #[test]

@@ -68,6 +68,7 @@ enum class ErrorKind : std::int32_t {
   Artifact = KLISP_ERROR_KIND_ARTIFACT,
   Journal = KLISP_ERROR_KIND_JOURNAL,
   ValueText = KLISP_ERROR_KIND_VALUE_TEXT,
+  Link = KLISP_ERROR_KIND_LINK,
 };
 
 /// The variant of a runtime call failure (`klisp::CallError` in Rust).
@@ -1638,6 +1639,48 @@ class CompiledFn
     });
   }
 
+  /// Versioned EDN artifact text, failing with `ErrorKind::Artifact` if this
+  /// function was produced by linking external dependencies.
+  result<std::string> try_to_artifact_text() const {
+    return detail::take_string([&](klisp_string **out, klisp_error **error) {
+      return klisp_compiled_fn_try_to_artifact_text(raw(), out, error);
+    });
+  }
+
+  /// True when this function has no unresolved external dependencies.
+  bool is_linked() const noexcept { return klisp_compiled_fn_is_linked(raw()); }
+
+  /// Number of unresolved external function dependencies.
+  result<std::size_t> extern_count() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_compiled_fn_extern_count(raw(), out, error);
+    });
+  }
+
+  /// Name of extern dependency `index`, valid while this object lives.
+  result<std::string_view> extern_name(std::size_t index) const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_compiled_fn_extern_name(raw(), index, text, len, error);
+    });
+  }
+
+  /// Signature of extern dependency `index`.
+  result<Signature> extern_signature(std::size_t index) const {
+    return detail::make<Signature>([&](klisp_signature **out, klisp_error **error) {
+      return klisp_compiled_fn_extern_signature(raw(), index, out, error);
+    });
+  }
+
+#if defined(KLISP_FEATURE_MODULES)
+  /// Callback resolving an extern name to its compiled function, `std::nullopt`
+  /// if missing, or an error message.
+  using LinkResolver =
+      std::function<result<std::optional<CompiledFn>, std::string>(std::string_view)>;
+
+  /// Links this function against its transitive `:externs` dependencies.
+  result<CompiledFn> link(const LinkResolver &resolver) const;
+#endif
+
  private:
   CallOutcome invoke(const std::vector<Value> &args, const klisp_limits *limits) const {
     auto handles = detail::raws(args);
@@ -2379,6 +2422,130 @@ inline result<CompiledFn> declare_with_helpers(
                                       source_arrays.lens.data(), helpers.size(), out, error);
   });
 }
+
+/// Callback resolving an extern symbol to its `Signature`, `std::nullopt` if
+/// not an extern, or an error message.
+using ExternSigResolver =
+    std::function<result<std::optional<Signature>, std::string>(std::string_view)>;
+
+/// Callback resolving an extern symbol to its `CompiledFn`, `std::nullopt` if
+/// missing, or an error message.
+using LinkResolver = CompiledFn::LinkResolver;
+
+namespace detail {
+
+inline void extern_sig_trampoline(void *user_data, const char *name, std::size_t name_len,
+                                  klisp_extern_sig_result *res) noexcept {
+  const ExternSigResolver &resolver = *static_cast<const ExternSigResolver *>(user_data);
+  guarded(
+      [&] {
+        result<std::optional<Signature>, std::string> out =
+            resolver(std::string_view(name, name_len));
+        if (!out) {
+          klisp_extern_sig_result_set_error(res, out.error().data(), out.error().size(), nullptr);
+        } else if (out->has_value()) {
+          klisp_extern_sig_result_set_signature(res, (*out)->raw(), nullptr);
+        }
+      },
+      [&](const char *message) {
+        klisp_extern_sig_result_set_error(res, message, std::strlen(message), nullptr);
+      });
+}
+
+inline void link_resolver_trampoline(void *user_data, const char *name, std::size_t name_len,
+                                     klisp_link_result *res) noexcept {
+  const LinkResolver &resolver = *static_cast<const LinkResolver *>(user_data);
+  guarded(
+      [&] {
+        result<std::optional<CompiledFn>, std::string> out =
+            resolver(std::string_view(name, name_len));
+        if (!out) {
+          klisp_link_result_set_error(res, out.error().data(), out.error().size(), nullptr);
+        } else if (out->has_value()) {
+          klisp_link_result_set_fn(res, (*out)->raw(), nullptr);
+        }
+      },
+      [&](const char *message) {
+        klisp_link_result_set_error(res, message, std::strlen(message), nullptr);
+      });
+}
+
+}  // namespace detail
+
+/// Declares a function under `dialect`, compiling free symbols against extern
+/// signatures supplied by `resolver` (`klisp_declare_with_externs`).
+inline result<CompiledFn> declare_with_externs(const Dialect &dialect, std::string_view name,
+                                               std::string_view source,
+                                               const ExternSigResolver &resolver) {
+  return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+    return klisp_declare_with_externs(
+        dialect.raw(), name.data(), name.size(), source.data(), source.size(),
+        resolver ? &detail::extern_sig_trampoline : nullptr,
+        const_cast<ExternSigResolver *>(&resolver), out, error);
+  });
+}
+
+inline result<CompiledFn> CompiledFn::link(const LinkResolver &resolver) const {
+  return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+    return klisp_compiled_fn_link(raw(), resolver ? &detail::link_resolver_trampoline : nullptr,
+                                  const_cast<LinkResolver *>(&resolver), out, error);
+  });
+}
+
+/// A set of linked root functions sharing one deduplicated bytecode `ChunkSet`
+/// (`klisp_linked_bundle`). Move-only; functions retrieved with `get` outlive it.
+class LinkedBundle
+    : public detail::handle_owner<
+          LinkedBundle, detail::unique_handle<klisp_linked_bundle, klisp_linked_bundle_free>> {
+ public:
+  using handle_owner::release;
+
+  LinkedBundle() noexcept = default;
+
+  /// Number of root functions in this bundle.
+  result<std::size_t> size() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_linked_bundle_len(raw(), out, error);
+    });
+  }
+
+  /// Retrieves a linked root function by name.
+  result<CompiledFn> get(std::string_view name) const {
+    return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+      return klisp_linked_bundle_get(raw(), name.data(), name.size(), out, error);
+    });
+  }
+};
+
+/// Multi-entry linker (`klisp_linker`) that merges one or more root functions
+/// and their transitive `:externs` into a shared `LinkedBundle`. Move-only.
+class Linker
+    : public detail::handle_owner<Linker, detail::unique_handle<klisp_linker, klisp_linker_free>> {
+ public:
+  using handle_owner::release;
+
+  Linker() noexcept = default;
+
+  static result<Linker> create() {
+    return detail::make<Linker>(
+        [](klisp_linker **out, klisp_error **error) { return klisp_linker_new(out, error); });
+  }
+
+  /// Adds a named root function to this linker.
+  result<void> add(std::string_view name, const CompiledFn &function) {
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_linker_add(raw(), name.data(), name.size(), function.raw(), &error), error);
+  }
+
+  /// Links all added roots and their transitive `:externs` into a `LinkedBundle`.
+  result<LinkedBundle> link(const LinkResolver &resolver) const {
+    return detail::make<LinkedBundle>([&](klisp_linked_bundle **out, klisp_error **error) {
+      return klisp_linker_link(raw(), resolver ? &detail::link_resolver_trampoline : nullptr,
+                               const_cast<LinkResolver *>(&resolver), out, error);
+    });
+  }
+};
 #endif
 
 /// The ordered log of completed io commands a stepped function replays

@@ -107,6 +107,64 @@ static void given_helpers_when_declared_with_them_then_the_target_calls_them_and
   CHECK(broken.error().kind() == ErrorKind::Diagnostic);
   CHECK(broken.error().source() == std::optional<std::string_view>("helper"));
 }
+
+static void given_extern_fn_when_compiled_serialized_and_linked_in_cpp_then_it_calls_and_guards() {
+  klisp::Dialect dialect = standard_dialect();
+  CompiledFn helper = OK(klisp::declare_with(dialect, "helper", "(fn ^int [^int x] (* x 2))"));
+  CHECK(helper.is_linked());
+  CHECK(OK(helper.extern_count()) == 0);
+  klisp::Signature helper_sig = OK(helper.signature());
+
+  CompiledFn caller = OK(klisp::declare_with_externs(
+      dialect, "caller", "(fn ^int [^int x] (+ (helper x) 1))",
+      [&](std::string_view sym) -> klisp::result<std::optional<klisp::Signature>, std::string> {
+        if (sym == "helper") {
+          return std::optional<klisp::Signature>(OK(helper.signature()));
+        }
+        return std::optional<klisp::Signature>();
+      }));
+  CHECK(!caller.is_linked());
+  CHECK(OK(caller.extern_count()) == 1);
+  CHECK(OK(caller.extern_name(0)) == "helper");
+  CHECK(OK(OK(caller.extern_signature(0)).to_text()) == OK(helper_sig.to_text()));
+
+  std::string artifact = OK(caller.try_to_artifact_text());
+  CHECK(artifact.find(":externs") != std::string::npos);
+
+  CompiledFn restored = OK(CompiledFn::from_artifact_text_with_dialect(dialect, artifact));
+  CHECK(!restored.is_linked());
+
+  auto resolver =
+      [&](std::string_view sym) -> klisp::result<std::optional<CompiledFn>, std::string> {
+    if (sym == "helper") {
+      return std::optional<CompiledFn>(helper);
+    }
+    return std::optional<CompiledFn>();
+  };
+
+  CompiledFn linked_single = OK(restored.link(resolver));
+  CHECK(linked_single.is_linked());
+  CHECK(OK(linked_single.call({OK(Value::integer(20))}).result).as_int().value() == 41);
+
+  auto linked_artifact = linked_single.try_to_artifact_text();
+  CHECK(!linked_artifact);
+  CHECK(linked_artifact.error().kind() == ErrorKind::Artifact);
+
+  klisp::Linker linker = OK(klisp::Linker::create());
+  OK(linker.add("caller", restored));
+  OK(linker.add("helper", helper));
+  klisp::LinkedBundle bundle = OK(linker.link(resolver));
+  CHECK(OK(bundle.size()) == 2);
+  CompiledFn bundled_caller = OK(bundle.get("caller"));
+  CHECK(OK(bundled_caller.call({OK(Value::integer(10))}).result).as_int().value() == 21);
+
+  auto missing = restored.link(
+      [](std::string_view) -> klisp::result<std::optional<CompiledFn>, std::string> {
+        return std::optional<CompiledFn>();
+      });
+  CHECK(!missing);
+  CHECK(missing.error().kind() == ErrorKind::Link);
+}
 #endif
 
 static void given_a_dialect_with_a_command_when_a_function_uses_it_then_its_signature_has_io() {
@@ -213,6 +271,7 @@ int main() {
 #if defined(KLISP_FEATURE_MODULES)
   RUN(given_a_module_when_declared_then_its_functions_are_listed_by_name_and_callable);
   RUN(given_helpers_when_declared_with_them_then_the_target_calls_them_and_errors_name_them);
+  RUN(given_extern_fn_when_compiled_serialized_and_linked_in_cpp_then_it_calls_and_guards);
 #endif
   RUN(given_a_dialect_with_a_command_when_a_function_uses_it_then_its_signature_has_io);
   RUN(given_names_queries_when_run_then_builtins_special_forms_and_free_symbols_list);

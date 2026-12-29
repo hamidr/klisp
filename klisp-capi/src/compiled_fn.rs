@@ -6,7 +6,7 @@ use klisp::CompiledFn;
 
 use crate::error::klisp_error;
 use crate::guard::{status_guard, value_guard};
-use crate::handle::{read, read_text};
+use crate::handle::{at, read, read_text};
 use crate::out::fill;
 use crate::signature::klisp_signature;
 use crate::status::klisp_status;
@@ -22,12 +22,14 @@ use crate::status::klisp_status;
 /// freed.
 #[allow(non_camel_case_types)]
 pub struct klisp_compiled_fn {
-    function: CompiledFn,
+    function: Arc<CompiledFn>,
 }
 
 impl klisp_compiled_fn {
     pub(crate) fn shared(function: CompiledFn) -> Arc<klisp_compiled_fn> {
-        Arc::new(klisp_compiled_fn { function })
+        Arc::new(klisp_compiled_fn {
+            function: Arc::new(function),
+        })
     }
 
     pub(crate) fn into_raw(handle: Arc<klisp_compiled_fn>) -> *mut klisp_compiled_fn {
@@ -36,6 +38,11 @@ impl klisp_compiled_fn {
 
     pub(crate) fn function(&self) -> &CompiledFn {
         &self.function
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn arc_function(&self) -> Arc<CompiledFn> {
+        Arc::clone(&self.function)
     }
 }
 
@@ -149,6 +156,102 @@ pub unsafe extern "C" fn klisp_compiled_fn_get_expanded(
             out_len,
             out_error,
             |handle| Ok(handle.function.expanded()),
+        )
+    }
+}
+
+/// Returns `true` when `function` has no unresolved external dependencies and
+/// is ready to be called (`CompiledFn::is_linked`). Returns `false` when
+/// `function` is null.
+///
+/// # Safety
+///
+/// `function` is null or a live compiled function handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_is_linked(function: *const klisp_compiled_fn) -> bool {
+    value_guard(false, || {
+        unsafe { function.as_ref() }.is_some_and(|handle| handle.function.is_linked())
+    })
+}
+
+/// Writes the number of unresolved external function dependencies of
+/// `function` to `*out` (`CompiledFn::externs().len()`).
+///
+/// # Safety
+///
+/// `function` is null or a live compiled function handle. `out` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_extern_count(
+    function: *const klisp_compiled_fn,
+    out: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(function, "function", out, 0, out_error, |handle| {
+            Ok(handle.function.externs().len())
+        })
+    }
+}
+
+/// Writes the name of extern dependency `index` to `*out_text` and its length
+/// in bytes to `*out_len`: UTF-8, borrowed from `function` until that handle
+/// is freed, not NUL-terminated.
+///
+/// # Safety
+///
+/// `function` is null or a live compiled function handle. `out_text`,
+/// `out_len` and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_extern_name(
+    function: *const klisp_compiled_fn,
+    index: usize,
+    out_text: *mut *const c_char,
+    out_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_text(
+            function,
+            "function",
+            out_text,
+            out_len,
+            out_error,
+            |handle| {
+                let externs = handle.function.externs();
+                at(externs.get(index), index, externs.len()).map(|(name, _)| name.as_str())
+            },
+        )
+    }
+}
+
+/// Writes a new handle to the signature of extern dependency `index` to
+/// `*out_signature`; the caller frees it with `klisp_signature_free`. It
+/// outlives `function`.
+///
+/// # Safety
+///
+/// `function` is null or a live compiled function handle. `out_signature`
+/// and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_extern_signature(
+    function: *const klisp_compiled_fn,
+    index: usize,
+    out_signature: *mut *mut klisp_signature,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(
+            function,
+            "function",
+            out_signature,
+            ptr::null_mut(),
+            out_error,
+            |handle| {
+                let externs = handle.function.externs();
+                let (_, sig) = at(externs.get(index), index, externs.len())?;
+                Ok(klisp_signature::into_raw(sig.clone()))
+            },
         )
     }
 }

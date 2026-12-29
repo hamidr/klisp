@@ -8,8 +8,8 @@ use crate::guard::value_guard;
 use crate::out::{fill, write_if_present};
 use crate::status::{
     KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_CALL_ERROR, KLISP_STATUS_DIAGNOSTIC,
-    KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
-    KLISP_STATUS_VALUE_TEXT_ERROR, klisp_status,
+    KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_LINK_ERROR,
+    KLISP_STATUS_OK, KLISP_STATUS_PANIC, KLISP_STATUS_VALUE_TEXT_ERROR, klisp_status,
 };
 use crate::string::{NulText, get_text};
 use crate::value::klisp_value;
@@ -46,6 +46,9 @@ pub const KLISP_ERROR_KIND_JOURNAL: klisp_error_kind = KLISP_STATUS_JOURNAL_ERRO
 
 /// A value's EDN text could not be read.
 pub const KLISP_ERROR_KIND_VALUE_TEXT: klisp_error_kind = KLISP_STATUS_VALUE_TEXT_ERROR;
+
+/// Linking compiled functions against their external dependencies failed.
+pub const KLISP_ERROR_KIND_LINK: klisp_error_kind = KLISP_STATUS_LINK_ERROR;
 
 /// The variant of a runtime call failure, mirroring klisp's `CallError`.
 #[allow(non_camel_case_types)]
@@ -133,7 +136,7 @@ impl klisp_error {
         self.kind
     }
 
-    #[cfg(any(test, feature = "include"))]
+    #[cfg(any(test, feature = "include", feature = "modules"))]
     pub(crate) fn message_text(&self) -> &str {
         self.message.as_str()
     }
@@ -187,6 +190,13 @@ impl From<ValueTextError> for klisp_error {
 impl From<JsonError> for klisp_error {
     fn from(error: JsonError) -> klisp_error {
         klisp_error::new(KLISP_ERROR_KIND_VALUE_TEXT, error.to_string())
+    }
+}
+
+#[cfg(feature = "modules")]
+impl From<klisp::LinkError> for klisp_error {
+    fn from(error: klisp::LinkError) -> klisp_error {
+        klisp_error::new(KLISP_ERROR_KIND_LINK, error.to_string())
     }
 }
 

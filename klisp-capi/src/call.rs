@@ -108,10 +108,9 @@ unsafe fn with_arg_slice<R>(
         return Ok(match handles {
             [a] => run(slice::from_ref(unsafe { (&**a).value() })),
             [a, b] => {
-                let buf = [
-                    unsafe { (&**a).value().clone() },
-                    unsafe { (&**b).value().clone() },
-                ];
+                let buf = [unsafe { (&**a).value().clone() }, unsafe {
+                    (&**b).value().clone()
+                }];
                 run(&buf)
             }
             [a, b, c] => {
