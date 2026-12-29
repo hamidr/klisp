@@ -138,6 +138,7 @@ pub(crate) enum Op {
     MoveLocal(u16),
     StoreLocal(u16),
     LoadGlobal(u32),
+    LoadExtern(u32),
     LoadBuiltin(Builtin),
     LoadCommand(u32),
     LoadPipeSource(u32),

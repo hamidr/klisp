@@ -1608,6 +1608,7 @@ fn compile_collected(
                     dyn_schemas: Arc::clone(&shared_dyn_schemas),
                     opaque_codecs: Arc::clone(&shared_opaque_codecs),
                     opaque_codec_handlers: Arc::clone(&shared_opaque_codec_handlers),
+                    externs: Arc::new(Vec::new()),
                     chunks: Arc::clone(&shared_chunks),
                     chunks_digest: std::sync::atomic::AtomicI64::new(-1),
                     entry_chunk: u32::try_from(idx).unwrap_or(0),
@@ -1620,6 +1621,7 @@ fn compile_collected(
                         expanded,
                         artifact_expanded: module_expanded.clone(),
                         meta,
+                        linked_from_externs: false,
                     },
                 );
             }

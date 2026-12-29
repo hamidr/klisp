@@ -105,7 +105,7 @@ Reaching this objective satisfies the Demand because a host can update a helper 
 
 ## Tasks
 
-- [ ] T1 Add `Op::LoadExtern(u32)`, `Program.externs`, `CompiledFn::externs()`/`is_linked()`, unlinked `CallError` guard on `call`/`call_batch`/`call_batch_all`/`step`, and `try_to_artifact_text` refusing linked outputs
+- [x] T1 Add `Op::LoadExtern(u32)`, `Program.externs`, `CompiledFn::externs()`/`is_linked()`, unlinked `CallError` guard on `call`/`call_batch`/`call_batch_all`/`step`, and `try_to_artifact_text` refusing linked outputs
 - [ ] T2 Extend `typer.rs` with full extern `Signature` typing (`params`, `ret_optional`, `OpenRecord`, `Pipe`, `Effects` including `io_caps`/`fails`) and add `declare_with_externs` under `modules` (after: T1)
 - [ ] T3 Bump `ARTIFACT_VERSION` to `5`, serialize/deserialize `:externs` on artifacts and `ArtifactFallbackInfo`, and update `recompile_artifact_with` to supply `:externs` when recompiling `:expanded` (after: T2)
 - [ ] T4 Implement `Linker`, `LinkedBundle`, and `CompiledFn::link` (transitive resolution, cycle/missing/signature/conflict checks, shared `Arc<ChunkSet>` + capability table merging, `Op::LoadExtern` rewrite, 4-index rebasing, `Chunk.source`, `may_create_lazy`, `chunks_digest`) (after: T3)

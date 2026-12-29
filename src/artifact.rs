@@ -797,6 +797,11 @@ fn write_op(out: &mut String, op: &Op, pools: &crate::bytecode::ChunkPools) {
             out.push_str(&g.to_string());
             out.push(']');
         }
+        Op::LoadExtern(idx) => {
+            out.push_str("[\"load_extern\" ");
+            out.push_str(&idx.to_string());
+            out.push(']');
+        }
         Op::LoadBuiltin(b) => {
             out.push_str("[\"load_builtin\" ");
             write_str(out, b.name());
@@ -2827,6 +2832,7 @@ pub(crate) fn fn_from_text_with_dialect(
         expanded,
         artifact_expanded: None,
         meta,
+        linked_from_externs: false,
     })
 }
 
@@ -4314,6 +4320,7 @@ fn decode_op(node: &Node, pools: &mut crate::bytecode::ChunkPools) -> Result<Op,
         ("move_local", [_, s]) => Ok(Op::MoveLocal(decode_u16(s)?)),
         ("store_local", [_, s]) => Ok(Op::StoreLocal(decode_u16(s)?)),
         ("load_global", [_, g]) => Ok(Op::LoadGlobal(decode_u32(g)?)),
+        ("load_extern", [_, idx]) => Ok(Op::LoadExtern(decode_u32(idx)?)),
         (
             "load_builtin",
             [_, Node {
@@ -5061,6 +5068,7 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
             | Op::LoadLocal(_)
             | Op::MoveLocal(_)
             | Op::LoadGlobal(_)
+            | Op::LoadExtern(_)
             | Op::LoadBuiltin(_)
             | Op::MakeClosure(_)
             | Op::MakeLazy(_) => {
@@ -6594,6 +6602,7 @@ mod record_artifact_tests {
             expanded: "(fn [] 0)".to_string(),
             artifact_expanded: None,
             meta: BTreeMap::new(),
+            linked_from_externs: false,
         };
 
         let text = fn_to_text(&compiled);
@@ -6723,6 +6732,7 @@ mod record_artifact_tests {
             expanded: "(fn [] \"ok\")".to_string(),
             artifact_expanded: None,
             meta: BTreeMap::new(),
+            linked_from_externs: false,
         };
 
         let text = fn_to_text(&compiled);
@@ -6921,6 +6931,7 @@ mod record_artifact_tests {
             expanded: "(fn [x] x)".to_string(),
             artifact_expanded: None,
             meta: BTreeMap::new(),
+            linked_from_externs: false,
         };
 
         let text = fn_to_text(&func);

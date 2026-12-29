@@ -133,6 +133,7 @@ pub(crate) struct Program {
     pub(crate) dyn_schemas: Arc<Vec<crate::decode::DynSchema>>,
     pub(crate) opaque_codecs: Arc<Vec<String>>,
     pub(crate) opaque_codec_handlers: Arc<Vec<Arc<dyn crate::decode::HostDynCodec>>>,
+    pub(crate) externs: Arc<Vec<(String, crate::Signature)>>,
     pub(crate) chunks: Arc<ChunkSet>,
     pub(crate) chunks_digest: std::sync::atomic::AtomicI64,
     pub(crate) entry_chunk: u32,
@@ -154,6 +155,7 @@ impl std::fmt::Debug for Program {
                 "opaque_codec_handlers_len",
                 &self.opaque_codec_handlers.len(),
             )
+            .field("externs_len", &self.externs.len())
             .field("chunks", &self.chunks)
             .field("chunks_digest", &self.chunks_digest)
             .field("entry_chunk", &self.entry_chunk)
@@ -217,6 +219,7 @@ impl Program {
             dyn_schemas: Arc::new(Vec::new()),
             opaque_codecs: Arc::new(Vec::new()),
             opaque_codec_handlers: Arc::new(Vec::new()),
+            externs: Arc::new(Vec::new()),
             chunks: Arc::new(ChunkSet::new(chunks)),
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk: 0,
@@ -241,6 +244,7 @@ impl Program {
             dyn_schemas: Arc::new(Vec::new()),
             opaque_codecs: Arc::new(Vec::new()),
             opaque_codec_handlers: Arc::new(Vec::new()),
+            externs: Arc::new(Vec::new()),
             chunks,
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk,
@@ -3503,6 +3507,13 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 chunk_id: gid,
                                 captures: empty_captures(),
                             })));
+                        }
+                        Op::LoadExtern(idx) => {
+                            let reason = match self.program.externs.get(idx as usize) {
+                                Some((name, _)) => format!("unlinked extern `{name}`"),
+                                None => format!("unlinked extern #{idx}"),
+                            };
+                            return Err(Stop::Body(reason, pos, chunk.source.clone()));
                         }
                         Op::LoadBuiltin(b) => {
                             stack.push(Value::Func(Func(Callable::Builtin(b))));

@@ -52,6 +52,8 @@ mod dyn_val_tests;
 #[cfg(test)]
 mod effects_tests;
 #[cfg(test)]
+mod extern_tests;
+#[cfg(test)]
 mod free_symbols_tests;
 #[cfg(test)]
 mod host_pure_tests;
@@ -1144,6 +1146,7 @@ pub(crate) fn declare_expanded_with(
         expanded: c.expanded,
         artifact_expanded: None,
         meta: c.meta,
+        linked_from_externs: false,
     })
 }
 
@@ -1155,6 +1158,7 @@ pub struct CompiledFn {
     expanded: String,
     artifact_expanded: Option<Arc<str>>,
     meta: std::collections::BTreeMap<String, Value>,
+    linked_from_externs: bool,
 }
 
 /// Runtime error returned when evaluating a [`CompiledFn`].
@@ -1384,6 +1388,7 @@ pub fn declare_with(dialect: &Dialect, name: &str, source: &str) -> Result<Compi
         expanded: c.expanded,
         artifact_expanded: None,
         meta: c.meta,
+        linked_from_externs: false,
     })
 }
 
@@ -1396,6 +1401,21 @@ impl CompiledFn {
     /// Returns the inferred boundary type signature of the function.
     pub fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    /// Returns the external function dependencies required before this function
+    /// can be called.
+    ///
+    /// Empty for standalone functions and for functions that have already been
+    /// linked.
+    pub fn externs(&self) -> &[(String, Signature)] {
+        &self.program.externs
+    }
+
+    /// Returns `true` when this function has no unresolved external
+    /// dependencies and is ready to be called.
+    pub fn is_linked(&self) -> bool {
+        self.program.externs.is_empty()
     }
 
     /// Returns compile-time metadata attached to this function via
@@ -1428,6 +1448,20 @@ impl CompiledFn {
     /// bytecode chunks) to versioned EDN text.
     pub fn to_artifact_text(&self) -> String {
         artifact::fn_to_text(self)
+    }
+
+    /// Serializes this compiled function to versioned EDN text, returning an
+    /// error if the function was produced by linking externs.
+    ///
+    /// Linked outputs cannot be serialized as standalone artifacts because
+    /// their `:expanded` source does not include merged helpers' sources.
+    pub fn try_to_artifact_text(&self) -> Result<String, ArtifactError> {
+        if self.linked_from_externs {
+            return Err(ArtifactError::InvalidFormat(
+                "cannot serialize a linked function to an artifact".to_string(),
+            ));
+        }
+        Ok(artifact::fn_to_text(self))
     }
 
     /// Restores a [`CompiledFn`] from versioned EDN text produced by
@@ -1475,6 +1509,17 @@ impl CompiledFn {
         artifact::fn_from_text_with_dialect(Some(dialect), text, limits)
     }
 
+    fn check_linked(&self) -> Result<(), CallError> {
+        if let Some((name, _)) = self.program.externs.first() {
+            return Err(CallError::Body {
+                reason: format!("cannot call unlinked function: unresolved extern `{name}`"),
+                pos: Pos::default(),
+                source: None,
+            });
+        }
+        Ok(())
+    }
+
     fn check_args(&self, args: &[Value]) -> Result<(), CallError> {
         if args.len() != self.signature.params.len() {
             return Err(CallError::Arity {
@@ -1497,6 +1542,12 @@ impl CompiledFn {
     /// Evaluates a function by replaying `journal` and stopping at the next
     /// unrecorded IO command or the final return value.
     pub fn step(&self, args: &[Value], journal: &Journal, limits: &ChainLimits<'_>) -> StepOutcome {
+        if let Err(e) = self.check_linked() {
+            return StepOutcome {
+                result: Err(e),
+                fuel_used: 0,
+            };
+        }
         if let Err(e) = self.check_args(args) {
             return StepOutcome {
                 result: Err(e),
@@ -1522,6 +1573,12 @@ impl CompiledFn {
         cache: &mut IoCache,
         limits: &ChainLimits<'_>,
     ) -> StepOutcome {
+        if let Err(e) = self.check_linked() {
+            return StepOutcome {
+                result: Err(e),
+                fuel_used: 0,
+            };
+        }
         if let Err(e) = self.check_args(args) {
             return StepOutcome {
                 result: Err(e),
@@ -1553,6 +1610,12 @@ impl CompiledFn {
     /// Functions with the `io` effect are rejected immediately with
     /// `CallError::Body("IO function must be run with step")` and `fuel_used: 0`.
     pub fn call(&self, args: &[Value], limits: &Limits<'_>) -> CallOutcome {
+        if let Err(e) = self.check_linked() {
+            return CallOutcome {
+                result: Err(e),
+                fuel_used: 0,
+            };
+        }
         if let Err(e) = self.check_args(args) {
             return CallOutcome {
                 result: Err(e),
@@ -1579,6 +1642,12 @@ impl CompiledFn {
         rows: &[R],
         limits: &Limits<'_>,
     ) -> BatchCallOutcome {
+        if let Err(error) = self.check_linked() {
+            return BatchCallOutcome {
+                result: Err(BatchRowError { row: 0, error }),
+                total_fuel_used: 0,
+            };
+        }
         if self.signature.effects.io {
             return BatchCallOutcome {
                 result: Err(BatchRowError {
@@ -1608,6 +1677,14 @@ impl CompiledFn {
         rows: &[R],
         limits: &Limits<'_>,
     ) -> Vec<CallOutcome> {
+        if let Err(error) = self.check_linked() {
+            return (0..rows.len())
+                .map(|_| CallOutcome {
+                    result: Err(error.clone()),
+                    fuel_used: 0,
+                })
+                .collect();
+        }
         if self.signature.effects.io {
             return (0..rows.len())
                 .map(|_| CallOutcome {
@@ -1689,6 +1766,12 @@ impl<'f, 'l> BatchRunner<'f, 'l> {
 
     #[inline]
     pub fn eval_row(&mut self, args: &[Value]) -> CallOutcome {
+        if let Err(error) = self.func.check_linked() {
+            return CallOutcome {
+                result: Err(error),
+                fuel_used: 0,
+            };
+        }
         if self.func.signature.effects.io {
             return CallOutcome {
                 result: Err(CompiledFn::io_function_error()),
