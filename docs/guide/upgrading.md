@@ -3,6 +3,37 @@
 This guide lists breaking changes across `klisp`, `klisp-capi`, and
 `klisp-lazyflow` releases and how to migrate host code.
 
+## Upgrading to `0.17.0`
+
+### `klisp`
+
+- **Separate compilation and link-time chunk merging (ADR-057)**:
+  - New `declare_with_externs` (`modules` feature) compiles a function against
+    external `Signature`s via a lazy resolver callback (`Op::LoadExtern(u32)`).
+  - New `Linker`, `LinkedBundle`, `LinkError`, and `CompiledFn::link` merge and
+    rebase transitive extern dependencies into a shared deduplicated
+    `Arc<ChunkSet>` at load time.
+  - New `CompiledFn::externs()`, `CompiledFn::is_linked()`, and fallible
+    `CompiledFn::try_to_artifact_text()` (which refuses serializing linked
+    outputs whose `:expanded` source omits merged helpers).
+  - Calling an unlinked `CompiledFn` fails immediately with `CallError::Body`
+    naming the unresolved extern (`fuel_used == 0`).
+- **Artifact format bumped to version 5 (`ARTIFACT_VERSION = 5`)**:
+  - Artifacts now serialize `:externs` and `ArtifactFallbackInfo` gains
+    `pub externs: Vec<(String, Signature)>`.
+  - Stored v4 artifacts fail `from_artifact_text*` with
+    `ArtifactError::UnsupportedVersion(4)` and upgrade automatically through
+    `recompile_artifact` / `recompile_artifact_with` using `:expanded`.
+
+### `klisp-capi`
+
+- **`KLISP_ABI_VERSION` bumped from `16` to `17`**:
+  - Added `KLISP_STATUS_LINK_ERROR` / `KLISP_ERROR_KIND_LINK`,
+    `klisp_compiled_fn_is_linked`, `klisp_compiled_fn_extern_*`,
+    `klisp_compiled_fn_try_to_artifact_text`, `klisp_declare_with_externs`,
+    `klisp_compiled_fn_link`, and `klisp_linker_*` / `klisp_linked_bundle_*`,
+    plus matching `-fno-exceptions`-safe wrappers in `klisp.hpp`.
+
 ## Upgrading to `0.16.0`
 
 ### `klisp`
