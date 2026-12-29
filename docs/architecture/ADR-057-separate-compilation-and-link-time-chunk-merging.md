@@ -1,7 +1,7 @@
 ---
 id: ADR-057
 title: Separate compilation against extern signatures and link-time chunk merging
-status: accepted
+status: implementing
 date: 2026-12-29
 status_date: 2026-12-29
 summary: Compile functions against extern Signatures with Op::LoadExtern and merge chunks at link time in artifact v5
@@ -102,3 +102,17 @@ Reaching this objective satisfies the Demand because a host can update a helper 
 4. **Artifact v5 round-trip and fallback recompile:** `cargo test --features modules` verifies `to_artifact_text` -> `from_artifact_text_with_dialect` -> `link` -> `call`, and verifies `recompile_artifact_with` upgrades an unlinked artifact using `:externs` from `ArtifactFallbackInfo` without helper sources.
 5. **C ABI and C++ parity:** `cargo test -p klisp-capi` verifies `KLISP_ABI_VERSION == 17` and round-trips `declare_with_externs` -> artifact v5 -> `link` -> `call` through both the C ABI and `klisp.hpp`.
 6. **No VM regression:** `cargo test --workspace` passes all existing `klisp`, `klisp-spec`, `klisp-lazyflow`, and `klisp-capi` tests, and `scripts/callgraph-gate.sh` stays clean.
+
+## Tasks
+
+- [ ] T1 Add `Op::LoadExtern(u32)`, `Program.externs`, `CompiledFn::externs()`/`is_linked()`, unlinked `CallError` guard on `call`/`call_batch`/`call_batch_all`/`step`, and `try_to_artifact_text` refusing linked outputs
+- [ ] T2 Extend `typer.rs` with full extern `Signature` typing (`params`, `ret_optional`, `OpenRecord`, `Pipe`, `Effects` including `io_caps`/`fails`) and add `declare_with_externs` under `modules` (after: T1)
+- [ ] T3 Bump `ARTIFACT_VERSION` to `5`, serialize/deserialize `:externs` on artifacts and `ArtifactFallbackInfo`, and update `recompile_artifact_with` to supply `:externs` when recompiling `:expanded` (after: T2)
+- [ ] T4 Implement `Linker`, `LinkedBundle`, and `CompiledFn::link` (transitive resolution, cycle/missing/signature/conflict checks, shared `Arc<ChunkSet>` + capability table merging, `Op::LoadExtern` rewrite, 4-index rebasing, `Chunk.source`, `may_create_lazy`, `chunks_digest`) (after: T3)
+- [ ] T5 Add `klisp-capi` C ABI (`KLISP_ABI_VERSION = 17`), `klisp.h`, and `klisp.hpp` bindings and tests for `declare_with_externs`, `Linker`/`LinkedBundle`, `link`, `is_linked`/`externs`, and `try_to_artifact_text`, plus update `docs/guide/modules.md` and `docs/guide/rust-api.md` (after: T4)
+- [ ] G1 Separate compilation and artifact size: `cargo test --features modules` extern compilation tests pass; caller artifact omits helper bytecode and records `:externs` (after: T3)
+- [ ] G2 Link-time merging and `LinkedBundle` sharing: `cargo test --features modules` multi-entry `LinkedBundle`, `CompiledFn::link`, transitive/diamond, first-class extern, closure, effectful (`io`/`io_caps`/`fail`/`pipe`), `host_pure_fns`/`dyn_schemas` rebasing, `may_create_lazy`, and `Chunk.source` tests pass (after: T4)
+- [ ] G3 Link-time safety guards: `cargo test --features modules` unlinked call rejection and `LinkError` missing/cycle/signature/conflict tests pass (after: T4)
+- [ ] G4 Artifact v5 round-trip and fallback recompile: `cargo test --features modules` v5 `to_artifact_text` -> `from_artifact_text_with_dialect` -> `link` -> `call` and `recompile_artifact_with` `:externs` upgrade tests pass (after: T4)
+- [ ] G5 C ABI and C++ parity: `cargo test -p klisp-capi` passes with `KLISP_ABI_VERSION == 17` and C/C++ round-trip tests (after: T5)
+- [ ] G6 No VM regression: `cargo test --workspace` and `scripts/callgraph-gate.sh` pass cleanly (after: T5)
