@@ -1,4 +1,3 @@
 # Names no spec writes yet: one per line, the name, then the reason.
 # The klisp-spec coverage check fails on any name that is neither
 # written in a spec nor listed here, and on stale entries.
-with  ADR-058: VM execution lands in T4; spec coverage added with runtime support

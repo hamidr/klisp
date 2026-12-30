@@ -5520,3 +5520,312 @@ fn given_a_dialect_with_commands_when_declaring_a_module_then_every_function_sha
         );
     }
 }
+
+fn with_io_dialect() -> Dialect {
+    Dialect::new()
+        .effect("db/read", |e| {
+            e.op(CommandSig::new(
+                "db/fetch",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Text),
+            ))
+            .op(CommandSig::new(
+                "db/count",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+        })
+        .effect("audit", |e| {
+            e.op(CommandSig::new(
+                "audit/log",
+                vec![CommandType::Scalar(BoundaryType::Text)],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+        })
+}
+
+#[test]
+fn given_fully_handled_with_when_called_via_pure_call_and_batch_then_returns_without_step() {
+    let d = with_io_dialect();
+    let f = declare_with(
+        &d,
+        "f",
+        "(fn [id] (with [db/fetch (fn [k] (if (= k 1) \"alice\" \"other\"))] (db/fetch id)))",
+    )
+    .expect("compiles");
+    let limits = crate::Limits::unbounded(DEFAULT_FUEL);
+
+    let out = f.call(&[Value::Int(1)], &limits);
+    assert_eq!(out.result, Ok(Value::text("alice")));
+
+    let batch = f
+        .call_batch(&[vec![Value::Int(1)], vec![Value::Int(2)]], &limits)
+        .result
+        .expect("batch ok");
+    assert_eq!(batch, vec![Value::text("alice"), Value::text("other")]);
+}
+
+#[test]
+fn given_partial_with_when_stepping_then_handled_ops_run_locally_and_unhandled_yield_to_host() {
+    let d = with_io_dialect();
+    let f = declare_with(
+        &d,
+        "f",
+        "(fn [id] (with [db/fetch (fn [k] (if (= k 1) \"alice\" \"bob\"))] (let [name (db/fetch id)] (audit/log name))))",
+    )
+    .expect("compiles");
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+
+    let s0 = f.step(&[Value::Int(1)], &journal, &limits);
+    match s0.result {
+        Ok(StepResult::Command { index, command }) => {
+            assert_eq!(index, 0);
+            assert_eq!(command.name.as_str(), "audit/log");
+            assert_eq!(command.args, vec![Value::text("alice")]);
+        }
+        other => panic!("expected audit/log yield, got {other:?}"),
+    }
+
+    journal.push("audit/log", vec![Value::text("alice")], Value::Int(42));
+    let s1 = f.step(&[Value::Int(1)], &journal, &limits);
+    assert_eq!(s1.result, Ok(StepResult::Done(Value::Int(42))));
+}
+
+#[test]
+fn given_nested_with_when_inner_shadows_outer_then_inner_wins_and_outer_restores() {
+    let d = with_io_dialect();
+    let f = declare_with(
+        &d,
+        "f",
+        r#"(fn [x]
+             (with [db/count (fn [n] (+ n 100))]
+               (let [before (db/count x)
+                     inner (with [db/count (fn [n] (+ n 1))]
+                             (db/count x))
+                     after (db/count x)]
+                 [before inner after])))"#,
+    )
+    .expect("compiles");
+    let limits = crate::Limits::unbounded(DEFAULT_FUEL);
+    let out = f.call(&[Value::Int(5)], &limits);
+    assert_eq!(
+        out.result,
+        Ok(Value::list(vec![
+            Value::Int(105),
+            Value::Int(6),
+            Value::Int(105),
+        ]))
+    );
+}
+
+#[test]
+fn given_handler_calling_same_or_other_op_when_executed_then_delegates_strictly_outward() {
+    let d = with_io_dialect();
+    let same_op = declare_with(
+        &d,
+        "same_op",
+        r#"(fn [x]
+             (with [db/count (fn [n] (+ n 100))]
+               (with [db/count (fn [n] (+ 1 (db/count n)))]
+                 (db/count x))))"#,
+    )
+    .expect("compiles");
+    let limits = crate::Limits::unbounded(DEFAULT_FUEL);
+    let chain_limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    assert_eq!(
+        same_op.call(&[Value::Int(5)], &limits).result,
+        Ok(Value::Int(106))
+    );
+
+    let delegates_to_host = declare_with(
+        &d,
+        "delegates_to_host",
+        r#"(fn [x]
+             (with [db/count (fn [n] (+ 1 (db/count (* n 2))))]
+               (db/count x)))"#,
+    )
+    .expect("compiles");
+    let mut journal = Journal::new();
+    let s0 = delegates_to_host.step(&[Value::Int(5)], &journal, &chain_limits);
+    match s0.result {
+        Ok(StepResult::Command { command, .. }) => {
+            assert_eq!(command.name.as_str(), "db/count");
+            assert_eq!(command.args, vec![Value::Int(10)]);
+        }
+        other => panic!("expected host db/count yield, got {other:?}"),
+    }
+    journal.push("db/count", vec![Value::Int(10)], Value::Int(50));
+    let s1 = delegates_to_host.step(&[Value::Int(5)], &journal, &chain_limits);
+    assert_eq!(s1.result, Ok(StepResult::Done(Value::Int(51))));
+
+    let outer_handler_not_captured_by_inner = declare_with(
+        &d,
+        "no_capture",
+        r#"(fn [x]
+             (with [db/count (fn [n] (audit/log (if (= n 1) "one" "many")))]
+               (with [audit/log (fn [_] 999)]
+                 (db/count x))))"#,
+    )
+    .expect("compiles");
+    let s0 =
+        outer_handler_not_captured_by_inner.step(&[Value::Int(1)], &Journal::new(), &chain_limits);
+    match s0.result {
+        Ok(StepResult::Command { command, .. }) => {
+            assert_eq!(command.name.as_str(), "audit/log");
+            assert_eq!(command.args, vec![Value::text("one")]);
+        }
+        other => panic!("expected outer handler audit/log to reach host, got {other:?}"),
+    }
+}
+
+#[test]
+fn given_first_class_command_in_hof_inside_with_when_executed_then_intercepts_each_call() {
+    let d = with_io_dialect();
+    let f = declare_with(
+        &d,
+        "f",
+        r#"(fn [xs]
+             (with [db/count (fn [n] (* n 10))]
+               (map db/count xs)))"#,
+    )
+    .expect("compiles");
+    let limits = crate::Limits::unbounded(DEFAULT_FUEL);
+    let chain_limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let input = Value::list(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+    let expected = Value::list(vec![Value::Int(10), Value::Int(20), Value::Int(30)]);
+    assert_eq!(
+        f.call(&[input.clone()], &limits).result,
+        Ok(expected.clone())
+    );
+    assert_eq!(
+        f.step(&[input], &Journal::new(), &chain_limits).result,
+        Ok(StepResult::Done(expected))
+    );
+}
+
+#[test]
+fn given_fail_and_finally_inside_with_when_unwinding_then_finally_sees_with_and_recover_pops_it() {
+    let d = with_io_dialect();
+    let f = declare_with(
+        &d,
+        "f",
+        r#"(fn []
+             (let [first (recover
+                           (with [db/count (fn [_] 10)]
+                             (finally
+                               (fail "boom")
+                               (let [_ (db/count 1)] unit)))
+                           _ 77)
+                   after (db/count 2)]
+               [first after]))"#,
+    )
+    .expect("compiles");
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let s0 = f.step(&[], &journal, &limits);
+    match s0.result {
+        Ok(StepResult::Command { command, .. }) => {
+            assert_eq!(command.name.as_str(), "db/count");
+            assert_eq!(command.args, vec![Value::Int(2)]);
+        }
+        other => panic!("expected host db/count(2) after with popped, got {other:?}"),
+    }
+    journal.push("db/count", vec![Value::Int(2)], Value::Int(200));
+    let s1 = f.step(&[], &journal, &limits);
+    assert_eq!(
+        s1.result,
+        Ok(StepResult::Done(Value::list(vec![
+            Value::Int(77),
+            Value::Int(200),
+        ])))
+    );
+}
+
+#[test]
+fn given_runtime_error_inside_with_or_handler_when_executed_then_unwinds_cleanly() {
+    let d = with_io_dialect();
+    let in_body = declare_with(
+        &d,
+        "in_body",
+        "(fn [x] (with [db/count (fn [n] n)] (/ (db/count x) 0)))",
+    )
+    .expect("compiles");
+    let limits = crate::Limits::unbounded(DEFAULT_FUEL);
+    assert!(matches!(
+        in_body.call(&[Value::Int(5)], &limits).result,
+        Err(CallError::Body { ref reason, .. }) if reason.contains("zero")
+    ));
+
+    let in_handler = declare_with(
+        &d,
+        "in_handler",
+        "(fn [x] (with [db/count (fn [n] (/ n 0))] (db/count x)))",
+    )
+    .expect("compiles");
+    assert!(matches!(
+        in_handler.call(&[Value::Int(5)], &limits).result,
+        Err(CallError::Body { ref reason, .. }) if reason.contains("zero")
+    ));
+}
+
+#[test]
+fn given_tail_call_and_builtin_and_lazy_and_try_nil_with_handlers_when_executed_then_behave_cleanly(
+) {
+    let d = with_io_dialect().effect("flags", |e| {
+        e.op(CommandSig::new(
+            "flags/check",
+            vec![CommandType::Scalar(BoundaryType::Bool)],
+            CommandType::Scalar(BoundaryType::Bool),
+        ))
+    });
+    let limits = crate::Limits::unbounded(DEFAULT_FUEL);
+
+    let tail_and_builtin = declare_with(
+        &d,
+        "tail_and_builtin",
+        r#"(fn [b]
+             (let [helper (fn [x] (flags/check x))]
+               (with [flags/check not]
+                 (helper b))))"#,
+    )
+    .expect("compiles");
+    assert_eq!(
+        tail_and_builtin.call(&[Value::Bool(true)], &limits).result,
+        Ok(Value::Bool(false))
+    );
+
+    let in_lazy = declare_with(
+        &d,
+        "in_lazy",
+        r#"(fn [x]
+             (let [t '(with [db/count (fn [n] (+ n 1))] (db/count x))]
+               (+ t 0)))"#,
+    )
+    .expect("compiles");
+    assert_eq!(
+        in_lazy.call(&[Value::Int(5)], &limits).result,
+        Ok(Value::Int(6))
+    );
+
+    let try_nil_unwind = declare_with(
+        &d,
+        "try_nil_unwind",
+        r#"(fn []
+             (let [inner (fn []
+                           (with [db/count (fn [_] 10)]
+                             (let [_ (? nil)] (some (db/count 1)))))
+                   _ (inner)]
+               (db/count 2)))"#,
+    )
+    .expect("compiles");
+    let chain_limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let s0 = try_nil_unwind.step(&[], &Journal::new(), &chain_limits);
+    match s0.result {
+        Ok(StepResult::Command { command, .. }) => {
+            assert_eq!(command.name.as_str(), "db/count");
+            assert_eq!(command.args, vec![Value::Int(2)]);
+        }
+        other => panic!("expected host db/count(2) after try-nil unwind, got {other:?}"),
+    }
+}

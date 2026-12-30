@@ -322,6 +322,9 @@ pub(crate) enum HandlerFrame {
         pending: FinallyPending,
         stack_len: usize,
     },
+    With {
+        handlers: Vec<(Arc<str>, Value)>,
+    },
 }
 
 #[derive(Debug)]
@@ -484,6 +487,10 @@ pub(crate) enum CallFrame {
         args_start: usize,
         pos: Pos,
     },
+    WithScope {
+        resume_frame: usize,
+        resume_handler_len: usize,
+    },
 }
 
 impl CallFrame {
@@ -498,7 +505,8 @@ impl CallFrame {
             | CallFrame::ForceThunk { .. }
             | CallFrame::EqLoop { .. }
             | CallFrame::DeepForce { .. }
-            | CallFrame::PendingInlineCall { .. } => 0,
+            | CallFrame::PendingInlineCall { .. }
+            | CallFrame::WithScope { .. } => 0,
         }
     }
 }
@@ -1597,7 +1605,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                             self.depth = base_depth + frames.len();
                             return Ok(());
                         }
-                        HandlerFrame::FinallyRunning { .. } => {}
+                        HandlerFrame::FinallyRunning { .. } | HandlerFrame::With { .. } => {}
                     }
                 }
             }
@@ -1622,7 +1630,9 @@ impl<'p, 'l> Machine<'p, 'l> {
         {
             while let Some(handler) = handlers.pop() {
                 match handler {
-                    HandlerFrame::Recover { .. } | HandlerFrame::FinallyRunning { .. } => {}
+                    HandlerFrame::Recover { .. }
+                    | HandlerFrame::FinallyRunning { .. }
+                    | HandlerFrame::With { .. } => {}
                     HandlerFrame::Finally {
                         cleanup_pc,
                         stack_len,
@@ -2098,29 +2108,16 @@ impl<'p, 'l> Machine<'p, 'l> {
                 self.depth = base_depth + frames.len();
                 Ok(None)
             }
-            Value::Func(Func(Callable::Command(ref name))) if can_await => {
-                let name = Arc::clone(name);
-                if self.first_boundary_lazy(&args).is_some() {
-                    let args_start = stack.len();
-                    stack.extend(args);
-                    frames.push(CallFrame::PendingInlineCall {
-                        callee: Value::Func(Func(Callable::Command(name))),
-                        args_start,
-                        pos,
-                    });
-                    self.depth = base_depth + frames.len();
-                    return Ok(None);
-                }
-                self.alloc_values(N + 1)?;
-                Ok(Some(VmStep::Suspend {
-                    pending: PendingIo::Command {
-                        name,
-                        args: args.into_iter().collect(),
-                    },
-                    frames: std::mem::take(frames),
-                    stack: std::mem::take(stack),
-                }))
-            }
+            Value::Func(Func(Callable::Command(ref name))) => self.dispatch_command(
+                Arc::clone(name),
+                args.into_iter().collect(),
+                pos,
+                frames,
+                stack,
+                base_depth,
+                false,
+                can_await,
+            ),
             other => {
                 if let Some(res) = self.push_call(
                     other,
@@ -2136,6 +2133,85 @@ impl<'p, 'l> Machine<'p, 'l> {
                 }
                 Ok(None)
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_command(
+        &mut self,
+        mut name: Arc<str>,
+        args: Vec<Value>,
+        pos: Pos,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+        mut is_tail: bool,
+        can_await: bool,
+    ) -> Result<Option<VmStep>, Stop> {
+        loop {
+            if let Some((handler, resume_frame, resume_handler_len)) =
+                lookup_with_handler(frames, &name)
+            {
+                if base_depth + frames.len() >= self.limits.max_depth {
+                    return body_error("recursion too deep", pos);
+                }
+                if is_tail {
+                    self.recycle_top_frame(frames);
+                    is_tail = false;
+                }
+                frames.push(CallFrame::WithScope {
+                    resume_frame,
+                    resume_handler_len,
+                });
+                self.depth = base_depth + frames.len();
+                match handler {
+                    Value::Func(Func(Callable::Command(ref next_name))) => {
+                        name = Arc::clone(next_name);
+                        continue;
+                    }
+                    Value::Func(Func(Callable::Builtin(b))) if can_await => {
+                        return self
+                            .invoke_builtin_in_vm(b, args, pos, frames, stack, base_depth, false);
+                    }
+                    other => {
+                        if let Some(res) = self.push_call(
+                            other, args, pos, frames, stack, base_depth, false, can_await,
+                        )? {
+                            return Ok(Some(VmStep::Done(res)));
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+            if !can_await {
+                return body_error("IO command requires step driver", pos);
+            }
+            if let Some(i) = self.first_boundary_lazy(&args) {
+                if is_tail {
+                    self.drop_top_frame(frames);
+                }
+                let args_start = stack.len();
+                stack.extend(args);
+                frames.push(CallFrame::PendingInlineCall {
+                    callee: Value::Func(Func(Callable::Command(name))),
+                    args_start,
+                    pos,
+                });
+                let i = args_start + i;
+                let val = stack[i].clone();
+                self.start_deep_force(val, ForceTarget::ReplaceSlot(i), pos, frames, base_depth);
+                return Ok(None);
+            }
+            self.alloc_values(args.len() + 1)?;
+            if is_tail {
+                self.drop_top_frame(frames);
+                self.depth = base_depth + frames.len();
+            }
+            return Ok(Some(VmStep::Suspend {
+                pending: PendingIo::Command { name, args },
+                frames: std::mem::take(frames),
+                stack: std::mem::take(stack),
+            }));
         }
     }
 
@@ -3232,6 +3308,15 @@ impl<'p, 'l> Machine<'p, 'l> {
             CallFrame::PendingInlineCall { .. } => {
                 self.step_pending_inline_call(frames, stack, base_depth, can_await)
             }
+            CallFrame::WithScope { .. } => {
+                frames.pop();
+                self.depth = base_depth + frames.len();
+                if frames.is_empty() {
+                    let res = stack.pop().expect("with handler result on stack");
+                    return Ok(Some(VmStep::Done(res)));
+                }
+                Ok(None)
+            }
             CallFrame::MapLoop {
                 func,
                 items,
@@ -3916,6 +4001,21 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 _ => {}
                             }
                         }
+                        Op::PushWith(idx) => {
+                            let op_names = &pools.field_lists[idx as usize];
+                            let count = op_names.len();
+                            let split = stack.len() - count;
+                            let mut entries = Vec::with_capacity(count);
+                            for (op_name, handler_val) in op_names.iter().zip(stack.drain(split..))
+                            {
+                                entries.push((Arc::clone(op_name), handler_val));
+                            }
+                            handlers.push(HandlerFrame::With { handlers: entries });
+                        }
+                        Op::PopWith => {
+                            let popped = handlers.pop();
+                            debug_assert!(matches!(popped, Some(HandlerFrame::With { .. })));
+                        }
                         Op::TryOption => {
                             let val = stack.pop().expect("option value on stack");
                             match &val {
@@ -4207,25 +4307,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     stack.push(res);
                                     return Ok(None);
                                 }
-                            } else if can_await
-                                && matches!(
-                                    &stack[split - 1],
-                                    Value::Func(Func(Callable::Command(_)))
-                                )
-                            {
-                                if let Some(i) = self.first_boundary_lazy(&stack[split..]) {
-                                    let i = split + i;
-                                    *frame_pc -= 1;
-                                    let val = stack[i].clone();
-                                    self.start_deep_force(
-                                        val,
-                                        ForceTarget::ReplaceSlot(i),
-                                        pos,
-                                        frames,
-                                        base_depth,
-                                    );
-                                    return Ok(None);
-                                }
                             }
                             if let Value::Func(Func(Callable::Closure {
                                 chunk_id: cid,
@@ -4270,27 +4351,23 @@ impl<'p, 'l> Machine<'p, 'l> {
                             }
                             let args = stack.split_off(split);
                             let callee = stack.pop().expect("callee on stack");
+                            if let Value::Func(Func(Callable::Command(ref name))) = callee {
+                                return self.dispatch_command(
+                                    Arc::clone(name),
+                                    args,
+                                    pos,
+                                    frames,
+                                    stack,
+                                    base_depth,
+                                    is_tail,
+                                    can_await,
+                                );
+                            }
                             if can_await {
-                                match &callee {
-                                    Value::Func(Func(Callable::Builtin(b))) => {
-                                        return self.invoke_builtin_in_vm(
-                                            *b, args, pos, frames, stack, base_depth, is_tail,
-                                        );
-                                    }
-                                    Value::Func(Func(Callable::Command(name))) => {
-                                        let name = Arc::clone(name);
-                                        self.alloc_values(args.len() + 1)?;
-                                        if is_tail {
-                                            self.drop_top_frame(frames);
-                                            self.depth = base_depth + frames.len();
-                                        }
-                                        return Ok(Some(VmStep::Suspend {
-                                            pending: PendingIo::Command { name, args },
-                                            frames: std::mem::take(frames),
-                                            stack: std::mem::take(stack),
-                                        }));
-                                    }
-                                    _ => {}
+                                if let Value::Func(Func(Callable::Builtin(b))) = &callee {
+                                    return self.invoke_builtin_in_vm(
+                                        *b, args, pos, frames, stack, base_depth, is_tail,
+                                    );
                                 }
                             }
                             if let Some(res) = self.push_call(
@@ -4315,6 +4392,42 @@ impl<'p, 'l> Machine<'p, 'l> {
             }
         }
     }
+}
+
+fn lookup_with_handler(frames: &[CallFrame], op: &str) -> Option<(Value, usize, usize)> {
+    let mut fi = frames.len();
+    let mut max_handlers: Option<usize> = None;
+    while fi > 0 {
+        fi -= 1;
+        match &frames[fi] {
+            CallFrame::Bytecode { handlers, .. } => {
+                let limit = max_handlers.take().unwrap_or(handlers.len());
+                for hi in (0..limit).rev() {
+                    if let HandlerFrame::With { handlers: entries } = &handlers[hi] {
+                        for (name, handler) in entries.iter().rev() {
+                            if name.as_ref() == op {
+                                return Some((handler.clone(), fi, hi));
+                            }
+                        }
+                    }
+                }
+            }
+            CallFrame::WithScope {
+                resume_frame,
+                resume_handler_len,
+            } => {
+                if *resume_handler_len == 0 {
+                    fi = *resume_frame;
+                    max_handlers = None;
+                } else {
+                    fi = *resume_frame + 1;
+                    max_handlers = Some(*resume_handler_len);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 enum MatchValue<'a> {

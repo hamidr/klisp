@@ -403,3 +403,23 @@ fn given_open_effect_tail_and_untagged_io_when_inside_with_then_preserved() {
     assert!(!hof_discharged.signature().effects.io);
     assert!(hof_discharged.signature().effects.io_caps.is_empty());
 }
+
+#[test]
+fn given_specialized_command_when_intercepted_by_with_then_runs_pure_handler() {
+    let d = specialized_dialect();
+    let f = declare_with(
+        &d,
+        "f",
+        "(fn [id] (with [tx/get (fn [_ k] (if (= k 1) \"alice\" \"guest\"))] (tx/get \"users\" id)))",
+    )
+    .expect("compiles");
+    let limits = crate::Limits::unbounded(crate::DEFAULT_FUEL);
+    assert_eq!(
+        f.call(&[crate::Value::Int(1)], &limits).result,
+        Ok(crate::Value::text("alice"))
+    );
+    assert_eq!(
+        f.call(&[crate::Value::Int(2)], &limits).result,
+        Ok(crate::Value::text("guest"))
+    );
+}

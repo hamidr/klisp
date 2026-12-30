@@ -953,6 +953,7 @@ fn write_op(out: &mut String, op: &Op, pools: &crate::bytecode::ChunkPools) {
         }
         Op::PopFinallyNormal => out.push_str("[\"pop_finally_normal\"]"),
         Op::EndFinally => out.push_str("[\"end_finally\"]"),
+        Op::PushWith(_) | Op::PopWith => out.push_str("[\"unsupported_with_op\"]"),
         Op::TryOption => out.push_str("[\"try_option\"]"),
         Op::Decode(idx) => {
             out.push_str("[\"decode\" ");
@@ -1301,6 +1302,9 @@ fn write_handler_frame(out: &mut String, h: &HandlerFrame, thunks: &RefCell<Thun
             out.push_str(&stack_len.to_string());
             out.push(']');
         }
+        HandlerFrame::With { .. } => {
+            out.push_str("[\"unsupported_with_handler\"]");
+        }
     }
 }
 
@@ -1489,6 +1493,9 @@ fn write_call_frame(out: &mut String, frame: &CallFrame, thunks: &RefCell<ThunkT
         | CallFrame::DeepForce { .. }
         | CallFrame::PendingInlineCall { .. } => {
             unreachable!("pure lazy continuation frame cannot suspend on IO")
+        }
+        CallFrame::WithScope { .. } => {
+            out.push_str("[\"unsupported_with_scope\"]");
         }
     }
 }
@@ -5040,7 +5047,9 @@ fn verify_chunks(
                         "const pool index out of bounds".to_string(),
                     ));
                 }
-                Op::MakeRecord(idx) if (*idx as usize) >= chunk.pools.field_lists.len() => {
+                Op::MakeRecord(idx) | Op::PushWith(idx)
+                    if (*idx as usize) >= chunk.pools.field_lists.len() =>
+                {
                     return Err(ArtifactError::InvalidFormat(
                         "field list index out of bounds".to_string(),
                     ));
@@ -5280,11 +5289,21 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                     ));
                 }
             }
+            Op::PushWith(idx) => {
+                let count = chunk.pools.field_lists[*idx as usize].len();
+                if height < count {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+                height -= count;
+            }
             Op::Jump(_)
             | Op::NoMatch
             | Op::PushRecover(_)
             | Op::PopRecover
-            | Op::PushFinally(_) => {}
+            | Op::PushFinally(_)
+            | Op::PopWith => {}
         }
     }
     Ok(())

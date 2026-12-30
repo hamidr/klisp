@@ -163,6 +163,8 @@ pub(crate) enum Op {
     PushFinally(u32),
     PopFinallyNormal,
     EndFinally,
+    PushWith(u32),
+    PopWith,
     TryOption,
     Decode(u32),
     Encode(u32),
@@ -2323,18 +2325,23 @@ impl Compiler<'_> {
                 handlers_len,
                 body,
             } => {
-                let discard_slot = self.alloc_slot(pos);
-                stack.push(EmitTask::Expr { id: body, is_tail });
-                for h in self
-                    .ir
-                    .with_handler_slice(handlers_start, handlers_len)
-                    .iter()
-                    .rev()
-                {
-                    stack.push(EmitTask::EmitOp {
-                        op: Op::StoreLocal(discard_slot),
-                        pos,
-                    });
+                let handlers = self.ir.with_handler_slice(handlers_start, handlers_len);
+                let op_names: Vec<Arc<str>> =
+                    handlers.iter().map(|h| self.ir.str_arc(h.op)).collect();
+                let idx = self.pools.add_field_list(op_names);
+                stack.push(EmitTask::EmitOp {
+                    op: Op::PopWith,
+                    pos,
+                });
+                stack.push(EmitTask::Expr {
+                    id: body,
+                    is_tail: false,
+                });
+                stack.push(EmitTask::EmitOp {
+                    op: Op::PushWith(idx),
+                    pos,
+                });
+                for h in handlers.iter().rev() {
                     stack.push(EmitTask::Expr {
                         id: h.handler,
                         is_tail: false,

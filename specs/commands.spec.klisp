@@ -38,3 +38,21 @@
            (with-commands [(post "ada" "hi") (fail "timeout")
                            (post "ada" "hi") 200]
              (post-with-retry "ada" "hi"))))))
+
+(deftest scoped-with-handlers
+  (testing "with intercepts commands purely without host stepping"
+    (is (= true
+           (with [post (fn [_ _] 200)]
+             (delivered? "ada" "hi")))))
+  (testing "inner with shadows outer and restores after returning"
+    (is (= [200 503 200]
+           (with [post (fn [_ _] 200)]
+             [(post "a" "1")
+              (with [post (fn [_ _] 503)]
+                (post "a" "2"))
+              (post "a" "3")]))))
+  (testing "unhandled commands inside with still reach the host"
+    (is (= {:status 200 :email (some "ada@example.test")}
+           (with-commands [(lookup "ada") "ada@example.test"]
+             (with [post (fn [_ _] 200)]
+               {:status (post "ada" "hi") :email (lookup "ada")}))))))
