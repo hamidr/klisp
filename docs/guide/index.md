@@ -10,14 +10,16 @@ bytecode, and executed under explicit fuel, depth, and memory budgets.
   annotations, `(deftype ...)` aliases, `(defdata ...)` nominal tagged unions
   and exhaustive `match`, structural records, maps and sets, `loop` / `recur`,
   `fn`, `^` type annotations, and departures from Clojure.
-- [Host-Controlled IO](io.md): the `io` effect, host commands, `fail` /
+- [Host-Controlled IO](io.md): the `io` effect, named host effects
+  (`Dialect::effect`), scoped `with` handlers, host commands, `fail` /
   `recover` / `finally`, `Journal`, `IoCache`, and resumable execution.
 - [Lazy Streams (pipe)](pipes.md): pure `(pipe T)` stream blueprints and the
   `klisp-lazyflow` execution driver.
 - [Macros and Preludes](macros.md): hygienic `defsyntax` pattern macros,
   `STANDARD_PRELUDE`, `ExpansionLimits`, and `CompiledFn::expanded()`.
 - [Modules and Includes](modules.md): multi-function modules with
-  `declare_module`, `def` / `defn`, `(deftype ...)` structural aliases,
+  `declare_module`, separate compilation (`declare_with_externs`, `Linker`,
+  `LinkedBundle`), `def` / `defn`, `(deftype ...)` structural aliases,
   `(defdata ...)` tagged unions, mutual recursion, and `include` loaders.
 - [Rust API Reference](rust-api.md): `Dialect`, `CompiledFn`, `Limits`,
   `Value`, artifacts, parser composition helpers, and Cargo features.

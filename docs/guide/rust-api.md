@@ -387,7 +387,7 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
 
 - `CompiledFn::to_artifact_text() -> String`
 - `CompiledFn::try_to_artifact_text() -> Result<String, ArtifactError>`:
-  serialize a standalone or unlinked function to artifact v5 (including
+  serialize a standalone or unlinked function to artifact v6 (including
   `:externs` when present), returning `ArtifactError::InvalidFormat` on linked
   outputs whose `:expanded` source omits merged helpers.
 - `CompiledFn::from_artifact_text(text) -> Result<CompiledFn, ArtifactError>`
@@ -428,9 +428,8 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
   accept signature changes can compose `artifact_fallback_info_with` and
   `declare_with` directly.
 
-Artifacts omit `:host_pure_fns` and `:specialized_commands` when empty
-(preserving backwards compatibility with existing v3 artifacts) and serialize
-them when non-empty. Loading an artifact that references pure host functions or
+Artifacts omit `:host_pure_fns` and `:specialized_commands` when empty and
+serialize them when non-empty. Loading an artifact that references pure host functions or
 specialized commands with `from_artifact_text` or `from_artifact_text_with` fails
 with `ArtifactError::InvalidFormat`; use `from_artifact_text_with_dialect` or
 `from_artifact_text_with_dialect_and_limits` to validate every required

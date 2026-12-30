@@ -12,16 +12,20 @@ _Avoid_: embedder, client, application
 
 **Effect**:
 A named set of operations a script may perform without knowing how they are
-answered; the effects are io, fail and option, and scripts cannot declare more.
+answered; the built-in effects are io (which hosts may group into named
+capabilities via `Dialect::effect`), fail, and option, and scripts cannot
+declare new effects.
 _Avoid_: side effect, capability, action
 
 **Handler**:
-The part of a script that recovers from a failure raised by the code it encloses;
-the host is the handler for io.
+The part of a script that intercepts an effect raised by the code it encloses:
+`recover` for `fail`, and `with` for named host IO operations; unhandled IO
+operations fall through to the host.
 _Avoid_: interceptor, catcher
 
 **Command**:
-An io operation answered by the host rather than by a handler.
+An io operation emitted by a script and answered either by an enclosing `with`
+handler or by the host.
 _Avoid_: call, request, action
 
 **Spec**:
