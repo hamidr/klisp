@@ -96,6 +96,6 @@ Reaching this objective satisfies the Demand by unifying capability tags and ope
 - [ ] T6 Bump `KLISP_ABI_VERSION` to `18` (`klisp-capi/src/build_info.rs`, `klisp-capi/include/klisp.h`), expose `Dialect::effect` builder bindings and tests in `klisp-capi`/`klisp.hpp`, and update user docs (`docs/guide/io.md`, `docs/guide/language.md`, `docs/guide/rust-api.md`) (after: T5)
 - [x] G1 Effect registration (`Dialect::effect`): `cargo test --lib effect` passes (after: T2)
 - [x] G2 `with` typing and discharge: `cargo test --lib with_handler` passes (after: T3)
-- [ ] G3 VM dispatch and host fallback: `cargo test --lib io` passes (after: T4)
-- [ ] G4 Core prelude and compatibility: `cargo test` passes with `when`/`for` in `CORE_PRELUDE` and `prelude/standard.klisp` (after: T1, T4)
+- [x] G3 VM dispatch and host fallback: `cargo test --lib io` passes (after: T4)
+- [x] G4 Core prelude and compatibility: `cargo test` passes with `when`/`for` in `CORE_PRELUDE` and `prelude/standard.klisp` (after: T1, T4)
 - [ ] G5 Persistence, `Linker`, and C ABI: `cargo test --features modules && cargo test --manifest-path klisp-capi/Cargo.toml` passes with artifact v6, `IoCache` v3, and `KLISP_ABI_VERSION == 18` (after: T5, T6)
