@@ -579,6 +579,8 @@ pub(crate) struct ArenaEffectRow {
     pub(crate) io_caps: BTreeSet<String>,
     pub(crate) io_origin: Option<EffectOrigin>,
     pub(crate) io_cap_origins: BTreeMap<String, EffectOrigin>,
+    pub(crate) io_cap_ops: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) io_opaque_caps: BTreeSet<String>,
     pub(crate) fails: Vec<ArenaFailEffect>,
     pub(crate) tail: Option<u32>,
     pub(crate) tail_origin: Option<EffectOrigin>,
@@ -595,13 +597,16 @@ impl ArenaEffectRow {
             io_caps: BTreeSet::new(),
             io_origin: origin,
             io_cap_origins: BTreeMap::new(),
+            io_cap_ops: BTreeMap::new(),
+            io_opaque_caps: BTreeSet::new(),
             fails: Vec::new(),
             tail: None,
             tail_origin: None,
         }
     }
 
-    pub(crate) fn from_command_io_caps(
+    pub(crate) fn from_command_io_caps_for_op(
+        op_name: &str,
         caps: &BTreeSet<String>,
         origin: Option<EffectOrigin>,
     ) -> Self {
@@ -609,16 +614,23 @@ impl ArenaEffectRow {
             return Self::io(origin);
         }
         let mut io_cap_origins = BTreeMap::new();
-        if let Some(ref orig) = origin {
-            for cap in caps {
+        let mut io_cap_ops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for cap in caps {
+            if let Some(ref orig) = origin {
                 io_cap_origins.insert(cap.clone(), orig.clone());
             }
+            io_cap_ops
+                .entry(cap.clone())
+                .or_default()
+                .insert(op_name.to_string());
         }
         ArenaEffectRow {
             io_untagged: false,
             io_caps: caps.clone(),
             io_origin: origin,
             io_cap_origins,
+            io_cap_ops,
+            io_opaque_caps: BTreeSet::new(),
             fails: Vec::new(),
             tail: None,
             tail_origin: None,
@@ -631,6 +643,8 @@ impl ArenaEffectRow {
             io_caps: BTreeSet::new(),
             io_origin: None,
             io_cap_origins: BTreeMap::new(),
+            io_cap_ops: BTreeMap::new(),
+            io_opaque_caps: BTreeSet::new(),
             fails: vec![ArenaFailEffect { ty, origin }],
             tail: None,
             tail_origin: None,
@@ -643,6 +657,8 @@ impl ArenaEffectRow {
             io_caps: BTreeSet::new(),
             io_origin: None,
             io_cap_origins: BTreeMap::new(),
+            io_cap_ops: BTreeMap::new(),
+            io_opaque_caps: BTreeSet::new(),
             fails: Vec::new(),
             tail: Some(tail),
             tail_origin: None,
@@ -696,6 +712,14 @@ impl ArenaEffectRow {
                     .or_insert_with(|| orig.clone());
             }
         }
+        for (cap, ops) in &other.io_cap_ops {
+            self.io_cap_ops
+                .entry(cap.clone())
+                .or_default()
+                .extend(ops.iter().cloned());
+        }
+        self.io_opaque_caps
+            .extend(other.io_opaque_caps.iter().cloned());
         if self.has_io() && self.io_origin.is_none() {
             self.io_origin = other.io_origin.clone();
         }
@@ -955,6 +979,18 @@ impl TypeArena {
         for (cap, orig) in &row.io_cap_origins {
             h = fx_bytes(h, cap.as_bytes());
             h = Self::hash_origin(h, &Some(orig.clone()));
+        }
+        h = fx_mix(h, row.io_cap_ops.len() as u64);
+        for (cap, ops) in &row.io_cap_ops {
+            h = fx_bytes(h, cap.as_bytes());
+            h = fx_mix(h, ops.len() as u64);
+            for op in ops {
+                h = fx_bytes(h, op.as_bytes());
+            }
+        }
+        h = fx_mix(h, row.io_opaque_caps.len() as u64);
+        for cap in &row.io_opaque_caps {
+            h = fx_bytes(h, cap.as_bytes());
         }
         h = fx_mix(h, row.fails.len() as u64);
         for fe in &row.fails {
@@ -1922,6 +1958,8 @@ impl TypeArena {
             io_caps: row.io_caps.clone(),
             io_origin: row.io_origin.clone(),
             io_cap_origins: row.io_cap_origins.clone(),
+            io_cap_ops: BTreeMap::new(),
+            io_opaque_caps: row.io_caps.clone(),
             fails,
             tail: row.tail,
             tail_origin: row.tail_origin.clone(),
@@ -3140,6 +3178,8 @@ struct OwnedEffectMeta {
     io_caps: BTreeSet<String>,
     io_origin: Option<EffectOrigin>,
     io_cap_origins: BTreeMap<String, EffectOrigin>,
+    io_cap_ops: BTreeMap<String, BTreeSet<String>>,
+    io_opaque_caps: BTreeSet<String>,
     fail_origins: Vec<Option<EffectOrigin>>,
     tail: Option<u32>,
     tail_origin: Option<EffectOrigin>,
@@ -3153,6 +3193,8 @@ impl OwnedEffectMeta {
             io_caps: row.io_caps.clone(),
             io_origin: row.io_origin.clone(),
             io_cap_origins: row.io_cap_origins.clone(),
+            io_cap_ops: BTreeMap::new(),
+            io_opaque_caps: row.io_caps.clone(),
             fail_origins: row.fails.iter().map(|fe| fe.origin.clone()).collect(),
             tail: row.tail,
             tail_origin: row.tail_origin.clone(),
@@ -3165,6 +3207,8 @@ impl OwnedEffectMeta {
             io_caps: row.io_caps.clone(),
             io_origin: row.io_origin.clone(),
             io_cap_origins: row.io_cap_origins.clone(),
+            io_cap_ops: row.io_cap_ops.clone(),
+            io_opaque_caps: row.io_opaque_caps.clone(),
             fail_origins: row.fails.iter().map(|fe| fe.origin.clone()).collect(),
             tail: row.tail,
             tail_origin: row.tail_origin.clone(),
@@ -3177,6 +3221,8 @@ impl OwnedEffectMeta {
             io_caps: self.io_caps,
             io_origin: self.io_origin,
             io_cap_origins: self.io_cap_origins,
+            io_cap_ops: self.io_cap_ops,
+            io_opaque_caps: self.io_opaque_caps,
             fails: fail_tys
                 .into_iter()
                 .zip(self.fail_origins)
@@ -3573,6 +3619,8 @@ struct RawArenaEffect {
     io_caps: BTreeSet<String>,
     io_origin: Option<EffectOrigin>,
     io_cap_origins: BTreeMap<String, EffectOrigin>,
+    io_cap_ops: BTreeMap<String, BTreeSet<String>>,
+    io_opaque_caps: BTreeSet<String>,
     fails: Vec<ArenaFailEffect>,
     tail: Option<u32>,
     tail_origin: Option<EffectOrigin>,
@@ -3815,6 +3863,8 @@ impl Infer {
                 io_caps: BTreeSet::new(),
                 io_origin: None,
                 io_cap_origins: BTreeMap::new(),
+                io_cap_ops: BTreeMap::new(),
+                io_opaque_caps: BTreeSet::new(),
                 fails: Vec::new(),
                 tail: None,
                 tail_origin: None,
@@ -3825,6 +3875,8 @@ impl Infer {
             io_caps: row.io_caps.clone(),
             io_origin: row.io_origin.clone(),
             io_cap_origins: row.io_cap_origins.clone(),
+            io_cap_ops: row.io_cap_ops.clone(),
+            io_opaque_caps: row.io_opaque_caps.clone(),
             fails: row.fails.clone(),
             tail: None,
             tail_origin: row.tail_origin.clone(),
@@ -3860,6 +3912,14 @@ impl Infer {
                                 .or_insert_with(|| orig.clone());
                         }
                     }
+                    for (cap, ops) in &bound.io_cap_ops {
+                        out.io_cap_ops
+                            .entry(cap.clone())
+                            .or_default()
+                            .extend(ops.iter().cloned());
+                    }
+                    out.io_opaque_caps
+                        .extend(bound.io_opaque_caps.iter().cloned());
                     if (out.io_untagged || !out.io_caps.is_empty()) && out.io_origin.is_none() {
                         out.io_origin = bound.io_origin.clone();
                     }
@@ -4334,6 +4394,8 @@ impl Infer {
                 io_caps: BTreeSet<String>,
                 io_origin: Option<EffectOrigin>,
                 io_cap_origins: BTreeMap<String, EffectOrigin>,
+                io_cap_ops: BTreeMap<String, BTreeSet<String>>,
+                io_opaque_caps: BTreeSet<String>,
                 fail_origins: Vec<Option<EffectOrigin>>,
                 tail: Option<u32>,
                 tail_origin: Option<EffectOrigin>,
@@ -4516,6 +4578,8 @@ impl Infer {
                         io_caps: raw.io_caps,
                         io_origin: raw.io_origin,
                         io_cap_origins: raw.io_cap_origins,
+                        io_cap_ops: raw.io_cap_ops,
+                        io_opaque_caps: raw.io_opaque_caps,
                         fail_origins,
                         tail,
                         tail_origin: raw.tail_origin,
@@ -4529,6 +4593,8 @@ impl Infer {
                     io_caps,
                     io_origin,
                     io_cap_origins,
+                    io_cap_ops,
+                    io_opaque_caps,
                     fail_origins,
                     tail,
                     tail_origin,
@@ -4545,6 +4611,8 @@ impl Infer {
                         io_caps,
                         io_origin,
                         io_cap_origins,
+                        io_cap_ops,
+                        io_opaque_caps,
                         fails,
                         tail,
                         tail_origin,
@@ -4583,6 +4651,8 @@ impl Infer {
             io_caps: raw.io_caps,
             io_origin: raw.io_origin,
             io_cap_origins: raw.io_cap_origins,
+            io_cap_ops: raw.io_cap_ops,
+            io_opaque_caps: raw.io_opaque_caps,
             fails,
             tail,
             tail_origin: raw.tail_origin,
@@ -4707,6 +4777,8 @@ impl Infer {
                             io_caps: raw.io_caps,
                             io_origin: raw.io_origin,
                             io_cap_origins: raw.io_cap_origins,
+                            io_cap_ops: BTreeMap::new(),
+                            io_opaque_caps: BTreeSet::new(),
                             fail_origins: raw.fails.iter().map(|(_, o)| o.clone()).collect(),
                             tail: raw.tail,
                             tail_origin: raw.tail_origin,
@@ -4731,6 +4803,8 @@ impl Infer {
                                     io_caps: raw.io_caps,
                                     io_origin: raw.io_origin,
                                     io_cap_origins: raw.io_cap_origins,
+                                    io_cap_ops: BTreeMap::new(),
+                                    io_opaque_caps: BTreeSet::new(),
                                     fail_origins: raw
                                         .fails
                                         .iter()
@@ -4839,6 +4913,8 @@ impl Infer {
                                 io_caps: raw.io_caps,
                                 io_origin: raw.io_origin,
                                 io_cap_origins: raw.io_cap_origins,
+                                io_cap_ops: BTreeMap::new(),
+                                io_opaque_caps: BTreeSet::new(),
                                 fail_origins: raw.fails.iter().map(|(_, o)| o.clone()).collect(),
                                 tail: raw.tail,
                                 tail_origin: raw.tail_origin,
@@ -4865,6 +4941,8 @@ impl Infer {
                                     io_caps: raw.io_caps,
                                     io_origin: raw.io_origin,
                                     io_cap_origins: raw.io_cap_origins,
+                                    io_cap_ops: BTreeMap::new(),
+                                    io_opaque_caps: BTreeSet::new(),
                                     fail_origins: raw
                                         .fails
                                         .iter()
@@ -5106,6 +5184,8 @@ impl Infer {
                                 io_caps: raw.io_caps,
                                 io_origin: raw.io_origin,
                                 io_cap_origins: raw.io_cap_origins,
+                                io_cap_ops: raw.io_cap_ops,
+                                io_opaque_caps: raw.io_opaque_caps,
                                 fail_origins: raw.fails.iter().map(|f| f.origin.clone()).collect(),
                                 tail: raw.tail,
                                 tail_origin: raw.tail_origin,
@@ -5136,6 +5216,8 @@ impl Infer {
                                     io_caps: raw.io_caps,
                                     io_origin: raw.io_origin,
                                     io_cap_origins: raw.io_cap_origins,
+                                    io_cap_ops: raw.io_cap_ops,
+                                    io_opaque_caps: raw.io_opaque_caps,
                                     fail_origins: raw
                                         .fails
                                         .iter()
@@ -5325,6 +5407,8 @@ impl Infer {
             io_caps: raw.io_caps,
             io_origin: raw.io_origin,
             io_cap_origins: raw.io_cap_origins,
+            io_cap_ops: raw.io_cap_ops,
+            io_opaque_caps: raw.io_opaque_caps,
             fails: Vec::new(),
             tail: raw.tail,
             tail_origin: raw.tail_origin,
@@ -5364,6 +5448,8 @@ impl Infer {
             io_caps: a.io_caps,
             io_origin: a.io_origin,
             io_cap_origins: a.io_cap_origins,
+            io_cap_ops: a.io_cap_ops,
+            io_opaque_caps: a.io_opaque_caps,
             fails: a.fails,
             tail: None,
             tail_origin: None,
@@ -5374,6 +5460,8 @@ impl Infer {
                 io_caps: b.io_caps,
                 io_origin: b.io_origin,
                 io_cap_origins: b.io_cap_origins,
+                io_cap_ops: b.io_cap_ops,
+                io_opaque_caps: b.io_opaque_caps,
                 fails: b.fails,
                 tail: None,
                 tail_origin: None,
@@ -5879,6 +5967,27 @@ impl Infer {
                         None
                     };
 
+                    let only_a_cap_ops: BTreeMap<String, BTreeSet<String>> = only_a_caps
+                        .iter()
+                        .filter_map(|cap| {
+                            a.io_cap_ops.get(cap).map(|ops| (cap.clone(), ops.clone()))
+                        })
+                        .collect();
+                    let only_b_cap_ops: BTreeMap<String, BTreeSet<String>> = only_b_caps
+                        .iter()
+                        .filter_map(|cap| {
+                            b.io_cap_ops.get(cap).map(|ops| (cap.clone(), ops.clone()))
+                        })
+                        .collect();
+                    let only_a_opaque_caps: BTreeSet<String> = only_a_caps
+                        .intersection(&a.io_opaque_caps)
+                        .cloned()
+                        .collect();
+                    let only_b_opaque_caps: BTreeSet<String> = only_b_caps
+                        .intersection(&b.io_opaque_caps)
+                        .cloned()
+                        .collect();
+
                     let only_a = ArenaEffectRow {
                         io_untagged: only_a_io_untagged,
                         io_origin: if only_a_io_untagged || !only_a_caps.is_empty() {
@@ -5888,6 +5997,8 @@ impl Infer {
                         },
                         io_caps: only_a_caps,
                         io_cap_origins: only_a_cap_origins,
+                        io_cap_ops: only_a_cap_ops,
+                        io_opaque_caps: only_a_opaque_caps,
                         fails: only_a_fails,
                         tail: None,
                         tail_origin: None,
@@ -5901,6 +6012,8 @@ impl Infer {
                         },
                         io_caps: only_b_caps,
                         io_cap_origins: only_b_cap_origins,
+                        io_cap_ops: only_b_cap_ops,
+                        io_opaque_caps: only_b_opaque_caps,
                         fails: only_b_fails,
                         tail: None,
                         tail_origin: None,
@@ -6385,6 +6498,8 @@ fn dedup_and_sort_arena_effect(
         io_caps: meta.io_caps,
         io_origin: meta.io_origin,
         io_cap_origins: meta.io_cap_origins,
+        io_cap_ops: meta.io_cap_ops,
+        io_opaque_caps: meta.io_opaque_caps,
         fails,
         tail: meta.tail,
         tail_origin: meta.tail_origin,

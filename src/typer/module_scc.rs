@@ -343,9 +343,11 @@ fn eval_sig_tasks(
                 let tail = eff.tail.map(|name| mode.resolve_eff_var(ir, infer, name));
                 let row = ArenaEffectRow {
                     io_untagged: eff.io_untagged,
+                    io_opaque_caps: io_caps.clone(),
                     io_caps,
                     io_origin: None,
                     io_cap_origins: BTreeMap::new(),
+                    io_cap_ops: BTreeMap::new(),
                     fails,
                     tail,
                     tail_origin: None,
@@ -736,6 +738,20 @@ fn collect_free_refs_ir(
                 ExprNode::Finally { body, cleanup } => {
                     stack.push(Task::Expr(cleanup));
                     stack.push(Task::Expr(body));
+                }
+                ExprNode::With {
+                    handlers_start,
+                    handlers_len,
+                    body,
+                } => {
+                    stack.push(Task::Expr(body));
+                    for h in ir
+                        .with_handler_slice(handlers_start, handlers_len)
+                        .iter()
+                        .rev()
+                    {
+                        stack.push(Task::Expr(h.handler));
+                    }
                 }
                 ExprNode::Call {
                     args_start: start,

@@ -286,6 +286,8 @@ struct SigInst {
     def_idx: Option<usize>,
 }
 
+type WithSpecScope = BTreeMap<String, Vec<(Vec<TypeId>, TypeId, Pos)>>;
+
 struct Checker<'a, 'b, 'g> {
     ir: &'a IrArena,
     aliases: &'a TypeAliases,
@@ -296,6 +298,7 @@ struct Checker<'a, 'b, 'g> {
     commands: &'a [crate::io::CommandSig],
     specialized_commands: &'a [crate::io::SpecializedCommand],
     used_specialized_commands: BTreeSet<String>,
+    with_spec_scopes: Vec<WithSpecScope>,
     pipe_sources: &'a [crate::io::CommandSig],
     pure_fns: &'a [crate::io::CommandSig],
     externs: &'a [(String, crate::signature::Signature)],
@@ -375,6 +378,30 @@ struct RecoverState {
     idx: u32,
     pos: Pos,
     in_tail: bool,
+}
+
+enum WithOpTarget {
+    Command(usize),
+    Specialized(usize),
+}
+
+struct WithSpecializedEntry {
+    name: String,
+    op_pos: Pos,
+    handler_pos: Pos,
+    fn_ty: TypeId,
+}
+
+struct WithState {
+    handlers_start: u32,
+    handlers_len: u32,
+    body: ExprId,
+    idx: u32,
+    pos: Pos,
+    outer_eff: EffectRowId,
+    handled_ops: BTreeSet<String>,
+    handler_effs: Vec<(EffectRowId, Pos)>,
+    specialized: Vec<WithSpecializedEntry>,
 }
 
 #[cfg(feature = "modules")]
@@ -481,6 +508,13 @@ enum ExprFrame {
     },
     FailAfter(Pos),
     FinallyAfterBody(ExprId),
+    WithAfterHandler {
+        state: Box<WithState>,
+        target: WithOpTarget,
+        op_pos: Pos,
+        handler_pos: Pos,
+    },
+    WithAfterBody(Box<WithState>),
     FinallyAfterCleanup,
     TryAfter {
         inner_pos: Pos,
@@ -948,6 +982,7 @@ pub(crate) fn check_lambda_with_limits(
         commands,
         specialized_commands,
         used_specialized_commands: BTreeSet::new(),
+        with_spec_scopes: Vec::new(),
         pipe_sources,
         pure_fns,
         externs,
@@ -1104,6 +1139,7 @@ pub(crate) fn check_module_defs_with_limits(
         commands,
         specialized_commands,
         used_specialized_commands: BTreeSet::new(),
+        with_spec_scopes: Vec::new(),
         pipe_sources,
         pure_fns,
         externs,
@@ -2950,6 +2986,8 @@ impl Checker<'_, '_, '_> {
                 io_caps: state.expr_eff.io_caps,
                 io_origin: state.expr_eff.io_origin,
                 io_cap_origins: state.expr_eff.io_cap_origins,
+                io_cap_ops: state.expr_eff.io_cap_ops,
+                io_opaque_caps: state.expr_eff.io_opaque_caps,
                 fails: remaining_fails,
                 tail: state.expr_eff.tail,
                 tail_origin: state.expr_eff.tail_origin,
@@ -2978,6 +3016,212 @@ impl Checker<'_, '_, '_> {
             body_pos,
         });
         stack.push(ExprFrame::EnterExpr(body, in_tail));
+        Ok(())
+    }
+
+    fn resolve_with_op(&self, op: StrId, pos: Pos) -> Result<WithOpTarget, TypeError> {
+        let name = self.ir.str(op);
+        if let Some(idx) = self.commands.iter().position(|c| c.name == name) {
+            return Ok(WithOpTarget::Command(idx));
+        }
+        if let Some(idx) = self
+            .specialized_commands
+            .iter()
+            .position(|c| c.name == name)
+        {
+            return Ok(WithOpTarget::Specialized(idx));
+        }
+        let msg = if name == "fail" {
+            "cannot handle `fail` with `with`; use `recover` instead".to_string()
+        } else if self.pure_fns.iter().any(|c| c.name == name) {
+            format!("`{name}` is a pure host function, not an effect operation")
+        } else if self.pipe_sources.iter().any(|c| c.name == name) {
+            format!("`{name}` is a pipe source, not an effect operation")
+        } else {
+            format!("unknown effect operation `{name}` in `with`")
+        };
+        Err(TypeError {
+            msg,
+            pos,
+            def_idx: None,
+            kind: crate::diag::DiagnosticKind::Type,
+        })
+    }
+
+    fn push_with_step(
+        &mut self,
+        mut state: Box<WithState>,
+        stack: &mut Vec<ExprFrame>,
+    ) -> Result<(), TypeError> {
+        if state.idx < state.handlers_len {
+            let h = self
+                .ir
+                .with_handler_slice(state.handlers_start, state.handlers_len)[state.idx as usize];
+            let target = self.resolve_with_op(h.op, h.op_pos)?;
+            let handler_pos = self.ir.expr_pos(h.handler);
+            stack.push(ExprFrame::WithAfterHandler {
+                state,
+                target,
+                op_pos: h.op_pos,
+                handler_pos,
+            });
+            stack.push(ExprFrame::EnterExpr(h.handler, false));
+            return Ok(());
+        }
+        state.outer_eff = std::mem::replace(&mut self.cur_eff, EffectRowId::PURE);
+        let mut spec_scope = WithSpecScope::new();
+        for entry in &state.specialized {
+            spec_scope.insert(entry.name.clone(), Vec::new());
+        }
+        self.with_spec_scopes.push(spec_scope);
+        let body = state.body;
+        stack.push(ExprFrame::WithAfterBody(state));
+        stack.push(ExprFrame::EnterExpr(body, false));
+        Ok(())
+    }
+
+    fn finish_with_handler(
+        &mut self,
+        mut state: Box<WithState>,
+        target: WithOpTarget,
+        op_pos: Pos,
+        handler_pos: Pos,
+        fn_ty: TypeId,
+        stack: &mut Vec<ExprFrame>,
+    ) -> Result<(), TypeError> {
+        match target {
+            WithOpTarget::Command(cmd_idx) => {
+                let cmd = &self.commands[cmd_idx];
+                state.handled_ops.insert(cmd.name.clone());
+                let params = self.command_sig_params(cmd, op_pos);
+                let ret = cmd.ret.to_type_id(&mut self.infer.arena);
+                let ev = self.infer.fresh_effect_var();
+                let handler_eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let expected = self.infer.arena.intern_fn(&params, ret, handler_eff);
+                self.expect(expected, fn_ty, handler_pos)?;
+                state.handler_effs.push((handler_eff, handler_pos));
+            }
+            WithOpTarget::Specialized(spec_idx) => {
+                let name = self.specialized_commands[spec_idx].name.clone();
+                state.handled_ops.insert(name.clone());
+                state.specialized.push(WithSpecializedEntry {
+                    name,
+                    op_pos,
+                    handler_pos,
+                    fn_ty,
+                });
+            }
+        }
+        state.idx += 1;
+        self.push_with_step(state, stack)
+    }
+
+    fn can_discharge_opaque_cap(&self, cap: &str, handled_ops: &BTreeSet<String>) -> bool {
+        if self.specialized_commands.iter().any(|spec| {
+            spec.effect_caps
+                .as_ref()
+                .is_none_or(|caps| caps.contains(cap))
+        }) {
+            return false;
+        }
+        let mut found_any = false;
+        for cmd in self.commands {
+            if cmd.io_caps.contains(cap) {
+                found_any = true;
+                if !handled_ops.contains(&cmd.name) {
+                    return false;
+                }
+            }
+        }
+        found_any
+    }
+
+    fn discharge_with_effects(
+        &mut self,
+        body_eff: ArenaEffectRow,
+        handled_ops: &BTreeSet<String>,
+    ) -> EffectRowId {
+        let mut io_caps = BTreeSet::new();
+        let mut io_cap_origins = BTreeMap::new();
+        let mut io_cap_ops = BTreeMap::new();
+        let mut io_opaque_caps = BTreeSet::new();
+        for cap in &body_eff.io_caps {
+            let rem_ops: BTreeSet<String> = body_eff
+                .io_cap_ops
+                .get(cap)
+                .map(|ops| {
+                    ops.iter()
+                        .filter(|op| !handled_ops.contains(*op))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let is_opaque = body_eff.io_opaque_caps.contains(cap);
+            let discharged = rem_ops.is_empty()
+                && (!is_opaque || self.can_discharge_opaque_cap(cap, handled_ops));
+            if !discharged {
+                io_caps.insert(cap.clone());
+                if let Some(orig) = body_eff.io_cap_origins.get(cap) {
+                    io_cap_origins.insert(cap.clone(), orig.clone());
+                }
+                if !rem_ops.is_empty() {
+                    io_cap_ops.insert(cap.clone(), rem_ops);
+                }
+                if is_opaque {
+                    io_opaque_caps.insert(cap.clone());
+                }
+            }
+        }
+        let has_io = body_eff.io_untagged || !io_caps.is_empty();
+        self.infer.arena.intern_effect_row(ArenaEffectRow {
+            io_untagged: body_eff.io_untagged,
+            io_caps,
+            io_origin: if has_io { body_eff.io_origin } else { None },
+            io_cap_origins,
+            io_cap_ops,
+            io_opaque_caps,
+            fails: body_eff.fails,
+            tail: body_eff.tail,
+            tail_origin: body_eff.tail_origin,
+        })
+    }
+
+    fn finish_with_body(&mut self, mut state: WithState) -> Result<(), TypeError> {
+        let spec_scope = self.with_spec_scopes.pop().expect("with spec scope");
+        for entry in &state.specialized {
+            let sites = spec_scope
+                .get(&entry.name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if sites.is_empty() {
+                return Err(TypeError {
+                    msg: format!(
+                        "specialized operation `{}` in `with` has no resolved call site in body",
+                        entry.name
+                    ),
+                    pos: entry.op_pos,
+                    def_idx: None,
+                    kind: crate::diag::DiagnosticKind::Type,
+                });
+            }
+            let ev = self.infer.fresh_effect_var();
+            let handler_eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+            for (site_params, site_ret, _) in sites {
+                let expected = self
+                    .infer
+                    .arena
+                    .intern_fn(site_params, *site_ret, handler_eff);
+                self.expect(expected, entry.fn_ty, entry.handler_pos)?;
+            }
+            state.handler_effs.push((handler_eff, entry.handler_pos));
+        }
+        let body_eff = self.infer.flatten_effect_row_id(self.cur_eff);
+        let remaining_eff = self.discharge_with_effects(body_eff, &state.handled_ops);
+        self.cur_eff = state.outer_eff;
+        self.add_effect(remaining_eff, state.pos)?;
+        for (heff, hpos) in state.handler_effs {
+            self.add_effect(heff, hpos)?;
+        }
         Ok(())
     }
 
@@ -3138,6 +3382,24 @@ impl Checker<'_, '_, '_> {
                         ExprNode::Finally { body, cleanup } => {
                             stack.push(ExprFrame::FinallyAfterBody(cleanup));
                             stack.push(ExprFrame::EnterExpr(body, false));
+                        }
+                        ExprNode::With {
+                            handlers_start,
+                            handlers_len,
+                            body,
+                        } => {
+                            let state = Box::new(WithState {
+                                handlers_start,
+                                handlers_len,
+                                body,
+                                idx: 0,
+                                pos,
+                                outer_eff: EffectRowId::PURE,
+                                handled_ops: BTreeSet::new(),
+                                handler_effs: Vec::with_capacity(handlers_len as usize),
+                                specialized: Vec::new(),
+                            });
+                            self.push_with_step(state, stack)?;
                         }
                         ExprNode::Try(inner) => {
                             stack.push(ExprFrame::TryAfter {
@@ -3555,6 +3817,20 @@ impl Checker<'_, '_, '_> {
                 ExprFrame::FinallyAfterBody(cleanup) => {
                     stack.push(ExprFrame::FinallyAfterCleanup);
                     stack.push(ExprFrame::EnterExpr(cleanup, false));
+                }
+                ExprFrame::WithAfterHandler {
+                    state,
+                    target,
+                    op_pos,
+                    handler_pos,
+                } => {
+                    let (fn_ty, _) = vals.pop().expect("with handler");
+                    self.finish_with_handler(state, target, op_pos, handler_pos, fn_ty, stack)?;
+                }
+                ExprFrame::WithAfterBody(state) => {
+                    let (body_ty, body_exit) = vals.pop().expect("with body");
+                    self.finish_with_body(*state)?;
+                    vals.push((body_ty, body_exit));
                 }
                 ExprFrame::FinallyAfterCleanup => {
                     let _ = vals.pop().expect("finally cleanup");
@@ -4390,16 +4666,17 @@ impl Checker<'_, '_, '_> {
         if let Some(cmd) = self.commands.iter().find(|c| c.name == name_str) {
             let params = self.command_sig_params(cmd, pos);
             let ret = cmd.ret.to_type_id(&mut self.infer.arena);
-            let eff = self
-                .infer
-                .arena
-                .intern_effect_row(ArenaEffectRow::from_command_io_caps(
-                    &cmd.io_caps,
-                    Some(EffectOrigin {
-                        call: self.ir.str_arc(name),
-                        pos,
-                    }),
-                ));
+            let eff =
+                self.infer
+                    .arena
+                    .intern_effect_row(ArenaEffectRow::from_command_io_caps_for_op(
+                        &cmd.name,
+                        &cmd.io_caps,
+                        Some(EffectOrigin {
+                            call: self.ir.str_arc(name),
+                            pos,
+                        }),
+                    ));
             return Ok(self.infer.arena.intern_fn(&params, ret, eff));
         }
         if self.specialized_commands.iter().any(|c| c.name == name_str) {
@@ -4492,6 +4769,8 @@ impl Checker<'_, '_, '_> {
                 io_caps: sig.effects.io_caps.clone(),
                 io_origin: None,
                 io_cap_origins: BTreeMap::new(),
+                io_cap_ops: BTreeMap::new(),
+                io_opaque_caps: sig.effects.io_caps.clone(),
                 fails,
                 tail: None,
                 tail_origin: None,
@@ -4980,6 +5259,8 @@ impl Checker<'_, '_, '_> {
                         pos,
                     }),
                     io_cap_origins: BTreeMap::new(),
+                    io_cap_ops: BTreeMap::new(),
+                    io_opaque_caps: BTreeSet::new(),
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
@@ -5003,6 +5284,8 @@ impl Checker<'_, '_, '_> {
                         pos,
                     }),
                     io_cap_origins: BTreeMap::new(),
+                    io_cap_ops: BTreeMap::new(),
+                    io_opaque_caps: BTreeSet::new(),
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
@@ -5026,6 +5309,8 @@ impl Checker<'_, '_, '_> {
                         pos,
                     }),
                     io_cap_origins: BTreeMap::new(),
+                    io_cap_ops: BTreeMap::new(),
+                    io_opaque_caps: BTreeSet::new(),
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
@@ -5049,6 +5334,8 @@ impl Checker<'_, '_, '_> {
                         pos,
                     }),
                     io_cap_origins: BTreeMap::new(),
+                    io_cap_ops: BTreeMap::new(),
+                    io_opaque_caps: BTreeSet::new(),
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
@@ -5071,6 +5358,8 @@ impl Checker<'_, '_, '_> {
                         pos,
                     }),
                     io_cap_origins: BTreeMap::new(),
+                    io_cap_ops: BTreeMap::new(),
+                    io_opaque_caps: BTreeSet::new(),
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
@@ -5195,16 +5484,23 @@ impl Checker<'_, '_, '_> {
             self.used_specialized_commands.insert(spec.name.clone());
             let params = self.command_sig_params(&sig, pos);
             let ret = sig.ret.to_type_id(&mut self.infer.arena);
-            let eff = self
-                .infer
-                .arena
-                .intern_effect_row(ArenaEffectRow::from_command_io_caps(
-                    &sig.io_caps,
-                    Some(EffectOrigin {
-                        call: Arc::from(spec.name.as_str()),
-                        pos,
-                    }),
-                ));
+            for scope in self.with_spec_scopes.iter_mut().rev() {
+                if let Some(sites) = scope.get_mut(&spec.name) {
+                    sites.push((params.clone(), ret, pos));
+                    break;
+                }
+            }
+            let eff =
+                self.infer
+                    .arena
+                    .intern_effect_row(ArenaEffectRow::from_command_io_caps_for_op(
+                        &spec.name,
+                        &sig.io_caps,
+                        Some(EffectOrigin {
+                            call: Arc::from(spec.name.as_str()),
+                            pos,
+                        }),
+                    ));
             let fn_ty = self.infer.arena.intern_fn(&params, ret, eff);
             stack.push(ExprFrame::CallFinish(CallFinishKind::Specialized {
                 fn_ty,
@@ -5663,6 +5959,7 @@ mod tests {
             commands: &[],
             specialized_commands: &[],
             used_specialized_commands: BTreeSet::new(),
+            with_spec_scopes: Vec::new(),
             pipe_sources: &[],
             pure_fns: &[],
             externs: &[],

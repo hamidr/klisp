@@ -105,6 +105,8 @@ mod value_eq_tests;
 mod value_text_tests;
 #[cfg(all(test, any(feature = "modules", feature = "include")))]
 mod visibility_tests;
+#[cfg(test)]
+mod with_handler_tests;
 
 pub use artifact::{
     artifact_expanded_text, artifact_expanded_text_with, artifact_fallback_info,
@@ -348,8 +350,14 @@ impl EffectBuilder {
         F: Fn(&SpecializedCall<'_>) -> Result<CommandSig, String> + Send + Sync + 'static,
     {
         let effect_name = self.effect_name.clone();
-        self.dialect = self.dialect.specialized_command(op_name, move |call| {
-            resolver(call).map(|sig| sig.with_io_capability(effect_name.clone()))
+        let mut caps = std::collections::BTreeSet::new();
+        caps.insert(effect_name.clone());
+        Arc::make_mut(&mut self.dialect.specialized_commands).push(io::SpecializedCommand {
+            name: op_name.into(),
+            resolver: Arc::new(move |call| {
+                resolver(call).map(|sig| sig.with_io_capability(effect_name.clone()))
+            }),
+            effect_caps: Some(caps),
         });
         self
     }
@@ -484,6 +492,7 @@ impl Dialect {
         Arc::make_mut(&mut self.specialized_commands).push(io::SpecializedCommand {
             name: name.into(),
             resolver: Arc::new(resolver),
+            effect_caps: None,
         });
         self
     }

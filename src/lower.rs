@@ -7,7 +7,7 @@ use crate::ir::DefSigIr;
 use crate::ir::{
     hint_is_key, resolve_hint_into_arena, AliasMeta, EnumId, ExprId, ExprNode, HintId, HintNode,
     IrArena, LambdaId, LambdaNode, MatchArm, ParamNode, PatId, PatNode, ResolvedAlias,
-    ResolvedTypes, SigEffectRowId, SigEffectRowNode, StrId, TypeDefEntry,
+    ResolvedTypes, SigEffectRowId, SigEffectRowNode, StrId, TypeDefEntry, WithHandler,
 };
 use crate::syntax::{format_syntax, SymbolOrigin, Syntax, SyntaxKind};
 use crate::types::TypeArena;
@@ -346,6 +346,7 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
     "fail",
     "recover",
     "finally",
+    "with",
     "?",
     "and",
     "or",
@@ -3383,6 +3384,10 @@ enum ExprTask<'a> {
     BuildIf(Pos),
     BuildFail(Pos),
     BuildFinally(Pos),
+    BuildWith {
+        pos: Pos,
+        ops: Vec<(StrId, Pos)>,
+    },
     BuildTry(Pos),
     BuildLazy(Pos),
     BuildDecode {
@@ -3888,6 +3893,30 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     let body = self.expr_stack.pop().expect("finally body");
                     self.expr_stack
                         .push(self.ir.push_expr(ExprNode::Finally { body, cleanup }, pos));
+                }
+                ExprTask::BuildWith { pos, ops } => {
+                    let body = self.expr_stack.pop().expect("with body");
+                    let n = ops.len();
+                    let start = self.expr_stack.len() - n;
+                    let handler_exprs: Vec<ExprId> = self.expr_stack.drain(start..).collect();
+                    let handlers: Vec<WithHandler> = ops
+                        .into_iter()
+                        .zip(handler_exprs)
+                        .map(|((op, op_pos), handler)| WithHandler {
+                            op,
+                            op_pos,
+                            handler,
+                        })
+                        .collect();
+                    let (handlers_start, handlers_len) = self.ir.push_with_handler_slice(&handlers);
+                    self.expr_stack.push(self.ir.push_expr(
+                        ExprNode::With {
+                            handlers_start,
+                            handlers_len,
+                            body,
+                        },
+                        pos,
+                    ));
                 }
                 ExprTask::BuildTry(pos) => {
                     let arg = self.expr_stack.pop().expect("try arg");
@@ -4888,6 +4917,82 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     stack.push(ExprTask::BuildFinally(pos));
                     stack.push(ExprTask::Visit(*cleanup));
                     stack.push(ExprTask::Visit(*expr));
+                    return Ok(());
+                }
+                "with" => {
+                    let [bindings, body_items @ ..] = rest else {
+                        return Err(Diagnostic::new(
+                            "with takes a handler vector and at least one body form",
+                            pos,
+                        ));
+                    };
+                    if body_items.is_empty() {
+                        return Err(Diagnostic::new(
+                            "with takes a handler vector and at least one body form",
+                            pos,
+                        ));
+                    }
+                    forbid_hint(bindings)?;
+                    if bindings.quoted {
+                        return Err(Diagnostic::new(
+                            "the with handler vector cannot be quoted",
+                            bindings.node.pos,
+                        ));
+                    }
+                    let SyntaxKind::Vector(nodes) = &bindings.node.kind else {
+                        return Err(Diagnostic::new(
+                            "with needs a handler vector like [op (fn [...] ...)]",
+                            bindings.node.pos,
+                        ));
+                    };
+                    let pairs = items_with_mode(
+                        nodes,
+                        &mut self.ir,
+                        self.aliases,
+                        self.reserved.source,
+                        self.permissive,
+                    )?;
+                    if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
+                        return Err(Diagnostic::new(
+                            "with handlers come in one or more operation and function pairs",
+                            bindings.node.pos,
+                        ));
+                    }
+                    let mut ops: Vec<(StrId, Pos)> = Vec::with_capacity(pairs.len() / 2);
+                    let mut seen_ops: BTreeSet<StrId> = BTreeSet::new();
+                    let mut handler_exprs: Vec<Item<'s>> = Vec::with_capacity(pairs.len() / 2);
+                    for &[op_item, fn_item] in pairs.as_chunks::<2>().0 {
+                        forbid_hint(&op_item)?;
+                        if op_item.quoted {
+                            return Err(Diagnostic::new(
+                                "with operation name cannot be quoted",
+                                op_item.node.pos,
+                            ));
+                        }
+                        let SyntaxKind::Symbol(op_name) = &op_item.node.kind else {
+                            return Err(Diagnostic::new(
+                                "with handler key must be an operation symbol",
+                                op_item.node.pos,
+                            ));
+                        };
+                        let op_id = self.ir.intern_arc_str(Arc::clone(op_name));
+                        if !seen_ops.insert(op_id) {
+                            return Err(Diagnostic::new(
+                                format!("duplicate handler for operation `{op_name}` in with"),
+                                op_item.node.pos,
+                            ));
+                        }
+                        if let Some(free) = &mut self.free_symbols {
+                            free.insert(op_name.to_string());
+                        }
+                        ops.push((op_id, op_item.node.pos));
+                        handler_exprs.push(fn_item);
+                    }
+                    stack.push(ExprTask::BuildWith { pos, ops });
+                    self.push_body_tasks(body_items, stack);
+                    for fn_item in handler_exprs.into_iter().rev() {
+                        stack.push(ExprTask::Visit(fn_item));
+                    }
                     return Ok(());
                 }
                 "?" => {

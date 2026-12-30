@@ -1109,6 +1109,7 @@ pub type CommandSpecializer =
 pub(crate) struct SpecializedCommand {
     pub(crate) name: String,
     pub(crate) resolver: Arc<CommandSpecializer>,
+    pub(crate) effect_caps: Option<BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for SpecializedCommand {

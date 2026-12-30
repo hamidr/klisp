@@ -203,6 +203,13 @@ pub(crate) struct MatchArm {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WithHandler {
+    pub(crate) op: StrId,
+    pub(crate) op_pos: Pos,
+    pub(crate) handler: ExprId,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExprNode {
     Int(i64),
     Float(u64),
@@ -250,6 +257,11 @@ pub(crate) enum ExprNode {
     Finally {
         body: ExprId,
         cleanup: ExprId,
+    },
+    With {
+        handlers_start: u32,
+        handlers_len: u32,
+        body: ExprId,
     },
     Try(ExprId),
     Call {
@@ -372,6 +384,7 @@ pub(crate) struct IrArena {
     pat_expr_pool: Vec<(PatId, ExprId)>,
     match_arm_pool: Vec<MatchArm>,
     field_expr_pool: Vec<(StrId, ExprId)>,
+    with_handler_pool: Vec<WithHandler>,
     lambdas: Vec<LambdaNode>,
     params: Vec<ParamNode>,
 
@@ -416,6 +429,7 @@ impl IrArena {
             pat_expr_pool: Vec::new(),
             match_arm_pool: Vec::new(),
             field_expr_pool: Vec::new(),
+            with_handler_pool: Vec::new(),
             lambdas: Vec::new(),
             params: Vec::new(),
             pats: Vec::new(),
@@ -447,6 +461,7 @@ impl IrArena {
             .saturating_add(ir_vec_bytes(&self.pat_expr_pool))
             .saturating_add(ir_vec_bytes(&self.match_arm_pool))
             .saturating_add(ir_vec_bytes(&self.field_expr_pool))
+            .saturating_add(ir_vec_bytes(&self.with_handler_pool))
             .saturating_add(ir_vec_bytes(&self.lambdas))
             .saturating_add(ir_vec_bytes(&self.params))
             .saturating_add(ir_vec_bytes(&self.pats))
@@ -679,6 +694,20 @@ impl IrArena {
     pub(crate) fn field_expr_slice(&self, start: u32, len: u32) -> &[(StrId, ExprId)] {
         let s = start as usize;
         &self.field_expr_pool[s..s + len as usize]
+    }
+
+    pub(crate) fn push_with_handler_slice(&mut self, items: &[WithHandler]) -> (u32, u32) {
+        let start =
+            u32::try_from(self.with_handler_pool.len()).expect("with handler pool overflow");
+        let len = u32::try_from(items.len()).expect("with handler slice too large");
+        self.with_handler_pool.extend_from_slice(items);
+        (start, len)
+    }
+
+    #[inline]
+    pub(crate) fn with_handler_slice(&self, start: u32, len: u32) -> &[WithHandler] {
+        let s = start as usize;
+        &self.with_handler_pool[s..s + len as usize]
     }
 
     pub(crate) fn push_params(&mut self, items: &[ParamNode]) -> (u32, u32) {
@@ -2005,9 +2034,11 @@ pub(crate) fn resolve_type_defs_on_arena(
                                 .collect();
                             let row = crate::types::ArenaEffectRow {
                                 io_untagged: eff_node.io_untagged,
+                                io_opaque_caps: io_caps.clone(),
                                 io_caps,
                                 io_origin: None,
                                 io_cap_origins: BTreeMap::new(),
+                                io_cap_ops: BTreeMap::new(),
                                 fails: fail_tys
                                     .into_iter()
                                     .map(|ty| crate::types::ArenaFailEffect { ty, origin: None })
@@ -2341,9 +2372,11 @@ pub(crate) fn resolve_hint_into_arena(
                             .collect();
                         let row = crate::types::ArenaEffectRow {
                             io_untagged: eff_node.io_untagged,
+                            io_opaque_caps: io_caps.clone(),
                             io_caps,
                             io_origin: None,
                             io_cap_origins: BTreeMap::new(),
+                            io_cap_ops: BTreeMap::new(),
                             fails: fail_tys
                                 .into_iter()
                                 .map(|ty| crate::types::ArenaFailEffect { ty, origin: None })

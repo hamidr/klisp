@@ -2318,6 +2318,29 @@ impl Compiler<'_> {
                     is_tail: false,
                 });
             }
+            ExprNode::With {
+                handlers_start,
+                handlers_len,
+                body,
+            } => {
+                let discard_slot = self.alloc_slot(pos);
+                stack.push(EmitTask::Expr { id: body, is_tail });
+                for h in self
+                    .ir
+                    .with_handler_slice(handlers_start, handlers_len)
+                    .iter()
+                    .rev()
+                {
+                    stack.push(EmitTask::EmitOp {
+                        op: Op::StoreLocal(discard_slot),
+                        pos,
+                    });
+                    stack.push(EmitTask::Expr {
+                        id: h.handler,
+                        is_tail: false,
+                    });
+                }
+            }
             ExprNode::Try(inner) => {
                 stack.push(EmitTask::EmitOp {
                     op: Op::TryOption,
@@ -2928,6 +2951,20 @@ fn collect_lambda_captures(
                 ExprNode::Finally { body, cleanup } => {
                     stack.push(CapTask::Expr(cleanup));
                     stack.push(CapTask::Expr(body));
+                }
+                ExprNode::With {
+                    handlers_start,
+                    handlers_len,
+                    body,
+                } => {
+                    stack.push(CapTask::Expr(body));
+                    for h in ir
+                        .with_handler_slice(handlers_start, handlers_len)
+                        .iter()
+                        .rev()
+                    {
+                        stack.push(CapTask::Expr(h.handler));
+                    }
                 }
                 ExprNode::Call {
                     args_start: start,
