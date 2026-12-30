@@ -197,6 +197,13 @@ limits. Builder methods:
 - `io_capability(name)` / `CommandSig::with_io_capability(name)`: registers
   host-defined IO capability tags (validated as klisp symbols; rejected on
   `pipe_source` and `pure_fn`).
+- `effect(name, |e| e.op(...).specialized_op(...))`: registers a named host
+  effect grouping an IO capability tag (`name`) and its operations via
+  `EffectBuilder`. Automatically registers `name` in `io_capabilities` and
+  attaches `name` to every operation registered through `EffectBuilder::op` and
+  `EffectBuilder::specialized_op` (preserving any extra capabilities).
+  Operations remain directly addressable by their registered names in scripts,
+  `(with [op fn-expr ...] body...)` handlers, `StepResult`, and `Journal`.
   Parameter and return constraints unify during type inference so mismatches
   report source-precise `Diagnostic` positions at the offending expression;
   effect policies check after effect-row generalization.

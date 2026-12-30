@@ -298,12 +298,77 @@ static void given_opaque_dyn_codec_when_registered_in_cpp_then_decode_and_encode
   CHECK(!OK(bad_out.is_ok()));
 }
 
+static void given_named_effects_when_registered_in_cpp_then_with_handlers_and_artifacts_work() {
+  CHECK(klisp::header_abi_version == 18);
+  CHECK(klisp::abi_version() == 18);
+  CHECK(klisp::abi_matches());
+
+  DialectBuilder builder = OK(DialectBuilder::create());
+  klisp::Type int_t = OK(klisp::Type::integer());
+  klisp::Type text_t = OK(klisp::Type::text());
+  klisp::Type unit_t = OK(klisp::Type::unit());
+
+  OK(builder.effect("db/read", [&](klisp::EffectBuilder &e) -> klisp::result<void> {
+    if (auto r = e.op("db/fetch", {int_t}, text_t); !r) {
+      return r;
+    }
+    return e.op("db/count", {}, int_t);
+  }));
+  OK(builder.effect("audit"));
+  OK(builder.effect_op("audit", "audit/log", {text_t}, unit_t));
+
+  auto bad_eff = builder.effect("io");
+  CHECK(!bad_eff && bad_eff.error().kind() == ErrorKind::InvalidArgument);
+  auto bad_op = builder.effect_op("fail", "bad/op", {}, unit_t);
+  CHECK(!bad_op && bad_op.error().kind() == ErrorKind::InvalidArgument);
+
+  Dialect dialect = OK(builder.build());
+
+  CompiledFn pure_with = OK(klisp::declare_with(
+      dialect, "pure_with",
+      "(fn [^int id] (with [db/fetch (fn [^int _] \"mock\")] (db/fetch id)))"));
+  klisp::Signature pure_sig = OK(pure_with.signature());
+  CHECK(!OK(pure_sig.io()));
+  Value pure_out = OK(pure_with.call({OK(Value::integer(7))}).result);
+  CHECK(OK(pure_out.as_text()) == "mock");
+
+  CompiledFn partial_with = OK(klisp::declare_with(
+      dialect, "partial_with",
+      "(fn [^int id] (with [db/fetch (fn [^int _] \"mock\")] (let [v (db/fetch id)] (audit/log v) (db/fetch id))))"));
+  klisp::Signature partial_sig = OK(partial_with.signature());
+  CHECK(OK(partial_sig.io()));
+  CHECK(!OK(partial_sig.io_untagged()));
+  CHECK(OK(partial_sig.io_capability_count()) == 1);
+  CHECK(OK(partial_sig.io_capability(0)) == "audit");
+
+  std::string art_text = OK(partial_with.to_artifact_text());
+  CHECK(art_text.find(":version 6") != std::string::npos);
+  CompiledFn restored = OK(CompiledFn::from_artifact_text(art_text));
+
+  klisp::Journal journal = OK(klisp::Journal::create());
+  klisp::IoCache cache = OK(klisp::IoCache::create());
+  std::vector<Value> args = {OK(Value::integer(7))};
+
+  klisp::StepResult step0 = OK(restored.step_cached(args, journal, cache).result);
+  CHECK(step0.kind == klisp::StepKind::Command);
+  CHECK(step0.command && step0.command->command.name == "audit/log");
+
+  std::string cache_text = OK(cache.to_text());
+  klisp::IoCache restored_cache = OK(klisp::IoCache::from_text(cache_text));
+  OK(journal.push("audit/log", {OK(Value::text("mock"))}, OK(Value::unit())));
+
+  klisp::StepResult step1 = OK(restored.step_cached(args, journal, restored_cache).result);
+  CHECK(step1.kind == klisp::StepKind::Done);
+  CHECK(step1.value && OK(step1.value->as_text()) == "mock");
+}
+
 int main() {
   RUN(given_builder_settings_when_built_then_the_dialect_reports_them);
   RUN(given_preludes_when_added_then_declarations_may_use_their_macros);
   RUN(given_reserved_names_when_user_source_binds_one_then_it_is_refused);
   RUN(given_commands_with_io_capabilities_when_declared_then_signature_reports_them);
   RUN(given_opaque_dyn_codec_when_registered_in_cpp_then_decode_and_encode_round_trip);
+  RUN(given_named_effects_when_registered_in_cpp_then_with_handlers_and_artifacts_work);
 #if defined(KLISP_FEATURE_INCLUDE)
   RUN(given_a_function_loader_when_source_includes_a_file_then_the_loader_answers);
   RUN(given_a_loader_that_refuses_when_source_includes_then_the_diagnostic_carries_its_message);

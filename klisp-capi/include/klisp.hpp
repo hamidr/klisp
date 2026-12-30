@@ -1904,6 +1904,32 @@ class PureCallCtx {
   klisp_pure_call_ctx *raw_;
 };
 
+/// Scoped helper for registering operations under one named host effect
+/// (`Dialect::effect` / `EffectBuilder::op`). Borrows the parent
+/// `DialectBuilder` and effect name; do not let it outlive the `effect(...)`
+/// call.
+class EffectBuilder {
+ public:
+  /// Registers an IO operation belonging to this effect group.
+  result<void> op(std::string_view op_name, const std::vector<Type> &params, const Type &ret) {
+    auto handles = detail::raws(params);
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_add_effect_op(builder_, effect_.data(), effect_.size(),
+                                            op_name.data(), op_name.size(), handles.data(),
+                                            handles.size(), ret.raw(), &error),
+        error);
+  }
+
+ private:
+  friend class DialectBuilder;
+  EffectBuilder(klisp_dialect_builder *builder, std::string_view effect) noexcept
+      : builder_(builder), effect_(effect) {}
+
+  klisp_dialect_builder *builder_;
+  std::string_view effect_;
+};
+
 /// A mutable dialect under construction (`klisp_dialect_builder`, Rust's
 /// `Dialect` builder). Move-only and not thread-safe. `build()` copies its
 /// current settings into a new `Dialect` and leaves it usable for variants.
@@ -2036,6 +2062,38 @@ class DialectBuilder
             raw(), name.data(), name.size(), handles.data(), handles.size(), ret.raw(),
             cap_arrays.data.data(), cap_arrays.lens.data(), capabilities.size(), &error),
         error);
+  }
+
+  /// Registers a named host effect capability (`Dialect::effect` /
+  /// `Dialect::io_capability`) with no operations yet.
+  result<void> effect(std::string_view name) {
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_add_effect(raw(), name.data(), name.size(), &error), error);
+  }
+
+  /// Registers a host IO operation belonging to the named effect `effect_name`.
+  result<void> effect_op(std::string_view effect_name, std::string_view op_name,
+                         const std::vector<Type> &params, const Type &ret) {
+    auto handles = detail::raws(params);
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_add_effect_op(raw(), effect_name.data(), effect_name.size(),
+                                            op_name.data(), op_name.size(), handles.data(),
+                                            handles.size(), ret.raw(), &error),
+        error);
+  }
+
+  /// Registers a named host effect `name` and invokes `build(EffectBuilder &)`
+  /// to register its operations. `build` returns `result<void>`.
+  template <typename F>
+  result<void> effect(std::string_view name, F &&build) {
+    result<void> added = effect(name);
+    if (!added) {
+      return added;
+    }
+    EffectBuilder group(raw(), name);
+    return build(group);
   }
 
   /// Registers the host pipe source `name` with its parameter and element types.

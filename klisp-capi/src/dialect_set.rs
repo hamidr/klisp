@@ -114,7 +114,7 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_prelude(
 }
 
 /// Adds klisp's core prelude (`->`, `->>`, `as->`, `some->`, `some->>`,
-/// `if-let`, `when-let`, `do`, `or-fail`, `try-opt`), as
+/// `if-let`, `when-let`, `do`, `when`, `for`, `or-fail`, `try-opt`), as
 /// `Dialect::with_core_prelude` does.
 ///
 /// # Safety
@@ -435,14 +435,7 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_command_with_capabilities(
             let caps = names_arg(caps, cap_lens, caps_len, "cap")?
                 .map(|cap| {
                     let (what, cap) = cap?;
-                    let cap = non_empty(cap, &what)?;
-                    klisp::Dialect::new()
-                        .io_capability(cap)
-                        .validate_io_capabilities()
-                        .map_err(|diag| {
-                            klisp_error::invalid_argument(format!("{what}: {}", diag.message))
-                        })?;
-                    Ok(cap.to_string())
+                    validate_io_capability(non_empty(cap, &what)?, &what)
                 })
                 .collect::<Result<Vec<_>, klisp_error>>()?;
             let sig = CommandSig::new(name, params, ret).with_io_capabilities(caps);
@@ -450,6 +443,105 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_command_with_capabilities(
             Ok(())
         })
     }
+}
+
+/// Registers a named host effect capability (`Dialect::effect` /
+/// `Dialect::io_capability`): its name is the `name_len` UTF-8 bytes at `name`,
+/// copied. Capability names must be valid klisp symbols (such as `db/read` or
+/// `net`) and must not collide with reserved effect tokens (`io`, `fail`, `|`).
+///
+/// Operations belonging to this effect can be registered with
+/// `klisp_dialect_builder_add_effect_op`. An empty, invalid UTF-8, or invalid
+/// capability name, or a null `builder`, returns `KLISP_STATUS_INVALID_ARGUMENT`
+/// and leaves the builder unchanged.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `name` is null or valid for reading `name_len` bytes. `out_error` is null
+/// or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_add_effect(
+    builder: *mut klisp_dialect_builder,
+    name: *const c_char,
+    name_len: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            let name = validate_io_capability(
+                non_empty(text_arg(name, name_len, "name")?, "name")?,
+                "name",
+            )?;
+            builder.update(|dialect| dialect.effect(name, |e| e));
+            Ok(())
+        })
+    }
+}
+
+/// Registers a host IO operation belonging to the named effect `effect_name`
+/// (`Dialect::effect` + `EffectBuilder::op`): `effect_name` is registered in
+/// the dialect's IO capabilities and attached to the operation's `io_caps`.
+/// The operation's name is the `op_name_len` UTF-8 bytes at `op_name`, its
+/// parameter types are the `len` types in `params` (`params` may be null when
+/// `len` is 0), and its return type is `ret`, all copied.
+///
+/// `effect_name` must be a valid IO capability symbol (not `io`, `fail`, or
+/// `|`). Parameter and return type rules match
+/// `klisp_dialect_builder_add_command`. Any invalid argument returns
+/// `KLISP_STATUS_INVALID_ARGUMENT` and leaves the builder unchanged.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `effect_name` is null or valid for reading `effect_name_len` bytes.
+/// `op_name` is null or valid for reading `op_name_len` bytes. `params` is
+/// null or valid for reading `len` pointers, each null or a live type handle.
+/// `ret` is null or a live type handle. `out_error` is null or valid for one
+/// write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_add_effect_op(
+    builder: *mut klisp_dialect_builder,
+    effect_name: *const c_char,
+    effect_name_len: usize,
+    op_name: *const c_char,
+    op_name_len: usize,
+    params: *const *const klisp_type,
+    len: usize,
+    ret: *const klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            let effect_name = validate_io_capability(
+                non_empty(
+                    text_arg(effect_name, effect_name_len, "effect_name")?,
+                    "effect_name",
+                )?,
+                "effect_name",
+            )?;
+            let op_name =
+                non_empty(text_arg(op_name, op_name_len, "op_name")?, "op_name")?.to_string();
+            let params = types_arg(params, len, "params")?
+                .iter()
+                .enumerate()
+                .map(|(index, param)| command_type(param, &format!("params[{index}]")))
+                .collect::<Result<Vec<_>, klisp_error>>()?;
+            let ret = command_type(&type_arg(ret, "ret")?, "ret")?;
+            builder.update(|dialect| {
+                dialect.effect(effect_name, |e| e.op(CommandSig::new(op_name, params, ret)))
+            });
+            Ok(())
+        })
+    }
+}
+
+fn validate_io_capability(cap: &str, what: &str) -> Result<String, klisp_error> {
+    klisp::Dialect::new()
+        .io_capability(cap)
+        .validate_io_capabilities()
+        .map_err(|diag| klisp_error::invalid_argument(format!("{what}: {}", diag.message)))?;
+    Ok(cap.to_string())
 }
 
 /// Registers a host pipe stream source (`Dialect::pipe_source`, `pipe`

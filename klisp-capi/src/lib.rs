@@ -96,6 +96,7 @@ pub use dialect_set::{
 };
 pub use dialect_set::{
     klisp_dialect_builder_add_command, klisp_dialect_builder_add_command_with_capabilities,
+    klisp_dialect_builder_add_effect, klisp_dialect_builder_add_effect_op,
     klisp_dialect_builder_add_opaque_type,
 };
 pub use dyn_codec::{

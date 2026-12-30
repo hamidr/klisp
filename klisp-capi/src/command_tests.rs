@@ -523,3 +523,325 @@ fn given_invalid_capabilities_when_adding_a_command_then_it_is_refused_and_nothi
     });
     assert_eq!(builder.build().dialect().commands().len(), 1);
 }
+
+fn add_effect(builder: &Builder, name: &str, error: *mut *mut klisp_error) -> klisp_status {
+    unsafe {
+        klisp_dialect_builder_add_effect(builder.ptr(), name.as_ptr().cast(), name.len(), error)
+    }
+}
+
+fn add_effect_op(
+    builder: &Builder,
+    effect: &str,
+    op: &str,
+    params: &[&Ty],
+    ret: &Ty,
+    error: *mut *mut klisp_error,
+) -> klisp_status {
+    let pointers: Vec<*const klisp_type> = params.iter().map(|param| param.ptr()).collect();
+    unsafe {
+        klisp_dialect_builder_add_effect_op(
+            builder.ptr(),
+            effect.as_ptr().cast(),
+            effect.len(),
+            op.as_ptr().cast(),
+            op.len(),
+            pointers.as_ptr(),
+            pointers.len(),
+            ret.ptr(),
+            error,
+        )
+    }
+}
+
+#[test]
+fn given_named_effects_and_ops_when_registered_then_capabilities_and_with_handlers_work() {
+    use crate::artifact::{
+        klisp_compiled_fn_from_artifact_text, klisp_compiled_fn_to_artifact_text,
+    };
+    use crate::call::klisp_compiled_fn_call;
+    use crate::compiled_fn::{klisp_compiled_fn, klisp_compiled_fn_free};
+    use crate::io_cache::{
+        klisp_io_cache_free, klisp_io_cache_from_text, klisp_io_cache_new, klisp_io_cache_to_text,
+    };
+    use crate::journal::{klisp_journal_free, klisp_journal_new, klisp_journal_push};
+    use crate::status::KLISP_STATUS_OK;
+    use crate::step::klisp_compiled_fn_step_cached;
+    use crate::step_outcome::{
+        KLISP_STEP_KIND_COMMAND, KLISP_STEP_KIND_DONE, klisp_step_outcome_free,
+        klisp_step_outcome_get_command_name, klisp_step_outcome_get_kind,
+        klisp_step_outcome_get_value,
+    };
+    use crate::string::{klisp_string, klisp_string_free, klisp_string_get_text};
+    use crate::value::klisp_value_free;
+    use crate::value_get::klisp_value_get_text;
+    use crate::value_new::{klisp_value_new_int, klisp_value_new_text, klisp_value_new_unit};
+
+    let builder = Builder::new();
+    let (int, text, unit) = (ty(TypeNode::Int), ty(TypeNode::Text), ty(TypeNode::Unit));
+
+    succeeds(|error| add_effect(&builder, "audit", error));
+    succeeds(|error| add_effect_op(&builder, "db/read", "db/fetch", &[&int], &text, error));
+    succeeds(|error| add_effect_op(&builder, "db/read", "db/count", &[], &int, error));
+    succeeds(|error| add_effect_op(&builder, "audit", "audit/log", &[&text], &unit, error));
+
+    let built = builder.build();
+    assert!(built.dialect().io_capabilities().contains("db/read"));
+    assert!(built.dialect().io_capabilities().contains("audit"));
+
+    assert_eq!(
+        declared_signature(&built, "(fn [^int id] (db/fetch id))"),
+        Ok("(int) -> text ! {db/read}".to_string())
+    );
+    assert_eq!(
+        declared_signature(
+            &built,
+            "(fn [^int id] (with [db/fetch (fn [^int _] \"mock\")] (db/fetch id)))"
+        ),
+        Ok("(int) -> text".to_string())
+    );
+    assert_eq!(
+        declared_signature(
+            &built,
+            "(fn [^int id] (with [db/fetch (fn [^int _] \"mock\")] (let [v (db/fetch id)] (audit/log v) v)))"
+        ),
+        Ok("(int) -> text ! {audit}".to_string())
+    );
+
+    let pure_fn = declared_with(
+        &built,
+        "pure_with",
+        b"(fn [^int id] (with [db/fetch (fn [^int n] (if (= n 1) \"one\" \"other\"))] (db/fetch id)))",
+    )
+    .expect("pure with declares");
+
+    unsafe {
+        let mut arg_val = ptr::null_mut();
+        assert_eq!(
+            klisp_value_new_int(1, &mut arg_val, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        let args = [arg_val.cast_const()];
+        let mut out_val = ptr::null_mut();
+        let mut fuel_used = 0u64;
+        assert_eq!(
+            klisp_compiled_fn_call(
+                pure_fn.0,
+                args.as_ptr(),
+                1,
+                ptr::null(),
+                &mut out_val,
+                &mut fuel_used,
+                ptr::null_mut(),
+            ),
+            KLISP_STATUS_OK
+        );
+        let mut txt_ptr = ptr::null();
+        let mut txt_len = 0usize;
+        assert_eq!(
+            klisp_value_get_text(out_val, &mut txt_ptr, &mut txt_len, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        let out_str =
+            std::str::from_utf8(std::slice::from_raw_parts(txt_ptr.cast(), txt_len)).unwrap();
+        assert_eq!(out_str, "one");
+        klisp_value_free(out_val);
+
+        let partial_fn = declared_with(
+            &built,
+            "partial_with",
+            b"(fn [^int id] (with [db/fetch (fn [^int _] \"mocked\")] (let [v (db/fetch id)] (audit/log v) (db/fetch id))))",
+        )
+        .expect("partial with declares");
+
+        let mut art_str: *mut klisp_string = ptr::null_mut();
+        assert_eq!(
+            klisp_compiled_fn_to_artifact_text(partial_fn.0, &mut art_str, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        let mut art_ptr = ptr::null();
+        let mut art_len = 0usize;
+        klisp_string_get_text(art_str, &mut art_ptr, &mut art_len);
+        let art_text =
+            std::str::from_utf8(std::slice::from_raw_parts(art_ptr.cast(), art_len)).unwrap();
+        assert!(art_text.contains(":version 6"));
+
+        let mut restored_fn: *mut klisp_compiled_fn = ptr::null_mut();
+        assert_eq!(
+            klisp_compiled_fn_from_artifact_text(
+                art_ptr,
+                art_len,
+                &mut restored_fn,
+                ptr::null_mut(),
+            ),
+            KLISP_STATUS_OK
+        );
+        klisp_string_free(art_str);
+
+        let mut journal = ptr::null_mut();
+        let mut cache = ptr::null_mut();
+        assert_eq!(
+            klisp_journal_new(&mut journal, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_io_cache_new(&mut cache, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+
+        let mut step0 = ptr::null_mut();
+        assert_eq!(
+            klisp_compiled_fn_step_cached(
+                restored_fn,
+                args.as_ptr(),
+                1,
+                journal,
+                cache,
+                ptr::null(),
+                0,
+                &mut step0,
+                &mut fuel_used,
+                ptr::null_mut(),
+            ),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(klisp_step_outcome_get_kind(step0), KLISP_STEP_KIND_COMMAND);
+        let mut cmd_ptr = ptr::null();
+        let mut cmd_len = 0usize;
+        assert_eq!(
+            klisp_step_outcome_get_command_name(step0, &mut cmd_ptr, &mut cmd_len, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        let cmd_name =
+            std::str::from_utf8(std::slice::from_raw_parts(cmd_ptr.cast(), cmd_len)).unwrap();
+        assert_eq!(cmd_name, "audit/log");
+        klisp_step_outcome_free(step0);
+
+        let mut cache_str: *mut klisp_string = ptr::null_mut();
+        assert_eq!(
+            klisp_io_cache_to_text(cache, &mut cache_str, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        let mut c_ptr = ptr::null();
+        let mut c_len = 0usize;
+        klisp_string_get_text(cache_str, &mut c_ptr, &mut c_len);
+        let mut restored_cache = ptr::null_mut();
+        assert_eq!(
+            klisp_io_cache_from_text(c_ptr, c_len, &mut restored_cache, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        klisp_string_free(cache_str);
+        klisp_io_cache_free(cache);
+
+        let mut log_arg = ptr::null_mut();
+        let mut unit_val = ptr::null_mut();
+        assert_eq!(
+            klisp_value_new_text(b"mocked".as_ptr().cast(), 6, &mut log_arg, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_value_new_unit(&mut unit_val, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        let log_args = [log_arg.cast_const()];
+        assert_eq!(
+            klisp_journal_push(
+                journal,
+                b"audit/log".as_ptr().cast(),
+                9,
+                log_args.as_ptr(),
+                1,
+                unit_val,
+                ptr::null_mut(),
+            ),
+            KLISP_STATUS_OK
+        );
+        klisp_value_free(log_arg);
+        klisp_value_free(unit_val);
+
+        let mut step1 = ptr::null_mut();
+        assert_eq!(
+            klisp_compiled_fn_step_cached(
+                restored_fn,
+                args.as_ptr(),
+                1,
+                journal,
+                restored_cache,
+                ptr::null(),
+                fuel_used,
+                &mut step1,
+                &mut fuel_used,
+                ptr::null_mut(),
+            ),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(klisp_step_outcome_get_kind(step1), KLISP_STEP_KIND_DONE);
+        let mut done_val = ptr::null_mut();
+        assert_eq!(
+            klisp_step_outcome_get_value(step1, &mut done_val, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_value_get_text(done_val, &mut txt_ptr, &mut txt_len, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        let done_str =
+            std::str::from_utf8(std::slice::from_raw_parts(txt_ptr.cast(), txt_len)).unwrap();
+        assert_eq!(done_str, "mocked");
+
+        klisp_value_free(done_val);
+        klisp_step_outcome_free(step1);
+        klisp_io_cache_free(restored_cache);
+        klisp_journal_free(journal);
+        klisp_compiled_fn_free(restored_fn);
+        klisp_value_free(arg_val);
+    }
+}
+
+#[test]
+fn given_invalid_effect_arguments_when_registering_then_they_are_refused_without_mutating_builder()
+{
+    let builder = Builder::new();
+    let unit = ty(TypeNode::Unit);
+
+    assert_eq!(
+        refused(|error| unsafe {
+            klisp_dialect_builder_add_effect(ptr::null_mut(), b"db".as_ptr().cast(), 2, error)
+        }),
+        "builder is null"
+    );
+    assert_eq!(
+        refused(|error| add_effect(&builder, "", error)),
+        "name is empty"
+    );
+    for invalid in ["io", "fail", "|", "a/b/c"] {
+        let msg = refused(|error| add_effect(&builder, invalid, error));
+        assert!(msg.contains("invalid IO capability"), "got: {msg}");
+        let op_msg = refused(|error| add_effect_op(&builder, invalid, "op", &[], &unit, error));
+        assert!(op_msg.contains("invalid IO capability"), "got: {op_msg}");
+    }
+    assert_eq!(
+        refused(|error| add_effect_op(&builder, "db/read", "", &[], &unit, error)),
+        "op_name is empty"
+    );
+    assert_eq!(
+        refused(|error| unsafe {
+            klisp_dialect_builder_add_effect_op(
+                builder.ptr(),
+                b"db/read".as_ptr().cast(),
+                7,
+                b"db/get".as_ptr().cast(),
+                6,
+                ptr::null(),
+                0,
+                ptr::null(),
+                error,
+            )
+        }),
+        "ret is null"
+    );
+
+    let built = builder.build();
+    assert!(built.dialect().io_capabilities().is_empty());
+    assert!(built.dialect().commands().is_empty());
+}

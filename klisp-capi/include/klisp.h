@@ -19,7 +19,7 @@
  * klisp's minor version, since any minor release may break the ABI. Compare
  * it with `klisp_abi_version()` and refuse to run on a mismatch.
  */
-#define KLISP_ABI_VERSION 17
+#define KLISP_ABI_VERSION 18
 
 /**
  * The minimum host thread stack size, in bytes, for calling klisp in a
@@ -1960,7 +1960,7 @@ klisp_status klisp_dialect_builder_add_prelude(klisp_dialect_builder *builder,
 
 /**
  * Adds klisp's core prelude (`->`, `->>`, `as->`, `some->`, `some->>`,
- * `if-let`, `when-let`, `do`, `or-fail`, `try-opt`), as
+ * `if-let`, `when-let`, `do`, `when`, `for`, `or-fail`, `try-opt`), as
  * `Dialect::with_core_prelude` does.
  *
  * # Safety
@@ -2170,6 +2170,60 @@ klisp_status klisp_dialect_builder_add_command_with_capabilities(klisp_dialect_b
                                                                  const size_t *cap_lens,
                                                                  size_t caps_len,
                                                                  klisp_error **out_error);
+
+/**
+ * Registers a named host effect capability (`Dialect::effect` /
+ * `Dialect::io_capability`): its name is the `name_len` UTF-8 bytes at `name`,
+ * copied. Capability names must be valid klisp symbols (such as `db/read` or
+ * `net`) and must not collide with reserved effect tokens (`io`, `fail`, `|`).
+ *
+ * Operations belonging to this effect can be registered with
+ * `klisp_dialect_builder_add_effect_op`. An empty, invalid UTF-8, or invalid
+ * capability name, or a null `builder`, returns `KLISP_STATUS_INVALID_ARGUMENT`
+ * and leaves the builder unchanged.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `name` is null or valid for reading `name_len` bytes. `out_error` is null
+ * or valid for one write.
+ */
+klisp_status klisp_dialect_builder_add_effect(klisp_dialect_builder *builder,
+                                              const char *name,
+                                              size_t name_len,
+                                              klisp_error **out_error);
+
+/**
+ * Registers a host IO operation belonging to the named effect `effect_name`
+ * (`Dialect::effect` + `EffectBuilder::op`): `effect_name` is registered in
+ * the dialect's IO capabilities and attached to the operation's `io_caps`.
+ * The operation's name is the `op_name_len` UTF-8 bytes at `op_name`, its
+ * parameter types are the `len` types in `params` (`params` may be null when
+ * `len` is 0), and its return type is `ret`, all copied.
+ *
+ * `effect_name` must be a valid IO capability symbol (not `io`, `fail`, or
+ * `|`). Parameter and return type rules match
+ * `klisp_dialect_builder_add_command`. Any invalid argument returns
+ * `KLISP_STATUS_INVALID_ARGUMENT` and leaves the builder unchanged.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `effect_name` is null or valid for reading `effect_name_len` bytes.
+ * `op_name` is null or valid for reading `op_name_len` bytes. `params` is
+ * null or valid for reading `len` pointers, each null or a live type handle.
+ * `ret` is null or a live type handle. `out_error` is null or valid for one
+ * write.
+ */
+klisp_status klisp_dialect_builder_add_effect_op(klisp_dialect_builder *builder,
+                                                 const char *effect_name,
+                                                 size_t effect_name_len,
+                                                 const char *op_name,
+                                                 size_t op_name_len,
+                                                 const klisp_type *const *params,
+                                                 size_t len,
+                                                 const klisp_type *ret,
+                                                 klisp_error **out_error);
 
 /**
  * Registers a host pipe stream source (`Dialect::pipe_source`, `pipe`

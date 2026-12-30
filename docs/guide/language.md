@@ -709,13 +709,15 @@ assert_eq!(out.result.unwrap(), Value::Int(10));
 klisp tracks three fixed effects in inferred effect rows:
 
 - **`io` and host-defined IO capabilities**: performed by calling registered
-  host commands and answered only by the host. Commands tagged by the host with
-  capability names (such as `db/read` or `db/write`) infer those capabilities
-  directly as first-class effects (`! {db/read}`, `! {db/read, db/write}`),
-  while untagged commands and pipe terminals infer unrestricted `io` (`! {io}`).
-  In `defsig`, `! #{db/read}` restricts the body to `db/read` (rejecting
-  `db/write`, untagged `io`, and unknown effect names), while `! #{io}` accepts
-  any host IO.
+  host commands and answered either by an enclosing `(with [op fn-expr ...]
+  body...)` handler or by the host via `StepResult`. Commands tagged by the
+  host with capability names (via `Dialect::effect` or
+  `CommandSig::with_io_capability`, such as `db/read` or `db/write`) infer
+  those capabilities directly as first-class effects (`! {db/read}`,
+  `! {db/read, db/write}`), while untagged commands and pipe terminals infer
+  unrestricted `io` (`! {io}`). In `defsig`, `! #{db/read}` restricts the body
+  to `db/read` (rejecting `db/write`, untagged `io`, and unknown effect names),
+  while `! #{io}` accepts any host IO.
 - **`fail E`**: raised by `(fail expr)` for any boundary-typed value `E`
   (`defdata` tagged unions are recommended for structured domain errors, and
   `text` is also valid). Unhandled failures reach the host as
@@ -738,6 +740,15 @@ callbacks:
 
 ### Core forms and `STANDARD_PRELUDE` macros
 
+- **`(with [op fn-expr ...] body...)`**: installs scoped, one-shot,
+  tail-resumptive handlers for host IO operations with an implicit `do` in
+  `body...`. Each handled operation is discharged from `body`'s synchronous
+  effect row (removing capability `E` once no unhandled op of `E` remains;
+  failing closed across opaque `defsig`/`extern` boundaries), handler-closure
+  effects propagate outward, unhandled operations continue stepping to the
+  host, and returned closures/`lazy` thunks retain their own effect rows. On
+  `fail` or runtime error, active `with` frames unwind cleanly alongside
+  `recover` and `finally`.
 - **`(recover expr pat1 body1 pat2 body2 ...)`**: matches the failure value
   against `(pattern body)` clauses like `match` (including top-level
   `(or pat1 pat2 ...)` patterns). Success passes through

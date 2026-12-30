@@ -180,6 +180,113 @@ Hosts can tag commands with domain capability names (such as `"db/read"`,
   per call site (for example, `"db/read"` for `SELECT` and `"db/write"` for
   `DELETE`).
 
+## Named host effects (`Dialect::effect`) and scoped `with` handlers
+
+Hosts can group a capability tag and its operations into one named interface
+via `Dialect::effect("db/read", |e| e.op(...).specialized_op(...))`:
+
+- `Dialect::effect` automatically registers the effect name in
+  `Dialect::io_capabilities` and attaches it to every operation registered with
+  `EffectBuilder::op` or `EffectBuilder::specialized_op` (preserving any extra
+  capabilities already on the operation).
+- Operations keep their direct registered names (such as `db/fetch` or `fetch`)
+  matching `CommandSig::name`, `StepResult`, and `Journal` 1-to-1.
+
+Inside klisp code, `(with [op fn-expr ...] body...)` installs scoped, one-shot,
+tail-resumptive handlers for host operations (with an implicit `do` in
+`body...`):
+
+- **Per-op discharge and pure mocking**: each bound `op` is discharged from
+  `body`'s synchronous effect row, and a capability `E` leaves the row once no
+  unhandled op of `E` remains. A fully handled `with` expression types as pure
+  and runs directly through `CompiledFn::call` without host stepping. Across
+  opaque boundaries (`defsig` `! #{E}` or `Linker` extern `Signature`s), `E`
+  fails closed and requires covering all ops of `E` to discharge.
+- **Partial host fallback and `IoCache` durability**: operations not bound by
+  an enclosing `with` frame continue stepping to the Rust host via `StepResult`
+  unchanged, and active `with` handler frames are preserved inside `IoCache`
+  snapshots across host yields.
+- **Specialized ops (ADR-045)**: a `with` handler closure for a
+  `specialized_op` / `specialized_command` unifies against every resolved call
+  site of that op inside `body` at compile time, rejecting heterogeneous
+  schemas or opaque extern callees statically.
+- **Unwinding and escape safety**: `fail` remains handled by `recover` /
+  `or-fail` / `try-opt`; when `body` or a handler closure raises `fail` or a
+  runtime error, the VM pops active `with` frames cleanly as it unwinds through
+  `recover` and `finally`. Any effects performed by handler closures propagate
+  outward, and returned closures or `lazy` thunks retain their own effect rows
+  so effects cannot escape the `with` scope.
+
+```rust
+use klisp::{
+    declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, IoCache, Journal,
+    Limits, StepResult, Value, DEFAULT_FUEL,
+};
+
+let dialect = Dialect::new()
+    .effect("db/read", |e| {
+        e.op(CommandSig::new(
+            "db/fetch",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Text),
+        ))
+    })
+    .effect("audit", |e| {
+        e.op(CommandSig::new(
+            "audit/log",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::unit(),
+        ))
+    });
+
+// Fully handled `with` types as pure and runs via `call`.
+let mocked = declare_with(
+    &dialect,
+    "mocked",
+    r#"(fn [^int id]
+         (with [db/fetch (fn [^int _] "alice")]
+           (db/fetch id)))"#,
+)
+.expect("valid pure with handler");
+assert!(mocked.signature().effects.is_pure());
+assert_eq!(
+    mocked
+        .call(&[Value::Int(1)], &Limits::unbounded(DEFAULT_FUEL))
+        .result
+        .unwrap(),
+    Value::text("alice")
+);
+
+// Partially handled `with` discharges `db/read` while `audit` still steps to the host.
+let partial = declare_with(
+    &dialect,
+    "partial",
+    r#"(fn [^int id]
+         (with [db/fetch (fn [^int _] "alice")]
+           (let [name (db/fetch id)]
+             (audit/log name)
+             (db/fetch id))))"#,
+)
+.expect("valid partial with handler");
+assert_eq!(partial.signature().to_string(), "(int) -> text ! {audit}");
+
+let args = [Value::Int(1)];
+let mut journal = Journal::new();
+let mut cache = IoCache::new();
+let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+let step0 = partial.step_cached(&args, &journal, &mut cache, &limits);
+let StepResult::Command { index: 0, command } = step0.result.unwrap() else {
+    panic!("expected audit/log");
+};
+assert_eq!(command.name, "audit/log");
+journal.push(command.name, command.args, Value::Unit);
+
+let mut restored_cache = IoCache::from_text(&cache.to_text()).expect("valid cache");
+let step1 = partial.step_cached(&args, &journal, &mut restored_cache, &limits);
+assert_eq!(step1.result.unwrap(), StepResult::Done(Value::text("alice")));
+```
+
 ## Stepping modes
 
 `CompiledFn` offers two drivers, both bounded by `ChainLimits`:

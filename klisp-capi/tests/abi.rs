@@ -32,7 +32,7 @@ fn abi_version_tracks_the_crate_minor_while_on_0x() {
         "KLISP_ABI_VERSION ({KLISP_ABI_VERSION}) should match minor ({minor}) or next minor ({})",
         minor + 1
     );
-    assert_eq!(KLISP_ABI_VERSION, 17);
+    assert_eq!(KLISP_ABI_VERSION, 18);
 }
 
 #[test]
