@@ -3,6 +3,43 @@
 This guide lists breaking changes across `klisp`, `klisp-capi`, and
 `klisp-lazyflow` releases and how to migrate host code.
 
+## Upgrading to `0.18.0`
+
+### `klisp`
+
+- **Host-named effects, scoped `with` handlers, and core `when`/`for` (ADR-058)**:
+  - New `Dialect::effect` and `EffectBuilder` (`op`, `specialized_op`) group an
+    IO capability label and its operations in one builder call, automatically
+    attaching the capability to every operation in the group.
+  - New `(with [op fn-expr ...] body...)` scoped one-shot tail-resumptive
+    handler form intercepts handled commands across pure `call`/`call_batch`,
+    HOFs, tail calls, `lazy`, and stepped IO while unhandled commands fall back
+    to `StepResult`.
+  - `ArenaEffectRow` tracks invoked operations per capability so `with`
+    discharges handled operations (and removes a capability once all its
+    invoked operations are handled), failing closed across opaque `defsig` /
+    `extern` boundaries and preserving escaped closure/`lazy` effects.
+  - Promoted `unit`-returning, effect-polymorphic `when` and `for` macros to
+    `CORE_PRELUDE` (`prelude/core.klisp`) and `prelude/standard.klisp`.
+- **Artifact format bumped to version 6 (`ARTIFACT_VERSION = 6`) and `IoCache`
+  bumped to version 3 (`CACHE_VERSION = 3`)**:
+  - Artifacts now serialize `Op::PushWith` / `Op::PopWith`, and `IoCache`
+    snapshots preserve active `HandlerFrame::With` and `CallFrame::WithScope`
+    frames across host `StepResult` yields.
+  - Stored v5 artifacts fail `from_artifact_text*` with
+    `ArtifactError::UnsupportedVersion(5)` and upgrade automatically through
+    `recompile_artifact` / `recompile_artifact_with`; stored v2 `IoCache`
+    snapshots fail `IoCache::from_text` with
+    `ArtifactError::UnsupportedVersion(2)` and fall back to journal replay.
+
+### `klisp-capi`
+
+- **`KLISP_ABI_VERSION` bumped from `17` to `18`**:
+  - Added `klisp_dialect_builder_add_effect` and
+    `klisp_dialect_builder_add_effect_op`, plus `-fno-exceptions`-safe
+    `klisp::EffectBuilder`, `DialectBuilder::effect`, and
+    `DialectBuilder::effect_op` in `klisp.hpp`.
+
 ## Upgrading to `0.17.0`
 
 ### `klisp`

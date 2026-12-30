@@ -54,7 +54,7 @@ assert_eq!(restored.signature(), tier.signature());
 
 ```toml
 [dependencies]
-klisp = "0.17"
+klisp = "0.18"
 ```
 
 `io`, `macros`, and `pipe` are included in core. Optional features:
