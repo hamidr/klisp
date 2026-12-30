@@ -89,7 +89,7 @@ Reaching this objective satisfies the Demand by unifying capability tags and ope
 ## Tasks
 
 - [x] T1 Promote `when` and `for` (`unit`-returning, effect-polymorphic macros over `if`, `do`, `fold`) to `prelude/core.klisp` and `prelude/standard.klisp`, with unit tests across pure and effectful bodies
-- [ ] T2 Add `Dialect::effect` builder (`src/lib.rs`, `src/io.rs`) registering grouped capability + `op` + `specialized_op` commands with automatic `io_capabilities` attachment and validation, plus unit tests
+- [x] T2 Add `Dialect::effect` builder (`src/lib.rs`, `src/io.rs`) registering grouped capability + `op` + `specialized_op` commands with automatic `io_capabilities` attachment and validation, plus unit tests
 - [ ] T3 Lower `(with [op fn-expr ...] body...)` into IR (`src/ir.rs`, `src/lower.rs`, `src/macros.rs`), extend `ArenaEffectRow` (`src/types.rs`) with per-op tracking alongside `io_caps`, and implement `with` typing/discharge in `src/typer.rs` (including ADR-045 specialized op unification, opaque-boundary fail-closed discharge, and closure/`lazy` escape safety) (after: T2)
 - [ ] T4 Emit `with` bytecode ops (`src/bytecode.rs`, `size_of::<Op>() == 16`), add `HandlerFrame::With` (`src/eval.rs`), intercept `Callable::Command` call dispatch with tail-resumptive return and host `StepResult` fallback, and unwind cleanly on `fail`/runtime errors alongside `Recover`/`Finally` (after: T3)
 - [ ] T5 Bump `ARTIFACT_VERSION` to `6` and `CACHE_VERSION` to `3` (`src/artifact.rs`) to serialize `with` ops and preserve active `with` frames in `IoCache` snapshots, and verify `Linker` (`src/linker.rs`) merging and opaque extern fail-closed behavior (after: T4)

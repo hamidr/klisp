@@ -52,6 +52,8 @@ mod decode_tests;
 #[cfg(test)]
 mod dyn_val_tests;
 #[cfg(test)]
+mod effect_tests;
+#[cfg(test)]
 mod effects_tests;
 #[cfg(test)]
 mod extern_tests;
@@ -309,6 +311,47 @@ impl std::fmt::Debug for Dialect {
         s.field("contract", &self.contract);
         s.field("has_meta_contract", &self.meta_contract.is_some());
         s.finish()
+    }
+}
+
+/// Builder passed to [`Dialect::effect`] for registering operations grouped
+/// under one host-defined IO capability label.
+///
+/// Each operation registered via [`EffectBuilder::op`] or
+/// [`EffectBuilder::specialized_op`] keeps its direct registered command name
+/// and automatically receives the effect's capability label in its `io_caps`
+/// (preserving any additional capabilities already attached to the command).
+#[derive(Debug)]
+pub struct EffectBuilder {
+    dialect: Dialect,
+    effect_name: String,
+}
+
+impl EffectBuilder {
+    /// Registers a host IO command belonging to this effect group.
+    ///
+    /// Automatically attaches the effect's capability label to `sig.io_caps`
+    /// while preserving any extra capabilities already on `sig`.
+    pub fn op(mut self, sig: CommandSig) -> Self {
+        let sig = sig.with_io_capability(self.effect_name.clone());
+        self.dialect = self.dialect.command(sig);
+        self
+    }
+
+    /// Registers a literal-specialized host IO command belonging to this effect group.
+    ///
+    /// Wraps `resolver` so every resolved `Ok(sig)` automatically receives the
+    /// effect's capability label in `sig.io_caps` while preserving any extra
+    /// capabilities returned by `resolver`.
+    pub fn specialized_op<F>(mut self, op_name: impl Into<String>, resolver: F) -> Self
+    where
+        F: Fn(&SpecializedCall<'_>) -> Result<CommandSig, String> + Send + Sync + 'static,
+    {
+        let effect_name = self.effect_name.clone();
+        self.dialect = self.dialect.specialized_command(op_name, move |call| {
+            resolver(call).map(|sig| sig.with_io_capability(effect_name.clone()))
+        });
+        self
     }
 }
 
@@ -595,6 +638,26 @@ impl Dialect {
     pub fn io_capability(mut self, cap: impl Into<String>) -> Self {
         self.io_capabilities.insert(cap.into());
         self
+    }
+
+    /// Registers a named host effect grouping an IO capability label and its
+    /// operations.
+    ///
+    /// Registers `name` in this dialect's IO capabilities (validated by
+    /// [`Dialect::validate_io_capabilities`] and at compile/declare time) and
+    /// invokes `f` with an [`EffectBuilder`] that attaches `name` to every
+    /// registered [`EffectBuilder::op`] and [`EffectBuilder::specialized_op`].
+    pub fn effect<F>(self, name: impl Into<String>, f: F) -> Self
+    where
+        F: FnOnce(EffectBuilder) -> EffectBuilder,
+    {
+        let effect_name = name.into();
+        let dialect = self.io_capability(effect_name.clone());
+        f(EffectBuilder {
+            dialect,
+            effect_name,
+        })
+        .dialect
     }
 
     /// Returns the host-defined IO capability labels registered directly on this dialect.
