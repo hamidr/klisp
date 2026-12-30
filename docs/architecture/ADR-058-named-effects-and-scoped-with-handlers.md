@@ -1,7 +1,7 @@
 ---
 id: ADR-058
 title: Host-named effects (Dialect::effect), scoped with handlers, and core when/for
-status: proposed
+status: accepted
 date: 2026-12-30
 status_date: 2026-12-30
 summary: Add host Dialect::effect interfaces, scoped one-shot with handler bindings, and core when/for macros
