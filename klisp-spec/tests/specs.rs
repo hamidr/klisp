@@ -19,9 +19,23 @@ fn spec_host() -> Dialect {
         ))
         .command(CommandSig::new(
             "lookup",
-            vec![text],
+            vec![text.clone()],
             CommandType::Option(BoundaryType::Text),
-        ));
+        ))
+        .effect("kv/read", |e| {
+            e.op(CommandSig::new(
+                "kv/get",
+                vec![text.clone()],
+                CommandType::Option(BoundaryType::Text),
+            ))
+        })
+        .effect("kv/write", |e| {
+            e.op(CommandSig::new(
+                "kv/put",
+                vec![text.clone(), text],
+                CommandType::unit(),
+            ))
+        });
     #[cfg(feature = "pipe")]
     let host = host.pipe_source(CommandSig::new(
         "numbers",

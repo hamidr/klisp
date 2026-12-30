@@ -56,3 +56,58 @@
            (with-commands [(lookup "ada") "ada@example.test"]
              (with [post (fn [_ _] 200)]
                {:status (post "ada" "hi") :email (lookup "ada")}))))))
+
+(deftest with-handler-edge-cases
+  (testing "with composes with recover, finally, and unwinds inner handlers on failure"
+    (is (= 99
+           (recover
+             (with [post (fn [_ _] (fail "handler-boom"))]
+               (post "u" "b"))
+             _ 99)))
+    (is (= [200 500 200]
+           (with [post (fn [_ _] 200)]
+             [(post "a" "1")
+              (recover
+                (with [post (fn [_ _] (fail "inner"))]
+                  (post "a" "2"))
+                _ 500)
+              (post "a" "3")])))
+    (with-commands [(lookup "cleanup") nil]
+      (is (= 200
+             (with [post (fn [_ _] 200)]
+               (finally (post "a" "ok")
+                 (do (lookup "cleanup") unit)))))))
+  (testing "with intercepts commands inside HOFs and loop/recur"
+    (is (= [201 201 201]
+           (with [post (fn [_ _] 201)]
+             (map (fn [u] (post u "ping")) ["a" "b" "c"]))))
+    (is (= 600
+           (with [post (fn [_ _] 200)]
+             (loop [n 3 acc 0]
+               (if (= n 0)
+                 acc
+                 (recur (- n 1) (+ acc (post "u" "b")))))))))
+  (testing "escaped closures from with still reach the outer handler or host"
+    (is (= 201
+           (with-commands [(post "a" "b") 201]
+             (let [escaped (with [post (fn [_ _] 999)]
+                             (fn [] (post "a" "b")))]
+               (escaped)))))
+    (is (= 204
+           (with [post (fn [_ _] 204)]
+             (let [escaped (with [post (fn [_ _] 999)]
+                             (fn [] (post "a" "b")))]
+               (escaped))))))
+  (testing "with discharges handled named effect ops while unhandled ops still reach host"
+    (with-commands [(kv/put "k" "cached") unit]
+      (is (= unit
+             (with [kv/get (fn [_] (some "cached"))]
+               (match (kv/get "k")
+                 nil unit
+                 (some v) (kv/put "k" v)))))))
+  (testing "with type and syntax refusals"
+    (refused? "with" "(defn f [] (with [not-a-cmd (fn [x] x)] 1))")
+    (refused? "expected (fn" "(defn f [] (with [post (fn [a] 200)] (post \"a\" \"b\")))")
+    (refused? "expected (fn" "(defn f [] (with [post (fn [_ _] \"bad\")] (post \"a\" \"b\")))")
+    (refused? "with" "(defn f [] (with [post] 1))")
+    (refused? "effect" "(defn f [] (with [post (fn [_ _] 200)] (let [p '(post \"a\" \"b\")] p)))")))

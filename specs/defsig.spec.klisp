@@ -209,3 +209,39 @@
     (refused? "hint" "(defsig f [int] -> int)\n(defn f ^int [x] x)")
     (refused? "Usre" "(deftype User {:email text})\n(defsig f [Usre] -> text)\n(defn f [u] (:email u))")
     (refused? "defsig" "(defn f [x] (defsig g [int] -> int))")))
+
+(defsig read-kv [text] -> (option text) ! #{kv/read})
+(defn read-kv [k] (kv/get k))
+
+(defsig write-kv [text text] -> unit ! #{kv/write})
+(defn write-kv [k v] (kv/put k v))
+
+(defsig read-write-kv [text text] -> (option text) ! #{kv/read kv/write})
+(defn read-write-kv [k v]
+  (let [prev (kv/get k)]
+    (kv/put k v)
+    prev))
+
+(defsig read-handled [text] -> (option text))
+(defn read-handled [k]
+  (with [kv/get (fn [_] (some "cached"))]
+    (kv/get k)))
+
+(deftest defsig-named-capabilities
+  (testing "named IO capability rows in defsig and signatures"
+    (signature? "(text) -> text? ! {kv/read}" read-kv)
+    (signature? "(text, text) -> unit ! {kv/write}" write-kv)
+    (signature? "(text, text) -> text? ! {kv/read, kv/write}" read-write-kv)
+    (signature? "(text) -> text?" read-handled)
+    (is (= (some "cached") (read-handled "any")))
+    (with-commands [(kv/get "k1") (some "v1")
+                    (kv/put "k1" "v2") unit
+                    (kv/get "k2") nil
+                    (kv/put "k2" "v3") unit]
+      (is (= (some "v1") (read-kv "k1")))
+      (is (= unit (write-kv "k1" "v2")))
+      (is (= nil (read-write-kv "k2" "v3")))))
+  (testing "named IO capability refusals"
+    (refused? "effect" "(defsig ro [text text] -> unit ! #{kv/read})\n(defn ro [k v] (kv/put k v))")
+    (refused? "effect" "(defsig wo [text] -> (option text) ! #{kv/write})\n(defn wo [k] (kv/get k))")
+    (refused? "effect" "(defsig pure-kv [text] -> (option text))\n(defn pure-kv [k] (kv/get k))")))

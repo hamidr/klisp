@@ -1,3 +1,5 @@
+(include "fixtures/opaque_types.klisp")
+
 (deftype UserId int)
 (deftype Email text)
 (deftype User {:id UserId :email Email})
@@ -80,3 +82,37 @@
   (refused? "at least one" "(defdata Empty) (def f (fn [x] x))")
   (refused? "not exhaustive" "(defdata C R G B) (def f (fn [^C c] (match c C/R 1 C/G 2)))")
   (refused? "unreachable" "(defdata C R G) (def f (fn [^C c] (match c _ 1 C/R 2)))"))
+
+(deftest visibility-and-opaque-types
+  (testing "private helpers and opaque types work through public constructors"
+    (is (= 12 (public-quad 3)))
+    (is (= "tok-1" (token-raw (make-token "tok-1"))))
+    (is (= 42 (unbox-int (box-int 42)))))
+  (testing "^:opaque ^:key supports equality, map keys, and set elements"
+    (let [k1 (make-key-id 1)
+          k2 (make-key-id 2)
+          m (hmap k1 "one" k2 "two")
+          s (set/conj (set/conj #{} k1) k2)]
+      (is (= true (= k1 (make-key-id 1))))
+      (is (= false (= k1 k2)))
+      (is (= (some "one") (get m k1)))
+      (is (= true (contains s k2)))
+      (is (= 1 (key-id-raw k1)))))
+  (testing "^:opaque ^:ord supports ordering and equality"
+    (let [r1 (make-rank 10)
+          r2 (make-rank 20)]
+      (is (= true (< r1 r2)))
+      (is (= true (<= r1 r1)))
+      (is (= true (> r2 r1)))
+      (is (= true (>= r2 r2)))
+      (is (= false (= r1 r2)))))
+  (testing "cross-file visibility and opaque boundaries are enforced"
+    (refused? "private" "(include \"fixtures/opaque_types.klisp\")\n(defn leak [x] (secret-double x))")
+    (refused? "private" "(include \"fixtures/opaque_types.klisp\")\n(defn leak [^SecretAlias x] x)")
+    (refused? "Token" "(include \"fixtures/opaque_types.klisp\")\n(defn bad [^Token t] (str t \"!\"))")
+    (refused? "BoxedInner" "(include \"fixtures/opaque_types.klisp\")\n(defn bad [^Boxed b] (match b (BoxedInner/Boxed n) n))")
+    (refused? "key" "(include \"fixtures/opaque_types.klisp\")\n(defn bad [^Token t] (hmap t 1))")
+    (refused? "ord" "(include \"fixtures/opaque_types.klisp\")\n(defn bad [^Token a ^Token b] (< a b))")
+    (refused? "opaque" "(defdata ^:opaque BadData (Bad int))\n(defn f [^BadData b] b)")
+    (refused? "opaque" "(deftype ^:key BadKey int)\n(defn f [^BadKey k] k)")
+    (refused? "opaque" "(deftype ^:ord BadOrd int)\n(defn f [^BadOrd o] o)")))

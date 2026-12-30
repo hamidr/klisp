@@ -1,0 +1,24 @@
+(deftype ^:private SecretAlias int)
+(deftype ^:opaque Token text)
+(deftype ^:opaque ^:key KeyId int)
+(deftype ^:opaque ^:ord Rank int)
+(defdata ^:private BoxedInner (Boxed int))
+(deftype ^:opaque Boxed BoxedInner)
+
+(defn ^:private secret-double ^SecretAlias [^SecretAlias x]
+  (* x 2))
+
+(defn public-quad ^int [^int x]
+  (secret-double (secret-double x)))
+
+(defn make-token ^Token [^text s] (Token s))
+(defn token-raw ^text [^Token t] (match t (Token s) s))
+
+(defn make-key-id ^KeyId [^int n] (KeyId n))
+(defn key-id-raw ^int [^KeyId k] (match k (KeyId n) n))
+
+(defn make-rank ^Rank [^int n] (Rank n))
+
+(defn box-int ^Boxed [^int n] (Boxed (BoxedInner/Boxed n)))
+(defn unbox-int ^int [^Boxed b]
+  (match b (Boxed inner) (match inner (BoxedInner/Boxed n) n)))
