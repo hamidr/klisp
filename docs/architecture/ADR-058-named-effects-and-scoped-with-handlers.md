@@ -1,7 +1,7 @@
 ---
 id: ADR-058
 title: Host-named effects (Dialect::effect), scoped with handlers, and core when/for
-status: implementing
+status: implemented
 date: 2026-12-30
 status_date: 2026-12-30
 summary: Add host Dialect::effect interfaces, scoped one-shot with handler bindings, and core when/for macros
@@ -98,4 +98,4 @@ Reaching this objective satisfies the Demand by unifying capability tags and ope
 - [x] G2 `with` typing and discharge: `cargo test --lib with_handler` passes (after: T3)
 - [x] G3 VM dispatch and host fallback: `cargo test --lib io` passes (after: T4)
 - [x] G4 Core prelude and compatibility: `cargo test` passes with `when`/`for` in `CORE_PRELUDE` and `prelude/standard.klisp` (after: T1, T4)
-- [ ] G5 Persistence, `Linker`, and C ABI: `cargo test --features modules && cargo test --manifest-path klisp-capi/Cargo.toml` passes with artifact v6, `IoCache` v3, and `KLISP_ABI_VERSION == 18` (after: T5, T6)
+- [x] G5 Persistence, `Linker`, and C ABI: `cargo test --features modules && cargo test --manifest-path klisp-capi/Cargo.toml` passes with artifact v6, `IoCache` v3, and `KLISP_ABI_VERSION == 18` (after: T5, T6)
