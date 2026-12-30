@@ -589,7 +589,7 @@ fn artifact_v3_round_trips_effects_and_ops_while_v2_rejects_but_keeps_expanded()
     )
     .expect("eff_roundtrip declares");
     let art = f.to_artifact_text();
-    assert!(art.starts_with("{:version 5 "), "{art}");
+    assert!(art.starts_with("{:version 6 "), "{art}");
     let restored = CompiledFn::from_artifact_text(&art).expect("v5 artifact round-trips");
     assert_eq!(restored.signature(), f.signature());
     assert_eq!(
@@ -610,7 +610,7 @@ fn artifact_v3_round_trips_effects_and_ops_while_v2_rejects_but_keeps_expanded()
         Ok(Value::Int(5))
     );
 
-    let v3 = art.replacen("{:version 5 ", "{:version 3 ", 1);
+    let v3 = art.replacen("{:version 6 ", "{:version 3 ", 1);
     assert_eq!(
         CompiledFn::from_artifact_text(&v3).unwrap_err(),
         ArtifactError::UnsupportedVersion(3)
@@ -933,12 +933,12 @@ fn io_cache_v2_round_trips_recover_and_finally_frames_and_rejects_v1() {
     ));
 
     let snap = cache.to_text();
-    assert!(snap.starts_with("{:version 2 "), "{snap}");
+    assert!(snap.starts_with("{:version 3 "), "{snap}");
     assert!(snap.contains(r#"["recover""#), "{snap}");
     assert!(snap.contains(r#"["finally""#), "{snap}");
     assert_eq!(
-        IoCache::from_text(&snap.replacen("{:version 2 ", "{:version 1 ", 1)).unwrap_err(),
-        ArtifactError::UnsupportedVersion(1)
+        IoCache::from_text(&snap.replacen("{:version 3 ", "{:version 2 ", 1)).unwrap_err(),
+        ArtifactError::UnsupportedVersion(2)
     );
 
     let mut restored = IoCache::from_text(&snap).expect("v2 cache with handlers restores");

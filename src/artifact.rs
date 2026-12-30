@@ -28,8 +28,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-const ARTIFACT_VERSION: i64 = 5;
-const CACHE_VERSION: i64 = 2;
+const ARTIFACT_VERSION: i64 = 6;
+const CACHE_VERSION: i64 = 3;
 
 /// Error returned when decoding a serialized bytecode artifact or [`IoCache`] snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -953,7 +953,17 @@ fn write_op(out: &mut String, op: &Op, pools: &crate::bytecode::ChunkPools) {
         }
         Op::PopFinallyNormal => out.push_str("[\"pop_finally_normal\"]"),
         Op::EndFinally => out.push_str("[\"end_finally\"]"),
-        Op::PushWith(_) | Op::PopWith => out.push_str("[\"unsupported_with_op\"]"),
+        Op::PushWith(idx) => {
+            out.push_str("[\"push_with\" [");
+            for (i, op_name) in pools.field_lists[*idx as usize].iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_str(out, op_name);
+            }
+            out.push_str("]]");
+        }
+        Op::PopWith => out.push_str("[\"pop_with\"]"),
         Op::TryOption => out.push_str("[\"try_option\"]"),
         Op::Decode(idx) => {
             out.push_str("[\"decode\" ");
@@ -1302,8 +1312,19 @@ fn write_handler_frame(out: &mut String, h: &HandlerFrame, thunks: &RefCell<Thun
             out.push_str(&stack_len.to_string());
             out.push(']');
         }
-        HandlerFrame::With { .. } => {
-            out.push_str("[\"unsupported_with_handler\"]");
+        HandlerFrame::With { handlers } => {
+            out.push_str("[\"with\" [");
+            for (i, (op_name, handler)) in handlers.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push('[');
+                write_str(out, op_name);
+                out.push(' ');
+                write_rt_value_with_thunks(out, handler, thunks);
+                out.push(']');
+            }
+            out.push_str("]]");
         }
     }
 }
@@ -1494,8 +1515,15 @@ fn write_call_frame(out: &mut String, frame: &CallFrame, thunks: &RefCell<ThunkT
         | CallFrame::PendingInlineCall { .. } => {
             unreachable!("pure lazy continuation frame cannot suspend on IO")
         }
-        CallFrame::WithScope { .. } => {
-            out.push_str("[\"unsupported_with_scope\"]");
+        CallFrame::WithScope {
+            resume_frame,
+            resume_handler_len,
+        } => {
+            out.push_str("[\"with_scope\" ");
+            out.push_str(&resume_frame.to_string());
+            out.push(' ');
+            out.push_str(&resume_handler_len.to_string());
+            out.push(']');
         }
     }
 }
@@ -4645,6 +4673,31 @@ fn decode_op(node: &Node, pools: &mut crate::bytecode::ChunkPools) -> Result<Op,
         ("push_finally", [_, t]) => Ok(Op::PushFinally(decode_u32(t)?)),
         ("pop_finally_normal", [_]) => Ok(Op::PopFinallyNormal),
         ("end_finally", [_]) => Ok(Op::EndFinally),
+        (
+            "push_with",
+            [_, Node {
+                kind: NodeKind::Vector(op_nodes, _),
+                ..
+            }],
+        ) => {
+            let mut ops = Vec::with_capacity(op_nodes.len());
+            for on in op_nodes {
+                let NodeKind::Str(s) = &on.kind else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "push_with op name must be string".to_string(),
+                    ));
+                };
+                let name = decode_esc(s)?;
+                if name.is_empty() {
+                    return Err(ArtifactError::InvalidFormat(
+                        "push_with op name must be non-empty".to_string(),
+                    ));
+                }
+                ops.push(Arc::from(name));
+            }
+            Ok(Op::PushWith(pools.add_field_list(ops)))
+        }
+        ("pop_with", [_]) => Ok(Op::PopWith),
         ("try_option", [_]) => Ok(Op::TryOption),
         ("decode", [_, idx]) => Ok(Op::Decode(decode_u32(idx)?)),
         ("encode", [_, idx]) => Ok(Op::Encode(decode_u32(idx)?)),
@@ -5491,6 +5544,7 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
     for fn_node in f_nodes {
         frames.push(decoder.decode_call_frame(fn_node)?);
     }
+    validate_snapshot_frames(&frames)?;
     let Some(Node {
         kind: NodeKind::Vector(s_nodes, _),
         ..
@@ -5623,6 +5677,40 @@ impl SnapshotDecoder<'_> {
                     pending,
                     stack_len: decode_usize(sl_node)?,
                 })
+            }
+            (
+                "with",
+                [_, Node {
+                    kind: NodeKind::Vector(enodes, _),
+                    ..
+                }],
+            ) => {
+                let mut handlers = Vec::with_capacity(enodes.len());
+                for enode in enodes {
+                    let NodeKind::Vector(pair, _) = &enode.kind else {
+                        return Err(ArtifactError::InvalidFormat(
+                            "with handler entry must be [op handler]".to_string(),
+                        ));
+                    };
+                    let [Node {
+                        kind: NodeKind::Str(op_raw),
+                        ..
+                    }, val_node] = pair.as_slice()
+                    else {
+                        return Err(ArtifactError::InvalidFormat(
+                            "with handler entry must be [op handler]".to_string(),
+                        ));
+                    };
+                    let op_name = decode_esc(op_raw)?;
+                    if op_name.is_empty() {
+                        return Err(ArtifactError::InvalidFormat(
+                            "with handler op name must be non-empty".to_string(),
+                        ));
+                    }
+                    let handler = self.decode_rt_value(val_node)?;
+                    handlers.push((Arc::from(op_name), handler));
+                }
+                Ok(HandlerFrame::With { handlers })
             }
             _ => Err(ArtifactError::InvalidFormat(
                 "unknown handler frame tag".to_string(),
@@ -5859,6 +5947,10 @@ impl SnapshotDecoder<'_> {
                     pos,
                 })
             }
+            ("with_scope", [_, rf_node, rhl_node]) => Ok(CallFrame::WithScope {
+                resume_frame: decode_usize(rf_node)?,
+                resume_handler_len: decode_usize(rhl_node)?,
+            }),
             _ => Err(ArtifactError::InvalidFormat(
                 "invalid call frame".to_string(),
             )),
@@ -5938,6 +6030,33 @@ fn decode_func_form<'a, 'e>(node: &'a Node<'e>) -> Result<FuncForm<'a, 'e>, Arti
         ))))),
         _ => Err(ArtifactError::InvalidFormat("invalid func".to_string())),
     }
+}
+
+fn validate_snapshot_frames(frames: &[CallFrame]) -> Result<(), ArtifactError> {
+    for (frame_idx, frame) in frames.iter().enumerate() {
+        if let CallFrame::WithScope {
+            resume_frame,
+            resume_handler_len,
+        } = frame
+        {
+            if *resume_frame >= frame_idx {
+                return Err(ArtifactError::InvalidFormat(
+                    "with_scope resume_frame out of bounds".to_string(),
+                ));
+            }
+            let Some(CallFrame::Bytecode { handlers, .. }) = frames.get(*resume_frame) else {
+                return Err(ArtifactError::InvalidFormat(
+                    "with_scope resume_frame must reference a bytecode frame".to_string(),
+                ));
+            };
+            if *resume_handler_len >= handlers.len() {
+                return Err(ArtifactError::InvalidFormat(
+                    "with_scope resume_handler_len out of bounds".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn decode_usize(node: &Node) -> Result<usize, ArtifactError> {
@@ -7337,7 +7456,7 @@ mod record_artifact_tests {
             "(fn [^int x] (let [s (math/scale x) w (db/write s)] (pipe/collect (events/nums w))))";
         let orig = crate::declare_with(&dialect, "workflow", src).expect("declare workflow");
         let artifact = orig.to_artifact_text();
-        let stale = artifact.replacen("{:version 5 ", "{:version 99 ", 1);
+        let stale = artifact.replacen("{:version 6 ", "{:version 99 ", 1);
 
         assert_eq!(
             CompiledFn::from_artifact_text_with_dialect(&dialect, &stale).unwrap_err(),
@@ -7378,7 +7497,7 @@ mod record_artifact_tests {
         let stale = crate::declare_with(&dialect, "workflow", src)
             .expect("declare")
             .to_artifact_text()
-            .replacen("{:version 5 ", "{:version 99 ", 1);
+            .replacen("{:version 6 ", "{:version 99 ", 1);
 
         let no_cmd = Dialect::new()
             .pipe_source(dialect.pipe_sources()[0].clone())
@@ -7428,7 +7547,7 @@ mod record_artifact_tests {
         let stale = crate::declare_with(&dialect, "workflow", src)
             .expect("declare")
             .to_artifact_text()
-            .replacen("{:version 5 ", "{:version 99 ", 1);
+            .replacen("{:version 6 ", "{:version 99 ", 1);
 
         let wrong_cmd = CommandSig::new(
             "db/write",
@@ -7502,7 +7621,7 @@ mod record_artifact_tests {
         let orig = crate::declare("inc", "(fn [^int x] (+ x 1))").expect("declare");
         let drifted = orig
             .to_artifact_text()
-            .replacen("{:version 5 ", "{:version 99 ", 1)
+            .replacen("{:version 6 ", "{:version 99 ", 1)
             .replacen(":ret \"int\"", ":ret \"text\"", 1);
 
         let err = recompile_artifact(&Dialect::new(), "inc", &drifted).unwrap_err();
@@ -7530,7 +7649,7 @@ mod record_artifact_tests {
             .expect("declare open-record trigger");
         let stale = orig
             .to_artifact_text()
-            .replacen("{:version 5 ", "{:version 99 ", 1);
+            .replacen("{:version 6 ", "{:version 99 ", 1);
 
         let recompiled = recompile_artifact(&Dialect::new(), "trigger", &stale)
             .expect("recompile_artifact must unify stored OpenRecord base fields automatically");
@@ -7563,7 +7682,7 @@ mod record_artifact_tests {
             .expect("declare with old prelude");
         let stale = orig
             .to_artifact_text()
-            .replacen("{:version 5 ", "{:version 99 ", 1);
+            .replacen("{:version 6 ", "{:version 99 ", 1);
 
         let new_dialect = Dialect::new().prelude("(defsyntax + ([?a ?b] \"broken\"))");
         let recompiled =
@@ -7580,7 +7699,7 @@ mod record_artifact_tests {
         let orig = crate::declare("f", "(fn [^int x] (+ x 1))").expect("declare");
         let tampered = orig
             .to_artifact_text()
-            .replacen("{:version 5 ", "{:version 99 ", 1)
+            .replacen("{:version 6 ", "{:version 99 ", 1)
             .replacen("(+ x 1)", "(do (defsyntax m ([?a] ?a)) (m (+ x 1)))", 1);
         assert!(matches!(
             recompile_artifact(&Dialect::new(), "f", &tampered).unwrap_err(),
@@ -7675,7 +7794,7 @@ mod record_artifact_tests {
         let loaded = CompiledFn::from_artifact_text(&artifact).expect("from_artifact_text bytes");
         assert_eq!(loaded.signature(), f.signature());
 
-        let stale = artifact.replacen("{:version 5 ", "{:version 99 ", 1);
+        let stale = artifact.replacen("{:version 6 ", "{:version 99 ", 1);
         let recompiled =
             recompile_artifact(&dialect, "run_bytes", &stale).expect("recompile bytes");
         assert_eq!(recompiled.signature(), f.signature());
@@ -7699,5 +7818,281 @@ mod record_artifact_tests {
             step1.result,
             Ok(StepResult::Done(Value::bytes([9u8, 8, 1, 2])))
         );
+    }
+
+    #[test]
+    fn given_with_handler_fn_when_artifact_v6_round_tripped_then_pure_partial_and_specialized_execute(
+    ) {
+        use crate::{
+            declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, CompiledFn, Dialect,
+            Journal, Limits, StepResult, Value, DEFAULT_FUEL,
+        };
+
+        let dialect = Dialect::new()
+            .effect("fx", |e| {
+                e.op(CommandSig::new(
+                    "fx/a",
+                    vec![CommandType::Scalar(BoundaryType::Int)],
+                    CommandType::Scalar(BoundaryType::Int),
+                ))
+                .op(CommandSig::new(
+                    "fx/b",
+                    vec![CommandType::Scalar(BoundaryType::Int)],
+                    CommandType::Scalar(BoundaryType::Int),
+                ))
+            })
+            .effect("db", |e| {
+                e.specialized_op("db/get", |call| match call.literal_args.first() {
+                    Some(crate::LiteralArg::Text(t)) if t == "users" => Ok(CommandSig::new(
+                        "db/get",
+                        vec![
+                            CommandType::Scalar(BoundaryType::Text),
+                            CommandType::Scalar(BoundaryType::Int),
+                        ],
+                        CommandType::Scalar(BoundaryType::Int),
+                    )),
+                    _ => Err("unknown table".to_string()),
+                })
+            });
+
+        let pure_fn = declare_with(
+            &dialect,
+            "pure_with",
+            "(fn [^int x] (with [fx/a (fn [n] (+ n 10))] (fx/a x)))",
+        )
+        .expect("declare pure_with");
+        assert!(pure_fn.signature().effects.is_pure());
+        let pure_art = pure_fn.to_artifact_text();
+        assert!(
+            pure_art.starts_with("{:version 6 "),
+            "expected v6 artifact, got: {pure_art}"
+        );
+        assert!(pure_art.contains(r#"["push_with" ["fx/a"]]"#), "{pure_art}");
+        assert!(pure_art.contains(r#"["pop_with"]"#), "{pure_art}");
+        let loaded_pure =
+            CompiledFn::from_artifact_text(&pure_art).expect("v6 pure_with round-trip");
+        let limits = Limits::unbounded(DEFAULT_FUEL);
+        assert_eq!(
+            loaded_pure.call(&[Value::Int(5)], &limits).result,
+            Ok(Value::Int(15))
+        );
+
+        let partial_fn = declare_with(
+            &dialect,
+            "partial_with",
+            "(fn [^int x] (with [fx/a (fn [n] (+ n 10))] (+ (fx/a x) (fx/b x))))",
+        )
+        .expect("declare partial_with");
+        assert!(partial_fn.signature().effects.io);
+        let partial_art = partial_fn.to_artifact_text();
+        assert!(partial_art.starts_with("{:version 6 "), "{partial_art}");
+        let loaded_partial =
+            CompiledFn::from_artifact_text(&partial_art).expect("v6 partial_with round-trip");
+        let mut journal = Journal::new();
+        let chain_limits = ChainLimits::unbounded(DEFAULT_FUEL);
+        let s0 = loaded_partial.step(&[Value::Int(5)], &journal, &chain_limits);
+        let StepResult::Command { index: 0, command } = s0.result.expect("step0") else {
+            panic!("expected fx/b command");
+        };
+        assert_eq!(command.name, "fx/b");
+        assert_eq!(command.args, vec![Value::Int(5)]);
+        journal.push(command.name, command.args, Value::Int(100));
+        let s1 = loaded_partial.step(&[Value::Int(5)], &journal, &chain_limits);
+        assert_eq!(s1.result, Ok(StepResult::Done(Value::Int(115))));
+
+        let spec_fn = declare_with(
+            &dialect,
+            "spec_with",
+            r#"(fn [^int id] (with [db/get (fn [_ k] (* k 2))] (db/get "users" id)))"#,
+        )
+        .expect("declare spec_with");
+        assert!(spec_fn.signature().effects.is_pure());
+        let spec_art = spec_fn.to_artifact_text();
+        assert!(spec_art.starts_with("{:version 6 "), "{spec_art}");
+        let loaded_spec = CompiledFn::from_artifact_text_with_dialect(&dialect, &spec_art)
+            .expect("v6 spec_with round-trip");
+        assert_eq!(
+            loaded_spec.call(&[Value::Int(21)], &limits).result,
+            Ok(Value::Int(42))
+        );
+    }
+
+    #[test]
+    fn given_v5_artifact_when_decoded_and_recompiled_then_unsupported_version_5_and_upgrades() {
+        use crate::{
+            declare_with, recompile_artifact_with, BoundaryType, CommandSig, CommandType,
+            CompiledFn, Dialect, Limits, SourceLimits, Value, DEFAULT_FUEL,
+        };
+
+        let dialect = Dialect::new().effect("fx", |e| {
+            e.op(CommandSig::new(
+                "fx/a",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+        });
+        let f = declare_with(
+            &dialect,
+            "pure_with",
+            "(fn [^int x] (with [fx/a (fn [n] (+ n 7))] (fx/a x)))",
+        )
+        .expect("declare pure_with");
+        let v6 = f.to_artifact_text();
+        assert!(v6.starts_with("{:version 6 "), "{v6}");
+        let v5 = v6.replacen("{:version 6 ", "{:version 5 ", 1);
+        assert_eq!(
+            CompiledFn::from_artifact_text(&v5).unwrap_err(),
+            ArtifactError::UnsupportedVersion(5)
+        );
+        let upgraded = recompile_artifact_with(&dialect, "pure_with", &v5, SourceLimits::default())
+            .expect("recompile v5 via :expanded");
+        assert_eq!(
+            upgraded
+                .call(&[Value::Int(3)], &Limits::unbounded(DEFAULT_FUEL))
+                .result,
+            Ok(Value::Int(10))
+        );
+    }
+
+    #[test]
+    fn given_active_with_frame_when_io_cache_v3_round_tripped_then_resumes_body_and_handler_suspension(
+    ) {
+        use crate::{
+            declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, IoCache,
+            Journal, StepResult, Value, DEFAULT_FUEL,
+        };
+
+        let dialect = Dialect::new().effect("op", |e| {
+            e.op(CommandSig::new(
+                "op/a",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+            .op(CommandSig::new(
+                "op/b",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+        });
+        let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+        // Case A: suspended on unhandled host command inside an active `with` body.
+        let f_body = declare_with(
+            &dialect,
+            "suspend_in_with_body",
+            "(fn [^int x] (with [op/a (fn [n] (+ n 10))] (+ (op/b x) (op/a x))))",
+        )
+        .expect("declare f_body");
+        let args = [Value::Int(5)];
+        let mut journal = Journal::new();
+        let mut cache = IoCache::new();
+        let s0 = f_body.step_cached(&args, &journal, &mut cache, &limits);
+        let StepResult::Command { index: 0, command } = s0.result.expect("body step0") else {
+            panic!("expected op/b");
+        };
+        assert_eq!(command.name, "op/b");
+
+        let snap = cache.to_text();
+        assert!(snap.starts_with("{:version 3 "), "{snap}");
+        assert!(snap.contains(r#"["with" [["op/a""#), "{snap}");
+        assert_eq!(
+            IoCache::from_text(&snap.replacen("{:version 3 ", "{:version 2 ", 1)).unwrap_err(),
+            ArtifactError::UnsupportedVersion(2)
+        );
+        let mut restored = IoCache::from_text(&snap).expect("restore v3 cache (body)");
+        journal.push(command.name, command.args, Value::Int(5));
+        let s1 = f_body.step_cached(&args, &journal, &mut restored, &limits);
+        assert_eq!(s1.result, Ok(StepResult::Done(Value::Int(20))));
+
+        // Case B: suspended on unhandled host command inside a `with` handler closure.
+        let f_handler = declare_with(
+            &dialect,
+            "suspend_in_with_handler",
+            "(fn [^int x] (with [op/a (fn [n] (+ (op/b n) 100))] (+ (op/a x) (op/a (+ x 1)))))",
+        )
+        .expect("declare f_handler");
+        let mut journal_h = Journal::new();
+        let mut cache_h = IoCache::new();
+        let h0 = f_handler.step_cached(&args, &journal_h, &mut cache_h, &limits);
+        let StepResult::Command {
+            index: 0,
+            command: cmd0,
+        } = h0.result.expect("handler step0")
+        else {
+            panic!("expected op/b in handler");
+        };
+        assert_eq!(cmd0.name, "op/b");
+        assert_eq!(cmd0.args, vec![Value::Int(5)]);
+
+        let snap_h = cache_h.to_text();
+        assert!(snap_h.starts_with("{:version 3 "), "{snap_h}");
+        assert!(snap_h.contains(r#"["with" [["op/a""#), "{snap_h}");
+        assert!(snap_h.contains(r#"["with_scope" 0 0]"#), "{snap_h}");
+
+        let mut restored_h = IoCache::from_text(&snap_h).expect("restore v3 cache (handler)");
+        journal_h.push(cmd0.name, cmd0.args, Value::Int(10));
+        let h1 = f_handler.step_cached(&args, &journal_h, &mut restored_h, &limits);
+        let StepResult::Command {
+            index: 1,
+            command: cmd1,
+        } = h1.result.expect("handler step1")
+        else {
+            panic!("expected second op/b in handler");
+        };
+        assert_eq!(cmd1.name, "op/b");
+        assert_eq!(cmd1.args, vec![Value::Int(6)]);
+        journal_h.push(cmd1.name, cmd1.args, Value::Int(20));
+        let h2 = f_handler.step_cached(&args, &journal_h, &mut restored_h, &limits);
+        assert_eq!(h2.result, Ok(StepResult::Done(Value::Int(230))));
+    }
+
+    #[test]
+    fn given_malformed_io_cache_v3_with_oob_with_scope_when_decoded_then_invalid_format() {
+        use crate::{
+            declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, IoCache,
+            Journal, StepResult, Value, DEFAULT_FUEL,
+        };
+
+        let dialect = Dialect::new().effect("op", |e| {
+            e.op(CommandSig::new(
+                "op/a",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+            .op(CommandSig::new(
+                "op/b",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+        });
+        let f = declare_with(
+            &dialect,
+            "suspend_in_with_handler",
+            "(fn [^int x] (with [op/a (fn [n] (+ (op/b n) 100))] (op/a x)))",
+        )
+        .expect("declare f");
+        let journal = Journal::new();
+        let mut cache = IoCache::new();
+        let step = f.step_cached(
+            &[Value::Int(1)],
+            &journal,
+            &mut cache,
+            &ChainLimits::unbounded(DEFAULT_FUEL),
+        );
+        assert!(matches!(step.result, Ok(StepResult::Command { .. })));
+        let valid = cache.to_text();
+        assert!(valid.contains(r#"["with_scope" 0 0]"#), "{valid}");
+
+        for bad in [
+            valid.replacen(r#"["with_scope" 0 0]"#, r#"["with_scope" 99 0]"#, 1),
+            valid.replacen(r#"["with_scope" 0 0]"#, r#"["with_scope" 1 0]"#, 1),
+            valid.replacen(r#"["with_scope" 0 0]"#, r#"["with_scope" 0 5]"#, 1),
+        ] {
+            let err = IoCache::from_text(&bad).expect_err("malformed with_scope must fail");
+            assert!(
+                matches!(err, ArtifactError::InvalidFormat(_)),
+                "expected InvalidFormat, got {err:?}"
+            );
+        }
     }
 }

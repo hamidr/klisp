@@ -171,12 +171,12 @@ fn given_v4_artifact_when_decoded_and_recompiled_then_returns_unsupported_versio
     use crate::{artifact_fallback_info, recompile_artifact_with, Dialect, SourceLimits};
 
     let standalone = declare("inc", "(fn [^int x] (+ x 1))").expect("declare standalone fn");
-    let v5_text = standalone.to_artifact_text();
+    let v6_text = standalone.to_artifact_text();
     assert!(
-        v5_text.starts_with("{:version 5 "),
-        "expected v5 artifact, got: {v5_text}"
+        v6_text.starts_with("{:version 6 "),
+        "expected v6 artifact, got: {v6_text}"
     );
-    let v4_text = v5_text.replacen("{:version 5 ", "{:version 4 ", 1);
+    let v4_text = v6_text.replacen("{:version 6 ", "{:version 4 ", 1);
     assert_eq!(
         CompiledFn::from_artifact_text(&v4_text).unwrap_err(),
         ArtifactError::UnsupportedVersion(4)
@@ -211,7 +211,7 @@ fn given_unlinked_artifact_when_round_tripped_verified_and_recompiled_without_mo
     let text = unlinked
         .try_to_artifact_text()
         .expect("unlinked artifact serialization");
-    assert!(text.starts_with("{:version 5 "), "expected v5: {text}");
+    assert!(text.starts_with("{:version 6 "), "expected v6: {text}");
     assert!(text.contains(":externs ["), "expected :externs in {text}");
 
     let restored = CompiledFn::from_artifact_text_with_dialect(&Dialect::new(), &text)
@@ -227,7 +227,7 @@ fn given_unlinked_artifact_when_round_tripped_verified_and_recompiled_without_mo
         "expected InvalidFormat mentioning extern, got {oob_err:?}"
     );
 
-    let future_text = text.replacen("{:version 5 ", "{:version 999 ", 1);
+    let future_text = text.replacen("{:version 6 ", "{:version 999 ", 1);
     let info = artifact_fallback_info_with(&future_text, SourceLimits::default())
         .expect("future version fallback info must extract :externs");
     assert_eq!(info.externs, unlinked.externs());
@@ -672,8 +672,8 @@ mod declare_with_externs_tests {
             artifact
         );
         assert!(
-            artifact.starts_with("{:version 5 "),
-            "expected v5 artifact, got: {artifact}"
+            artifact.starts_with("{:version 6 "),
+            "expected v6 artifact, got: {artifact}"
         );
         assert!(
             artifact.contains(":externs ["),
@@ -708,7 +708,7 @@ mod declare_with_externs_tests {
             Err(ArtifactError::InvalidFormat(_))
         ));
 
-        let future = artifact.replacen("{:version 5 ", "{:version 999 ", 1);
+        let future = artifact.replacen("{:version 6 ", "{:version 999 ", 1);
         assert_eq!(
             CompiledFn::from_artifact_text_with_dialect(&dialect, &future).unwrap_err(),
             ArtifactError::UnsupportedVersion(999)
@@ -1576,7 +1576,7 @@ mod linker_tests {
             Value::Int(31)
         );
 
-        let future_artifact = artifact.replacen("{:version 5 ", "{:version 999 ", 1);
+        let future_artifact = artifact.replacen("{:version 6 ", "{:version 999 ", 1);
         let recompiled = recompile_artifact_with(
             &dialect,
             "triple_plus_one",
@@ -1596,6 +1596,109 @@ mod linker_tests {
                 .result
                 .unwrap(),
             Value::Int(31)
+        );
+    }
+
+    #[test]
+    fn given_linked_caller_with_handler_and_effectful_extern_when_artifact_v6_round_tripped_and_linked_then_intercepts_and_fails_closed(
+    ) {
+        use crate::{BoundaryType, ChainLimits, CommandSig, CommandType, Journal, StepResult};
+
+        let dialect = Dialect::new().effect("db/read", |e| {
+            e.op(CommandSig::new(
+                "db/fetch",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+            .op(CommandSig::new(
+                "db/scan",
+                vec![],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+        });
+
+        let helper = declare_with(&dialect, "helper", "(fn [^int k] (db/fetch k))")
+            .expect("declare effectful helper");
+        assert!(helper.signature().effects.io);
+        assert!(helper.signature().effects.io_caps.contains("db/read"));
+        let helper_sig = helper.signature().clone();
+
+        let partial_caller = declare_with_externs(
+            &dialect,
+            "partial_caller",
+            "(fn [^int x] (with [db/fetch (fn [k] (+ k 100))] (helper x)))",
+            |sym| match sym {
+                "helper" => Ok(Some(helper_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare partial_caller");
+        assert!(
+            partial_caller
+                .signature()
+                .effects
+                .io_caps
+                .contains("db/read"),
+            "partial with over opaque extern must fail closed on db/read"
+        );
+
+        let full_caller = declare_with_externs(
+            &dialect,
+            "full_caller",
+            "(fn [^int x] (with [db/fetch (fn [k] (+ k 100)) db/scan (fn [] 0)] (helper x)))",
+            |sym| match sym {
+                "helper" => Ok(Some(helper_sig.clone())),
+                _ => Ok(None),
+            },
+        )
+        .expect("declare full_caller");
+        assert!(
+            full_caller.signature().effects.is_pure(),
+            "full with covering all ops of db/read must discharge opaque extern capability"
+        );
+
+        let helper_art = helper.try_to_artifact_text().expect("helper artifact");
+        let partial_art = partial_caller
+            .try_to_artifact_text()
+            .expect("partial artifact");
+        let full_art = full_caller.try_to_artifact_text().expect("full artifact");
+        assert!(helper_art.starts_with("{:version 6 "), "{helper_art}");
+        assert!(partial_art.starts_with("{:version 6 "), "{partial_art}");
+        assert!(full_art.starts_with("{:version 6 "), "{full_art}");
+
+        let restored_helper = Arc::new(
+            CompiledFn::from_artifact_text_with_dialect(&dialect, &helper_art)
+                .expect("restore helper v6"),
+        );
+        let restored_partial = CompiledFn::from_artifact_text_with_dialect(&dialect, &partial_art)
+            .expect("restore partial v6");
+        let restored_full = CompiledFn::from_artifact_text_with_dialect(&dialect, &full_art)
+            .expect("restore full v6");
+
+        let linked_partial = restored_partial
+            .link(|sym| match sym {
+                "helper" => Ok(Some(Arc::clone(&restored_helper))),
+                _ => Ok(None),
+            })
+            .expect("link partial_caller");
+        let step = linked_partial.step(
+            &[Value::Int(7)],
+            &Journal::new(),
+            &ChainLimits::unbounded(DEFAULT_FUEL),
+        );
+        assert_eq!(step.result, Ok(StepResult::Done(Value::Int(107))));
+
+        let linked_full = restored_full
+            .link(|sym| match sym {
+                "helper" => Ok(Some(Arc::clone(&restored_helper))),
+                _ => Ok(None),
+            })
+            .expect("link full_caller");
+        assert_eq!(
+            linked_full
+                .call(&[Value::Int(7)], &Limits::unbounded(DEFAULT_FUEL))
+                .result,
+            Ok(Value::Int(107))
         );
     }
 }

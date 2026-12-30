@@ -5430,7 +5430,7 @@ fn given_v1_io_cache_snapshot_when_resumed_on_v2_artifact_then_matching_digest_r
     )
     .unwrap();
     let artifact_text = f.to_artifact_text();
-    assert!(artifact_text.starts_with("{:version 5 "));
+    assert!(artifact_text.starts_with("{:version 6 "));
 
     let args = [Value::text("https://example.test")];
     let mut journal = Journal::new();
@@ -5443,11 +5443,11 @@ fn given_v1_io_cache_snapshot_when_resumed_on_v2_artifact_then_matching_digest_r
         Ok(StepResult::Command { index: 0, .. })
     ));
 
-    let v2_snap = cache.to_text();
-    assert!(v2_snap.starts_with("{:version 2 "));
+    let v3_snap = cache.to_text();
+    assert!(v3_snap.starts_with("{:version 3 "));
     assert_eq!(
-        IoCache::from_text(&v2_snap.replacen("{:version 2 ", "{:version 1 ", 1)).unwrap_err(),
-        crate::ArtifactError::UnsupportedVersion(1)
+        IoCache::from_text(&v3_snap.replacen("{:version 3 ", "{:version 2 ", 1)).unwrap_err(),
+        crate::ArtifactError::UnsupportedVersion(2)
     );
 
     journal.push(
@@ -5456,7 +5456,7 @@ fn given_v1_io_cache_snapshot_when_resumed_on_v2_artifact_then_matching_digest_r
         Value::Int(200),
     );
 
-    let mut restored_matching = IoCache::from_text(&v2_snap).expect("v2 IoCache snapshot loads");
+    let mut restored_matching = IoCache::from_text(&v3_snap).expect("v3 IoCache snapshot loads");
     let resumed = f.step_cached(&args, &journal, &mut restored_matching, &limits);
     let cold = f.step(&args, &journal, &limits);
     assert_eq!(
@@ -5485,11 +5485,11 @@ fn given_v1_io_cache_snapshot_when_resumed_on_v2_artifact_then_matching_digest_r
         stale_s0.result,
         Ok(StepResult::Command { index: 0, .. })
     ));
-    let stale_v2_snap = stale_cache.to_text();
-    assert!(stale_v2_snap.starts_with("{:version 2 "));
+    let stale_v3_snap = stale_cache.to_text();
+    assert!(stale_v3_snap.starts_with("{:version 3 "));
 
     let mut restored_stale =
-        IoCache::from_text(&stale_v2_snap).expect("v2 IoCache snapshot with old digest loads");
+        IoCache::from_text(&stale_v3_snap).expect("v3 IoCache snapshot with old digest loads");
     let replayed = f.step_cached(&args, &journal, &mut restored_stale, &limits);
     assert_eq!(
         replayed.result,
