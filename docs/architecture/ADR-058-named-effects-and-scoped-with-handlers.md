@@ -1,7 +1,7 @@
 ---
 id: ADR-058
 title: Host-named effects (Dialect::effect), scoped with handlers, and core when/for
-status: accepted
+status: implementing
 date: 2026-12-30
 status_date: 2026-12-30
 summary: Add host Dialect::effect interfaces, scoped one-shot with handler bindings, and core when/for macros
@@ -84,4 +84,18 @@ Reaching this objective satisfies the Demand by unifying capability tags and ope
 | G2 `with` typing & discharge | `cargo test --lib with_handler` | Fully handled effects discharge from inferred `! #{...}` rows (typing as pure); handler-body effects propagate outward; arity/type mismatches fail at compile time |
 | G3 VM dispatch & host fallback | `cargo test --lib io` | Intercepted ops invoke `with` closures with tail-resumptive return; unhandled ops yield `StepResult` to the Rust host; nested `with` scopes shadow and unwind cleanly |
 | G4 core prelude & compatibility | `cargo test` | `when` and `for` work across pure and effectful bodies in `CORE_PRELUDE` and `prelude/standard.klisp`; full existing `klisp` test suite passes |
-| G5 persistence, `Linker`, & C ABI | `cargo test --features modules && cargo test -p klisp-capi` | Artifact v6 and `IoCache` v3 round-trip active `with` frames, `Linker` merges `with` units, and `klisp-capi` passes with `KLISP_ABI_VERSION == 18` |
+| G5 persistence, `Linker`, & C ABI | `cargo test --features modules && cargo test --manifest-path klisp-capi/Cargo.toml` | Artifact v6 and `IoCache` v3 round-trip active `with` frames, `Linker` merges `with` units, and `klisp-capi` passes with `KLISP_ABI_VERSION == 18` |
+
+## Tasks
+
+- [ ] T1 Promote `when` and `for` (`unit`-returning, effect-polymorphic macros over `if`, `do`, `fold`) to `prelude/core.klisp` and `prelude/standard.klisp`, with unit tests across pure and effectful bodies
+- [ ] T2 Add `Dialect::effect` builder (`src/lib.rs`, `src/io.rs`) registering grouped capability + `op` + `specialized_op` commands with automatic `io_capabilities` attachment and validation, plus unit tests
+- [ ] T3 Lower `(with [op fn-expr ...] body...)` into IR (`src/ir.rs`, `src/lower.rs`, `src/macros.rs`), extend `ArenaEffectRow` (`src/types.rs`) with per-op tracking alongside `io_caps`, and implement `with` typing/discharge in `src/typer.rs` (including ADR-045 specialized op unification, opaque-boundary fail-closed discharge, and closure/`lazy` escape safety) (after: T2)
+- [ ] T4 Emit `with` bytecode ops (`src/bytecode.rs`, `size_of::<Op>() == 16`), add `HandlerFrame::With` (`src/eval.rs`), intercept `Callable::Command` call dispatch with tail-resumptive return and host `StepResult` fallback, and unwind cleanly on `fail`/runtime errors alongside `Recover`/`Finally` (after: T3)
+- [ ] T5 Bump `ARTIFACT_VERSION` to `6` and `CACHE_VERSION` to `3` (`src/artifact.rs`) to serialize `with` ops and preserve active `with` frames in `IoCache` snapshots, and verify `Linker` (`src/linker.rs`) merging and opaque extern fail-closed behavior (after: T4)
+- [ ] T6 Bump `KLISP_ABI_VERSION` to `18` (`klisp-capi/src/build_info.rs`, `klisp-capi/include/klisp.h`), expose `Dialect::effect` builder bindings and tests in `klisp-capi`/`klisp.hpp`, and update user docs (`docs/guide/io.md`, `docs/guide/language.md`, `docs/guide/rust-api.md`) (after: T5)
+- [ ] G1 Effect registration (`Dialect::effect`): `cargo test --lib effect` passes (after: T2)
+- [ ] G2 `with` typing and discharge: `cargo test --lib with_handler` passes (after: T3)
+- [ ] G3 VM dispatch and host fallback: `cargo test --lib io` passes (after: T4)
+- [ ] G4 Core prelude and compatibility: `cargo test` passes with `when`/`for` in `CORE_PRELUDE` and `prelude/standard.klisp` (after: T1, T4)
+- [ ] G5 Persistence, `Linker`, and C ABI: `cargo test --features modules && cargo test --manifest-path klisp-capi/Cargo.toml` passes with artifact v6, `IoCache` v3, and `KLISP_ABI_VERSION == 18` (after: T5, T6)
