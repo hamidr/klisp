@@ -1892,3 +1892,315 @@ fn given_rest_map_pattern_inside_ellipsis_repeat_when_expanded_then_collects_res
         ])
     );
 }
+
+#[test]
+fn given_core_and_standard_preludes_when_using_when_with_pure_bodies_then_returns_unit_and_skips_falsy(
+) {
+    use crate::CallError;
+
+    let limits = Limits::unbounded(10_000);
+    for dialect in [
+        Dialect::new().with_core_prelude(),
+        Dialect::new().with_standard_prelude(),
+    ] {
+        let single = declared(&dialect, "when_single", "(fn [ok x] (when ok (+ x 1)))");
+        assert_eq!(single.signature().to_string(), "(bool, int) -> unit");
+        assert!(single.signature().effects.is_pure());
+        assert_eq!(
+            single
+                .call(&[Value::Bool(true), Value::Int(5)], &limits)
+                .result,
+            Ok(Value::Unit)
+        );
+        assert_eq!(
+            single
+                .call(&[Value::Bool(false), Value::Int(5)], &limits)
+                .result,
+            Ok(Value::Unit)
+        );
+
+        let multi = declared(
+            &dialect,
+            "when_multi",
+            "(fn [ok x] (when ok (+ x 1) (* x 2)))",
+        );
+        assert_eq!(multi.signature().to_string(), "(bool, int) -> unit");
+        assert!(multi.signature().effects.is_pure());
+        assert_eq!(
+            multi
+                .call(&[Value::Bool(true), Value::Int(3)], &limits)
+                .result,
+            Ok(Value::Unit)
+        );
+
+        let guarded_fail = declared(
+            &dialect,
+            "when_guard",
+            r#"(fn [ok] (when ok (fail "boom")))"#,
+        );
+        assert_eq!(
+            guarded_fail.signature().to_string(),
+            "(bool) -> unit ! {fail text}"
+        );
+        assert_eq!(
+            guarded_fail.call(&[Value::Bool(false)], &limits).result,
+            Ok(Value::Unit)
+        );
+        assert_eq!(
+            guarded_fail.call(&[Value::Bool(true)], &limits).result,
+            Err(CallError::Failed(Value::text("boom")))
+        );
+
+        let bad_cond = refused(&dialect, "when_bad_cond", "(fn [x] (when (+ x 1) unit))");
+        assert!(bad_cond.contains("bool"), "{bad_cond}");
+
+        let no_body = refused(&dialect, "when_no_body", "(fn [ok] (when ok))");
+        assert!(no_body.contains("when"), "{no_body}");
+    }
+}
+
+#[test]
+fn given_core_and_standard_preludes_when_using_for_with_pure_bodies_then_returns_unit_and_handles_empty_and_destructuring(
+) {
+    use crate::CallError;
+
+    let limits = Limits::unbounded(10_000);
+    for dialect in [
+        Dialect::new().with_core_prelude(),
+        Dialect::new().with_standard_prelude(),
+    ] {
+        let single = declared(&dialect, "for_single", "(fn [xs] (for [x xs] (+ x 1)))");
+        assert_eq!(single.signature().to_string(), "((list int)) -> unit");
+        assert!(single.signature().effects.is_pure());
+        assert_eq!(
+            single
+                .call(&[Value::list(vec![Value::Int(1), Value::Int(2)])], &limits)
+                .result,
+            Ok(Value::Unit)
+        );
+        assert_eq!(
+            single.call(&[Value::list(vec![])], &limits).result,
+            Ok(Value::Unit)
+        );
+
+        let multi = declared(
+            &dialect,
+            "for_multi",
+            "(fn [xs] (for [x xs] (+ x 1) (* x 2)))",
+        );
+        assert_eq!(multi.signature().to_string(), "((list int)) -> unit");
+        assert!(multi.signature().effects.is_pure());
+        assert_eq!(
+            multi
+                .call(&[Value::list(vec![Value::Int(4)])], &limits)
+                .result,
+            Ok(Value::Unit)
+        );
+
+        let empty_skips = declared(
+            &dialect,
+            "for_empty",
+            r#"(fn [xs] (for [x xs] (when (> x 0) (fail "positive"))))"#,
+        );
+        assert_eq!(
+            empty_skips.signature().to_string(),
+            "((list int)) -> unit ! {fail text}"
+        );
+        assert_eq!(
+            empty_skips.call(&[Value::list(vec![])], &limits).result,
+            Ok(Value::Unit)
+        );
+        assert_eq!(
+            empty_skips
+                .call(&[Value::list(vec![Value::Int(-1), Value::Int(0)])], &limits)
+                .result,
+            Ok(Value::Unit)
+        );
+        assert_eq!(
+            empty_skips
+                .call(&[Value::list(vec![Value::Int(-1), Value::Int(2)])], &limits)
+                .result,
+            Err(CallError::Failed(Value::text("positive")))
+        );
+
+        let destructure = declared(
+            &dialect,
+            "for_destructure",
+            "(fn [rows] (for [{:keys [id]} rows] (+ id 1)))",
+        );
+        assert_eq!(
+            destructure
+                .call(
+                    &[Value::list(vec![Value::record(
+                        std::collections::BTreeMap::from([(
+                            std::sync::Arc::from("id"),
+                            Value::Int(7),
+                        )]),
+                    )])],
+                    &limits,
+                )
+                .result,
+            Ok(Value::Unit)
+        );
+
+        let no_body = refused(&dialect, "for_no_body", "(fn [xs] (for [x xs]))");
+        assert!(no_body.contains("for"), "{no_body}");
+    }
+}
+
+#[test]
+fn given_io_and_capability_commands_when_using_when_and_for_then_effects_propagate_and_execute_in_order(
+) {
+    use crate::{BoundaryType, ChainLimits, CommandSig, CommandType, Journal, StepResult};
+    use std::collections::BTreeSet;
+
+    let dialect = Dialect::new()
+        .with_core_prelude()
+        .io_capability("db/write")
+        .io_capability("audit")
+        .command(CommandSig::new(
+            "emit",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+        .command(
+            CommandSig::new(
+                "db/put",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            )
+            .with_io_capability("db/write"),
+        )
+        .command(
+            CommandSig::new(
+                "audit/log",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::unit(),
+            )
+            .with_io_capability("audit"),
+        );
+
+    let limits = ChainLimits::unbounded(10_000);
+
+    let f_when = declared(
+        &dialect,
+        "when_io",
+        "(fn [ok x] (when ok (emit x) (emit (+ x 1))))",
+    );
+    assert_eq!(f_when.signature().to_string(), "(bool, int) -> unit ! {io}");
+
+    let step_false = f_when
+        .step(
+            &[Value::Bool(false), Value::Int(10)],
+            &Journal::new(),
+            &limits,
+        )
+        .result
+        .unwrap();
+    assert_eq!(step_false, StepResult::Done(Value::Unit));
+
+    let mut j = Journal::new();
+    let step1 = f_when
+        .step(&[Value::Bool(true), Value::Int(10)], &j, &limits)
+        .result
+        .unwrap();
+    match step1 {
+        StepResult::Command { command: cmd, .. } => {
+            assert_eq!(cmd.name, "emit");
+            assert_eq!(cmd.args, vec![Value::Int(10)]);
+            j.push(cmd.name, cmd.args, Value::Int(100));
+        }
+        other => panic!("expected first emit, got {other:?}"),
+    }
+    let step2 = f_when
+        .step(&[Value::Bool(true), Value::Int(10)], &j, &limits)
+        .result
+        .unwrap();
+    match step2 {
+        StepResult::Command { command: cmd, .. } => {
+            assert_eq!(cmd.name, "emit");
+            assert_eq!(cmd.args, vec![Value::Int(11)]);
+            j.push(cmd.name, cmd.args, Value::Int(101));
+        }
+        other => panic!("expected second emit, got {other:?}"),
+    }
+    let step3 = f_when
+        .step(&[Value::Bool(true), Value::Int(10)], &j, &limits)
+        .result
+        .unwrap();
+    assert_eq!(step3, StepResult::Done(Value::Unit));
+
+    let f_for = declared(
+        &dialect,
+        "for_caps",
+        r#"(fn [xs]
+             (for [x xs]
+               (when (= x 0) (fail "zero"))
+               (audit/log x)
+               (db/put x)))"#,
+    );
+    assert_eq!(f_for.signature().ret, BoundaryType::Unit);
+    assert_eq!(
+        f_for.signature().effects.io_caps,
+        BTreeSet::from(["audit".to_string(), "db/write".to_string()])
+    );
+    assert!(!f_for.signature().effects.io_untagged);
+    assert_eq!(f_for.signature().effects.fails, vec![BoundaryType::Text]);
+
+    let empty_step = f_for
+        .step(&[Value::list(vec![])], &Journal::new(), &limits)
+        .result
+        .unwrap();
+    assert_eq!(empty_step, StepResult::Done(Value::Unit));
+
+    let args = [Value::list(vec![Value::Int(10), Value::Int(20)])];
+    let mut jf = Journal::new();
+    let expected = [
+        ("audit/log", Value::Int(10), Value::Unit),
+        ("db/put", Value::Int(10), Value::Int(1)),
+        ("audit/log", Value::Int(20), Value::Unit),
+        ("db/put", Value::Int(20), Value::Int(2)),
+    ];
+    for (name, arg, reply) in expected {
+        match f_for.step(&args, &jf, &limits).result.unwrap() {
+            StepResult::Command { command: cmd, .. } => {
+                assert_eq!(cmd.name, name);
+                assert_eq!(cmd.args, vec![arg]);
+                jf.push(cmd.name, cmd.args, reply);
+            }
+            other => panic!("expected command {name}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        f_for.step(&args, &jf, &limits).result.unwrap(),
+        StepResult::Done(Value::Unit)
+    );
+}
+
+#[test]
+fn given_caller_shadowing_core_names_when_using_when_and_for_then_hygiene_preserves_semantics() {
+    let dialect = Dialect::new().with_core_prelude();
+    let limits = Limits::unbounded(10_000);
+    let f = declared(
+        &dialect,
+        "when_for_hygiene",
+        r#"(fn [ok xs]
+             (let [fold (fn [a b c] 0)
+                   do (fn [x] 0)]
+               (when ok
+                 (for [x xs]
+                   (+ x 1)))))"#,
+    );
+    assert_eq!(f.signature().to_string(), "(bool, (list int)) -> unit");
+    assert_eq!(
+        f.call(
+            &[
+                Value::Bool(true),
+                Value::list(vec![Value::Int(1), Value::Int(2)])
+            ],
+            &limits
+        )
+        .result,
+        Ok(Value::Unit)
+    );
+}

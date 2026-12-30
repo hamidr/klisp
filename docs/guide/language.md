@@ -759,6 +759,11 @@ callbacks:
     value (expands to nested `let`), useful in single-expression positions such
     as `if` branches or `match` / `recover` arms (`fn`, `defn`, `let`, `loop`,
     and `when-let` accept multi-expression bodies directly).
+  - `(when cond body...)`: evaluates `body...` in order when `cond` is `true`,
+    discards the body result, and returns `unit` (effect-polymorphic).
+  - `(for [x xs] body...)`: iterates `xs` in order via `fold`, binding each
+    element to `x`, evaluates `body...`, discards each result, and returns
+    `unit` (effect-polymorphic).
   - `(or-fail opt err)`: unwraps `(some v)` to `v` or raises `(fail err)` on
     `nil` (composes cleanly in `->` pipelines).
   - `(try-opt expr)`: evaluates a single-`fail` expression to `(some val)` on

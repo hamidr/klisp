@@ -298,8 +298,8 @@ mod prelude_macros {
             .prelude_macro_names()
             .expect("standard prelude parses");
         let mut expected: BTreeSet<String> = [
-            "->", "->>", "as->", "do", "if-let", "or-fail", "pred", "some->", "some->>", "try-opt",
-            "when-let",
+            "->", "->>", "as->", "do", "for", "if-let", "or-fail", "pred", "some->", "some->>",
+            "try-opt", "when", "when-let",
         ]
         .into_iter()
         .map(String::from)

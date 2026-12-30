@@ -153,10 +153,12 @@ pub use value::{Key, LazyVal, ListVal, OpaqueVal, Value, ValueFolder, VariantKey
 /// Opt-in predicate role macro (`pred`) expanding to `(fn ^bool [params] body)`.
 pub const PRED_PRELUDE: &str = include_str!("../prelude/pred.klisp");
 
-/// Opt-in pure body macros usable in any dialect with `macros` enabled:
+/// Opt-in body macros usable in any dialect with `macros` enabled:
 ///
 /// - Threading: `->`, `->>`, `as->`
 /// - Option threading and binding: `some->`, `some->>`, `if-let`, `when-let`
+/// - Sequencing and effect-polymorphic control flow: `do`, `when`, `for`
+/// - Failure ergonomics: `or-fail`, `try-opt`
 ///
 /// Register it on a [`Dialect`] with [`Dialect::with_core_prelude`] or
 /// [`Dialect::prelude`].
@@ -625,7 +627,8 @@ impl Dialect {
     }
 
     /// Registers [`CORE_PRELUDE`] (`->`, `->>`, `as->`, `some->`, `some->>`,
-    /// `if-let`, `when-let`) without role, IO, or module macros.
+    /// `if-let`, `when-let`, `do`, `when`, `for`, `or-fail`, `try-opt`) without
+    /// role or module macros.
     pub fn with_core_prelude(self) -> Self {
         self.prelude(CORE_PRELUDE)
     }
@@ -638,8 +641,9 @@ impl Dialect {
 
     /// Registers the opt-in standard prelude slices matching the enabled Cargo
     /// features: [`PRED_PRELUDE`] (`pred`) and [`CORE_PRELUDE`] (`->`, `->>`,
-    /// `as->`, `some->`, `some->>`, `if-let`, `when-let`, `do`, `or-fail`,
-    /// `try-opt`), plus `MODULE_PRELUDE` (`defn`) when `modules` is enabled.
+    /// `as->`, `some->`, `some->>`, `if-let`, `when-let`, `do`, `when`, `for`,
+    /// `or-fail`, `try-opt`), plus `MODULE_PRELUDE` (`defn`) when `modules` is
+    /// enabled.
     ///
     /// The standard prelude is never loaded by default.
     pub fn with_standard_prelude(self) -> Self {

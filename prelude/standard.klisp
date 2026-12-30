@@ -72,6 +72,16 @@
    (let [_ ?e]
      (do ?rest ...))))
 
+(defsyntax when
+  ([?cond ?body ?more ...]
+   (if ?cond
+     (do ?body ?more ... unit)
+     unit)))
+
+(defsyntax for
+  ([[?x ?xs] ?body ?more ...]
+   (fold (fn [?x _] (do ?body ?more ... unit)) unit ?xs)))
+
 (defsyntax or-fail
   ([?opt ?err]
    (match ?opt

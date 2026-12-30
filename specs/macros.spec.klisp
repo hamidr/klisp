@@ -114,6 +114,19 @@
       (is (= 201 (do (post "u1" "step1") (post "u2" "step2")))))
     (fails? "stop"
       (do (fail "stop") 99)))
+  (testing "when and for return unit across pure and effectful bodies"
+    (is (= unit (when true (+ 1 2) (+ 3 4))))
+    (is (= unit (when false (fail "skipped"))))
+    (fails? "taken" (when true (fail "taken")))
+    (with-commands [(post "u1" "a") 200
+                    (post "u2" "b") 201]
+      (is (= unit (when true (post "u1" "a") (post "u2" "b")))))
+    (is (= unit (for [x []] (fail "empty"))))
+    (is (= unit (for [x [1 2 3]] (+ x 1) (* x 2))))
+    (fails? "hit" (for [x [1 2 3]] (when (= x 2) (fail "hit"))))
+    (with-commands [(post "u" "x") 200
+                    (post "u" "y") 201]
+      (is (= unit (for [s ["x" "y"]] (post "u" s))))))
   (testing "or-fail converts option to typed fail and composes with ->"
     (is (= 10 (or-fail (some 10) LookupErr/Missing)))
     (fails? LookupErr/Missing (or-fail nil LookupErr/Missing))

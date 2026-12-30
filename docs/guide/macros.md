@@ -12,12 +12,13 @@ Preludes are never loaded by default. Opt in on a `Dialect` with
 `Dialect::with_standard_prelude()` (which loads only the slices matching
 enabled Cargo features) or compose individual slices:
 
-- **`CORE_PRELUDE` / `with_core_prelude()`** (`macros`): pure body macros
+- **`CORE_PRELUDE` / `with_core_prelude()`** (`macros`): body macros
   `->`, `->>`, `as->` (accepting both `(f args ...)` and bare-symbol `f`
   steps), `some->`, `some->>` (short-circuiting on `nil` without
   double-wrapping `option`), `if-let` (`(if-let [x opt] then else)`),
   `when-let` (`(when-let [x opt] body)` returning `(option R)`), `do`,
-  `or-fail`, and `try-opt`.
+  `when` (`(when cond body...)` returning `unit`), `for` (`(for [x xs] body...)`
+  returning `unit`), `or-fail`, and `try-opt`.
 - **`PRED_PRELUDE`** (`macros`): `pred` role sugar (`(fn ^bool [params] body)`).
 - **`MODULE_PRELUDE` / `with_module_prelude()`** (`macros` + `modules`): `defn`
   for top-level definitions in `declare_module`, supporting plain
