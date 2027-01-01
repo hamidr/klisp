@@ -686,3 +686,21 @@ fn given_record_destructuring_across_forms_when_called_then_values_and_artifact_
         Value::Int(31)
     );
 }
+
+#[test]
+fn given_recursive_fib_when_called_then_stays_in_single_step_one_frame_entry() {
+    let fib = function(
+        "fib",
+        "(fn [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))",
+    );
+    let limits = Limits::unbounded(50_000);
+    let before = crate::eval::step_one_frame_entries();
+    let out = fib.call(&[Value::Int(10)], &limits);
+    let after = crate::eval::step_one_frame_entries();
+    assert_eq!(out.result, Ok(Value::Int(55)));
+    assert_eq!(
+        after - before,
+        1,
+        "bytecode-to-bytecode calls and returns should stay inside one step_one_frame entry"
+    );
+}

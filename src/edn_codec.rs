@@ -609,7 +609,7 @@ impl Build {
             Build::Closure { chunk_id, captures } => {
                 Value::Func(crate::value::Func(crate::value::Callable::Closure {
                     chunk_id,
-                    captures: Arc::new(take(built, captures)),
+                    captures: crate::value::Captures::new(take(built, captures)),
                 }))
             }
         }

@@ -505,10 +505,52 @@ fn unique_items(items: &mut Arc<Vec<Value>>) -> Option<Orphans> {
 }
 
 #[derive(Clone, PartialEq)]
+pub(crate) struct Captures(Option<Arc<Vec<Value>>>);
+
+impl Captures {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Captures(None)
+    }
+
+    #[inline]
+    pub(crate) fn new(items: Vec<Value>) -> Self {
+        if items.is_empty() {
+            Captures(None)
+        } else {
+            Captures(Some(Arc::new(items)))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Value] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    fn is_unique(&self) -> bool {
+        self.0.as_ref().is_some_and(|a| Arc::strong_count(a) == 1)
+    }
+
+    fn take_unique_items(&mut self) -> Option<Orphans> {
+        self.0.as_mut().and_then(unique_items)
+    }
+}
+
+impl std::ops::Deref for Captures {
+    type Target = [Value];
+
+    #[inline]
+    fn deref(&self) -> &[Value] {
+        self.as_slice()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub(crate) enum Callable {
     Closure {
         chunk_id: u32,
-        captures: Arc<Vec<Value>>,
+        captures: Captures,
     },
     Builtin(Builtin),
     Command(Arc<str>),
@@ -2132,10 +2174,8 @@ impl Value {
     fn may_own_children_alone(&self) -> bool {
         match self {
             Value::List(list) => Arc::strong_count(&list.buf) == 1,
-            Value::Tuple(items)
-            | Value::Func(Func(Callable::Closure {
-                captures: items, ..
-            })) => Arc::strong_count(items) == 1,
+            Value::Tuple(items) => Arc::strong_count(items) == 1,
+            Value::Func(Func(Callable::Closure { captures, .. })) => captures.is_unique(),
             Value::Record(fields) => Arc::strong_count(fields) == 1,
             Value::Variant(variant) => Arc::strong_count(variant) == 1,
             Value::Map(map) => !map.is_empty(),
@@ -2158,10 +2198,8 @@ impl Value {
     fn take_orphans(&mut self) -> Option<Orphans> {
         match self {
             Value::List(list) => unique_items(&mut list.buf),
-            Value::Tuple(items)
-            | Value::Func(Func(Callable::Closure {
-                captures: items, ..
-            })) => unique_items(items),
+            Value::Tuple(items) => unique_items(items),
+            Value::Func(Func(Callable::Closure { captures, .. })) => captures.take_unique_items(),
             Value::Map(map) if !map.is_empty() => Some(Orphans::Entries(std::mem::take(map))),
             Value::Record(fields) => Arc::get_mut(fields)
                 .filter(|fields| !fields.is_empty())
@@ -2187,7 +2225,7 @@ impl Value {
                 match std::mem::replace(state, LazyState::Evaluated(Value::Unit)) {
                     LazyState::Unevaluated(Func(Callable::Closure { mut captures, .. }))
                     | LazyState::Evaluating(Func(Callable::Closure { mut captures, .. })) => {
-                        unique_items(&mut captures)
+                        captures.take_unique_items()
                     }
                     LazyState::Evaluated(val) if !val.holds_no_values() => {
                         Some(Orphans::Value(val))
@@ -2747,7 +2785,7 @@ mod pipe_drop_tests {
                 let pipe = Pipe(Arc::new(PipeVal::new(PipeHead::Once(value))));
                 let closure = Func(Callable::Closure {
                     chunk_id: 0,
-                    captures: Arc::new(vec![Value::Pipe(pipe)]),
+                    captures: Captures::new(vec![Value::Pipe(pipe)]),
                 });
                 value = Value::Func(closure);
             }
@@ -2804,7 +2842,7 @@ mod record_tests {
                     let rec = make_rec(&[("next", value)]);
                     let closure = Func(Callable::Closure {
                         chunk_id: 0,
-                        captures: Arc::new(vec![rec]),
+                        captures: Captures::new(vec![rec]),
                     });
                     value = Value::Func(closure);
                 }
@@ -2911,7 +2949,7 @@ mod variant_tests {
                     let wrapped = Value::variant("Wrap", "Next", Some(value));
                     let closure = Func(Callable::Closure {
                         chunk_id: 0,
-                        captures: Arc::new(vec![wrapped]),
+                        captures: Captures::new(vec![wrapped]),
                     });
                     value = Value::Func(closure);
                 }

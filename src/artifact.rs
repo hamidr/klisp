@@ -5966,7 +5966,7 @@ impl SnapshotDecoder<'_> {
                 }
                 Ok(Func(Callable::Closure {
                     chunk_id,
-                    captures: Arc::new(captures),
+                    captures: crate::value::Captures::new(captures),
                 }))
             }
             FuncForm::Whole(func) => Ok(func),
@@ -6528,7 +6528,7 @@ impl CachedSnapshotDecoder<'_, '_> {
                 }
                 Ok(Func(Callable::Closure {
                     chunk_id,
-                    captures: Arc::new(captures),
+                    captures: crate::value::Captures::new(captures),
                 }))
             }
             FuncForm::Whole(func) => Ok(func),

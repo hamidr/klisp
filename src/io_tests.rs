@@ -2637,7 +2637,7 @@ fn given_a_snapshot_holding_shared_merges_in_a_list_and_a_closure_env_when_round
     let pipe = || Value::Pipe(crate::Pipe(Arc::new(merge_of_one_shared_input_nested(3))));
     let closure = Value::Func(Func(Callable::Closure {
         chunk_id: 0,
-        captures: Arc::new(vec![Value::Int(7), pipe()]),
+        captures: crate::value::Captures::new(vec![Value::Int(7), pipe()]),
     }));
     let args = vec![Value::list(vec![Value::Int(1), pipe()]), closure];
     let (_, mut cache, _) = suspended_counting(from_list_123());

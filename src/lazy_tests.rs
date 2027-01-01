@@ -315,7 +315,7 @@ fn given_deep_nested_lazy_values_when_dropped_on_small_stack_then_no_overflow() 
             for _ in 0..10_000 {
                 val = Value::Lazy(LazyVal::new(Func(Callable::Closure {
                     chunk_id: 0,
-                    captures: Arc::new(vec![val]),
+                    captures: crate::value::Captures::new(vec![val]),
                 })));
             }
             drop(val);
@@ -343,7 +343,7 @@ fn given_self_referential_lazy_cell_when_forced_then_returns_cyclic_body_error_a
         .expect("lazy thunk chunk");
     let self_closure = Func(Callable::Closure {
         chunk_id: thunk_chunk,
-        captures: Arc::new(vec![Value::Lazy(lazy.clone())]),
+        captures: crate::value::Captures::new(vec![Value::Lazy(lazy.clone())]),
     });
     *lazy_slot.lock().unwrap() = LazyState::Unevaluated(self_closure);
 
@@ -383,7 +383,7 @@ fn given_fuel_exhaustion_during_force_when_retried_then_cell_is_not_blackholed()
         .expect("lazy thunk chunk");
     let closure = Func(Callable::Closure {
         chunk_id: thunk_chunk,
-        captures: Arc::new(vec![Value::Int(100)]),
+        captures: crate::value::Captures::new(vec![Value::Int(100)]),
     });
     let lazy_slot = Arc::new(Mutex::new(LazyState::Unevaluated(closure)));
     let lazy = LazyVal(Arc::clone(&lazy_slot));
@@ -431,7 +431,7 @@ fn given_body_error_during_force_when_retried_then_cell_rolls_back_to_unevaluate
         .expect("lazy thunk chunk");
     let closure = Func(Callable::Closure {
         chunk_id: thunk_chunk,
-        captures: Arc::new(Vec::new()),
+        captures: crate::value::Captures::empty(),
     });
     let lazy_slot = Arc::new(Mutex::new(LazyState::Unevaluated(closure)));
     let lazy = LazyVal(Arc::clone(&lazy_slot));
@@ -520,7 +520,7 @@ fn given_unforced_lazy_when_folded_with_value_folder_then_routes_to_other() {
 
     let lazy = Value::Lazy(LazyVal::new(Func(Callable::Closure {
         chunk_id: 0,
-        captures: Arc::new(Vec::new()),
+        captures: crate::value::Captures::empty(),
     })));
     let val = Value::list(vec![Value::Int(1), lazy]);
     let mut counter = OtherCounter(0);

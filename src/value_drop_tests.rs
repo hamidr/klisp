@@ -73,7 +73,7 @@ struct Names {
 pub(crate) fn closure(captures: Vec<Value>) -> Func {
     Func(Callable::Closure {
         chunk_id: 0,
-        captures: Arc::new(captures),
+        captures: crate::value::Captures::new(captures),
     })
 }
 

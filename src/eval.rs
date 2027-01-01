@@ -6,17 +6,17 @@ use crate::ir::{IrArena, LambdaId};
 use crate::traverse::{Event, Traversal};
 use crate::typer::{EffectfulLambdas, ExprDynSchemas, RecoverPatTypes};
 use crate::value::{
-    Callable, Func, Key, LazyState, LazyVal, ListVal, Pipe, PipeHead, PipeStage, PipeVal, Value,
+    Callable, Captures, Func, Key, LazyState, LazyVal, ListVal, Pipe, PipeHead, PipeStage, PipeVal,
+    Value,
 };
 use imbl::{OrdMap, OrdSet};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-fn empty_captures() -> Arc<Vec<Value>> {
-    static EMPTY: OnceLock<Arc<Vec<Value>>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+fn empty_captures() -> Captures {
+    Captures::empty()
 }
 
 struct VmScratch {
@@ -729,6 +729,7 @@ pub(crate) fn builtin_arg_forcing_entries() -> u64 {
 thread_local! {
     static BOUNDARY_LAZY_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BATCH_FAST_PATH_BAILOUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static STEP_ONE_FRAME_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Number of times this thread scanned a value for lazy cells at a host boundary.
@@ -741,6 +742,12 @@ pub(crate) fn boundary_lazy_scans() -> u64 {
 #[cfg(test)]
 pub(crate) fn batch_fast_path_bailouts() -> u64 {
     BATCH_FAST_PATH_BAILOUTS.with(std::cell::Cell::get)
+}
+
+/// Number of times this thread entered `Machine::step_one_frame`.
+#[cfg(test)]
+pub(crate) fn step_one_frame_entries() -> u64 {
+    STEP_ONE_FRAME_ENTRIES.with(std::cell::Cell::get)
 }
 
 #[inline]
@@ -3358,6 +3365,8 @@ impl<'p, 'l> Machine<'p, 'l> {
         base_depth: usize,
         can_await: bool,
     ) -> Result<Option<VmStep>, Stop> {
+        #[cfg(test)]
+        STEP_ONE_FRAME_ENTRIES.with(|n| n.set(n.get() + 1));
         match frames.last_mut().expect("non-empty frames") {
             CallFrame::ForceThunk { .. } => self.step_force_thunk(frames, stack, base_depth),
             CallFrame::EqLoop { .. } => self.step_eq_loop(frames, stack, base_depth),
@@ -3613,16 +3622,16 @@ impl<'p, 'l> Machine<'p, 'l> {
                 stack.push(finished);
                 Ok(None)
             }
-            CallFrame::Bytecode { .. } => {
-                let CallFrame::Bytecode {
+            CallFrame::Bytecode { .. } => 'bytecode: loop {
+                let Some(CallFrame::Bytecode {
                     chunk_id,
                     pc: frame_pc,
                     locals,
                     handlers,
                     ..
-                } = frames.last_mut().expect("active bytecode frame")
+                }) = frames.last_mut()
                 else {
-                    unreachable!();
+                    return Ok(None);
                 };
                 let chunk = &chunks[*chunk_id as usize];
                 let pools = &chunk.pools;
@@ -3681,36 +3690,56 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::MakeClosure(idx) => {
                             let desc = &pools.closures[idx as usize];
-                            self.alloc_values(desc.capture_slots.len())?;
-                            let mut caps = Vec::with_capacity(desc.capture_slots.len());
-                            for (i, &s) in desc.capture_slots.iter().enumerate() {
-                                let val = if desc.move_captures.get(i).copied().unwrap_or(false) {
-                                    std::mem::replace(&mut locals[usize::from(s)], Value::nil())
-                                } else {
-                                    locals[usize::from(s)].clone()
-                                };
-                                caps.push(val);
+                            if desc.capture_slots.is_empty() {
+                                stack.push(Value::Func(Func(Callable::Closure {
+                                    chunk_id: desc.chunk_id,
+                                    captures: Captures::empty(),
+                                })));
+                            } else {
+                                self.alloc_values(desc.capture_slots.len())?;
+                                let mut caps = Vec::with_capacity(desc.capture_slots.len());
+                                for (i, &s) in desc.capture_slots.iter().enumerate() {
+                                    let val = if desc.move_captures.get(i).copied().unwrap_or(false)
+                                    {
+                                        std::mem::replace(
+                                            &mut locals[usize::from(s)],
+                                            Value::nil(),
+                                        )
+                                    } else {
+                                        locals[usize::from(s)].clone()
+                                    };
+                                    caps.push(val);
+                                }
+                                stack.push(Value::Func(Func(Callable::Closure {
+                                    chunk_id: desc.chunk_id,
+                                    captures: Captures::new(caps),
+                                })));
                             }
-                            stack.push(Value::Func(Func(Callable::Closure {
-                                chunk_id: desc.chunk_id,
-                                captures: Arc::new(caps),
-                            })));
                         }
                         Op::MakeLazy(idx) => {
                             let desc = &pools.closures[idx as usize];
                             self.alloc_values(desc.capture_slots.len().saturating_add(1))?;
-                            let mut caps = Vec::with_capacity(desc.capture_slots.len());
-                            for (i, &s) in desc.capture_slots.iter().enumerate() {
-                                let val = if desc.move_captures.get(i).copied().unwrap_or(false) {
-                                    std::mem::replace(&mut locals[usize::from(s)], Value::nil())
-                                } else {
-                                    locals[usize::from(s)].clone()
-                                };
-                                caps.push(val);
-                            }
+                            let caps = if desc.capture_slots.is_empty() {
+                                Captures::empty()
+                            } else {
+                                let mut caps = Vec::with_capacity(desc.capture_slots.len());
+                                for (i, &s) in desc.capture_slots.iter().enumerate() {
+                                    let val = if desc.move_captures.get(i).copied().unwrap_or(false)
+                                    {
+                                        std::mem::replace(
+                                            &mut locals[usize::from(s)],
+                                            Value::nil(),
+                                        )
+                                    } else {
+                                        locals[usize::from(s)].clone()
+                                    };
+                                    caps.push(val);
+                                }
+                                Captures::new(caps)
+                            };
                             stack.push(Value::Lazy(LazyVal::new(Func(Callable::Closure {
                                 chunk_id: desc.chunk_id,
-                                captures: Arc::new(caps),
+                                captures: caps,
                             }))));
                         }
                         Op::MakeList(n) => {
@@ -4201,7 +4230,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                         return Ok(Some(VmStep::Done(res)));
                                     }
                                     stack.push(res);
-                                    return Ok(None);
+                                    continue 'bytecode;
                                 }
                                 if count > 0 {
                                     stack[split] = res;
@@ -4235,7 +4264,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                         return Ok(Some(VmStep::Done(res)));
                                     }
                                     stack.push(res);
-                                    return Ok(None);
+                                    continue 'bytecode;
                                 }
                                 if count > 0 {
                                     stack[split] = res;
@@ -4292,7 +4321,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     return Ok(Some(VmStep::Done(res)));
                                 }
                                 stack.push(res);
-                                return Ok(None);
+                                continue 'bytecode;
                             }
                             if count > 0 {
                                 stack[split] = res;
@@ -4376,7 +4405,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                             })) = &stack[split - 1]
                             {
                                 let cid = *cid;
-                                let captures = Arc::clone(captures);
+                                let captures = captures.clone();
                                 let (reused, inherited_base) = if is_tail {
                                     match frames.pop() {
                                         Some(old) => {
@@ -4409,7 +4438,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 stack.pop();
                                 frames.push(new_frame);
                                 self.depth = base_depth + frames.len();
-                                return Ok(None);
+                                continue 'bytecode;
                             }
                             let args = stack.split_off(split);
                             let callee = stack.pop().expect("callee on stack");
@@ -4447,7 +4476,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 return Ok(Some(VmStep::Done(res)));
                             }
                             stack.push(res);
-                            return Ok(None);
+                            continue 'bytecode;
                         }
                     }
                 }
@@ -5723,11 +5752,11 @@ mod runtime_walk_tests {
 
             let pure_leaf = Value::Func(Func(Callable::Closure {
                 chunk_id: 0,
-                captures: Arc::new(vec![]),
+                captures: Captures::empty(),
             }));
             let effectful_leaf = Value::Func(Func(Callable::Closure {
                 chunk_id: 1,
-                captures: Arc::new(vec![]),
+                captures: Captures::empty(),
             }));
 
             let deep_pure = wrap_containers(pure_leaf);
@@ -5740,12 +5769,12 @@ mod runtime_walk_tests {
 
             let mut pure_closure = Func(Callable::Closure {
                 chunk_id: 0,
-                captures: Arc::new(vec![]),
+                captures: Captures::empty(),
             });
             for _ in 0..DEEP_LEVELS {
                 pure_closure = Func(Callable::Closure {
                     chunk_id: 0,
-                    captures: Arc::new(vec![Value::Func(pure_closure)]),
+                    captures: Captures::new(vec![Value::Func(pure_closure)]),
                 });
             }
             assert!(!func_has_effects(&prog, &pure_closure));
@@ -5755,7 +5784,7 @@ mod runtime_walk_tests {
             for _ in 0..DEEP_LEVELS {
                 effectful_closure = Func(Callable::Closure {
                     chunk_id: 0,
-                    captures: Arc::new(vec![Value::Func(effectful_closure)]),
+                    captures: Captures::new(vec![Value::Func(effectful_closure)]),
                 });
             }
             assert!(func_has_effects(&prog, &effectful_closure));
