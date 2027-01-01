@@ -186,17 +186,17 @@ const ORDER_MODULE: &str = r##"
 (def ledger_cents (fn ^int [^Ledger l name]
   (fold (fn [o acc] (+ acc (:cents (order_total o)))) 0 (orders_for l name))))
 (def order_summary (fn [^Order o]
-  [(:id o) (customer_label (:customer o)) (order_total o) (parity o)]))
+  (tuple (:id o) (customer_label (:customer o)) (order_total o) (parity o))))
 (def net_amount (fn ^int [^Order o]
   (fold (fn [e acc]
           (match e
-            (Event/Updated [_ s]) (+ acc (status_amount s))
+            (Event/Updated (tuple _ s)) (+ acc (status_amount s))
             _ acc))
         0 (events_for o))))
 (def report (fn ^text [^Ledger l name ^Status s]
   (let [orders (big_orders (orders_for l name) 0)
         lines (map (fn [o]
-                     (let [[id who total p] (order_summary o)
+                     (let [(tuple id who total p) (order_summary o)
                            notes (describe_all o)]
                        (str (if (> id 0) who "anon") " " (:currency total) " " p
                             " " (fold (fn [n acc] (str acc ";" n)) "" notes)
