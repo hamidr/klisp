@@ -678,7 +678,7 @@ mod io {
                         pc: 3,
                         locals: values.to_vec(),
                         stack_base: 0,
-                        handlers: vec![
+                        handlers: crate::eval::HandlerStack::from_vec(vec![
                             HandlerFrame::Recover {
                                 handler_pc: 1,
                                 stack_len: 0,
@@ -691,14 +691,14 @@ mod io {
                                 pending: FinallyPending::Fail(value(3)),
                                 stack_len: 1,
                             },
-                        ],
+                        ]),
                     },
-                    CallFrame::FoldLoop {
+                    CallFrame::FoldLoop(Box::new(crate::eval::FoldLoopFrame {
                         func: Value::Func(closure(vec![value(4)])),
                         items: crate::value::ListVal::new(vec![value(5)]),
                         index: 0,
                         pos: Pos { line: 1, col: 2 },
-                    },
+                    })),
                 ],
                 stack: values.to_vec(),
                 pending_name: Arc::from("cmd/next"),

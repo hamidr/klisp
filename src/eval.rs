@@ -40,6 +40,7 @@ thread_local! {
 }
 
 const MAX_SCRATCH_CAP: usize = 64;
+const MAX_LOCALS_POOL: usize = 32;
 
 pub(crate) struct ScratchGuard {
     frames: Vec<CallFrame>,
@@ -421,6 +422,111 @@ pub(crate) enum DeepTask {
     BuildPipe { steps: Vec<PipeRebuild> },
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct HandlerStack(Option<Box<Vec<HandlerFrame>>>);
+
+impl HandlerStack {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        HandlerStack(None)
+    }
+
+    pub(crate) fn from_vec(v: Vec<HandlerFrame>) -> Self {
+        if v.is_empty() {
+            HandlerStack(None)
+        } else {
+            HandlerStack(Some(Box::new(v)))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, frame: HandlerFrame) {
+        self.0
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push(frame);
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<HandlerFrame> {
+        self.0.as_mut().and_then(|v| v.pop())
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[HandlerFrame] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl std::ops::Deref for HandlerStack {
+    type Target = [HandlerFrame];
+
+    #[inline]
+    fn deref(&self) -> &[HandlerFrame] {
+        self.as_slice()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MapLoopFrame {
+    pub(crate) func: Value,
+    pub(crate) items: crate::value::ListVal,
+    pub(crate) index: usize,
+    pub(crate) out: Vec<Value>,
+    pub(crate) pos: Pos,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FilterLoopFrame {
+    pub(crate) func: Value,
+    pub(crate) items: crate::value::ListVal,
+    pub(crate) index: usize,
+    pub(crate) out: Vec<Value>,
+    pub(crate) pending: Option<Value>,
+    pub(crate) pos: Pos,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FoldLoopFrame {
+    pub(crate) func: Value,
+    pub(crate) items: crate::value::ListVal,
+    pub(crate) index: usize,
+    pub(crate) pos: Pos,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UpdateMapFrame {
+    pub(crate) map: OrdMap<Key, Value>,
+    pub(crate) key: Key,
+    pub(crate) pending: Option<(Value, Value)>,
+    pub(crate) pos: Pos,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UpdateRecordFrame {
+    pub(crate) record: Arc<BTreeMap<Arc<str>, Value>>,
+    pub(crate) field: Arc<str>,
+    pub(crate) pending: Option<(Value, Value)>,
+    pub(crate) pos: Pos,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EqLoopFrame {
+    pub(crate) negate: bool,
+    pub(crate) top_level: bool,
+    pub(crate) pairs: Vec<(Value, Value)>,
+    pub(crate) pending: EqPending,
+    pub(crate) pos: Pos,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DeepForceFrame {
+    pub(crate) tasks: Vec<DeepTask>,
+    pub(crate) outputs: Vec<Value>,
+    pub(crate) target: ForceTarget,
+    pub(crate) pos: Pos,
+    pub(crate) waiting_force: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CallFrame {
     Bytecode {
@@ -428,60 +534,20 @@ pub(crate) enum CallFrame {
         pc: usize,
         locals: Vec<Value>,
         stack_base: usize,
-        handlers: Vec<HandlerFrame>,
+        handlers: HandlerStack,
     },
-    MapLoop {
-        func: Value,
-        items: crate::value::ListVal,
-        index: usize,
-        out: Vec<Value>,
-        pos: Pos,
-    },
-    FilterLoop {
-        func: Value,
-        items: crate::value::ListVal,
-        index: usize,
-        out: Vec<Value>,
-        pending: Option<Value>,
-        pos: Pos,
-    },
-    FoldLoop {
-        func: Value,
-        items: crate::value::ListVal,
-        index: usize,
-        pos: Pos,
-    },
-    UpdateMap {
-        map: OrdMap<Key, Value>,
-        key: Key,
-        pending: Option<(Value, Value)>,
-        pos: Pos,
-    },
-    UpdateRecord {
-        record: Arc<BTreeMap<Arc<str>, Value>>,
-        field: Arc<str>,
-        pending: Option<(Value, Value)>,
-        pos: Pos,
-    },
+    MapLoop(Box<MapLoopFrame>),
+    FilterLoop(Box<FilterLoopFrame>),
+    FoldLoop(Box<FoldLoopFrame>),
+    UpdateMap(Box<UpdateMapFrame>),
+    UpdateRecord(Box<UpdateRecordFrame>),
     ForceThunk {
         thunk: ActiveThunk,
         target: ForceTarget,
         pos: Pos,
     },
-    EqLoop {
-        negate: bool,
-        top_level: bool,
-        pairs: Vec<(Value, Value)>,
-        pending: EqPending,
-        pos: Pos,
-    },
-    DeepForce {
-        tasks: Vec<DeepTask>,
-        outputs: Vec<Value>,
-        target: ForceTarget,
-        pos: Pos,
-        waiting_force: bool,
-    },
+    EqLoop(Box<EqLoopFrame>),
+    DeepForce(Box<DeepForceFrame>),
     PendingInlineCall {
         callee: Value,
         args_start: usize,
@@ -493,18 +559,20 @@ pub(crate) enum CallFrame {
     },
 }
 
+const _: () = assert!(std::mem::size_of::<CallFrame>() <= 64);
+
 impl CallFrame {
     pub(crate) fn charged_values(&self) -> usize {
         match self {
             CallFrame::Bytecode { locals, .. } => locals.len(),
-            CallFrame::MapLoop { items, .. } => items.len(),
-            CallFrame::FilterLoop { out, .. } => out.len(),
-            CallFrame::FoldLoop { .. }
-            | CallFrame::UpdateMap { .. }
-            | CallFrame::UpdateRecord { .. }
+            CallFrame::MapLoop(f) => f.items.len(),
+            CallFrame::FilterLoop(f) => f.out.len(),
+            CallFrame::FoldLoop(_)
+            | CallFrame::UpdateMap(_)
+            | CallFrame::UpdateRecord(_)
             | CallFrame::ForceThunk { .. }
-            | CallFrame::EqLoop { .. }
-            | CallFrame::DeepForce { .. }
+            | CallFrame::EqLoop(_)
+            | CallFrame::DeepForce(_)
             | CallFrame::PendingInlineCall { .. }
             | CallFrame::WithScope { .. } => 0,
         }
@@ -766,7 +834,7 @@ pub(crate) struct Machine<'p, 'l> {
     pub(crate) used: u64,
     charged: usize,
     depth: usize,
-    spare_locals: Vec<Value>,
+    locals_pool: Option<Box<Vec<Vec<Value>>>>,
 }
 
 pub(crate) fn wrap_optional(v: Value, ret_optional: bool) -> Value {
@@ -937,7 +1005,34 @@ impl<'p, 'l> Machine<'p, 'l> {
             used,
             charged: 0,
             depth: 0,
-            spare_locals: Vec::new(),
+            locals_pool: None,
+        }
+    }
+
+    #[inline]
+    fn take_spare_locals(&mut self) -> Vec<Value> {
+        self.locals_pool
+            .as_mut()
+            .and_then(|pool| pool.pop())
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    fn recycle_locals(&mut self, mut locals: Vec<Value>) {
+        if locals.capacity() > 0 && locals.capacity() <= MAX_SCRATCH_CAP {
+            let pool = self.locals_pool.get_or_insert_with(|| Box::new(Vec::new()));
+            if pool.len() < MAX_LOCALS_POOL {
+                locals.clear();
+                pool.push(locals);
+            }
+        }
+    }
+
+    fn return_locals_to_scratch(&mut self, scratch: &mut ScratchGuard) {
+        if let Some(buf) = self.locals_pool.as_mut().and_then(|pool| pool.pop()) {
+            if buf.capacity() > scratch.locals.capacity() {
+                scratch.locals = buf;
+            }
         }
     }
 
@@ -967,7 +1062,9 @@ impl<'p, 'l> Machine<'p, 'l> {
         self.release_all();
         self.used = 0;
         self.depth = 0;
-        self.spare_locals.clear();
+        if let Some(pool) = &mut self.locals_pool {
+            pool.clear();
+        }
     }
 
     pub(crate) fn pipe_stage(&self, stage: crate::value::PipeVal, pos: Pos) -> Result<Value, Stop> {
@@ -1296,7 +1393,7 @@ impl<'p, 'l> Machine<'p, 'l> {
             pc,
             locals,
             stack_base: 0,
-            handlers: Vec::new(),
+            handlers: HandlerStack::new(),
         });
         let res = self
             .exec_frames(&mut scratch.frames, &mut scratch.stack, base_depth)
@@ -1305,9 +1402,7 @@ impl<'p, 'l> Machine<'p, 'l> {
             self.release_frame_owned(f);
         }
         scratch.stack.clear();
-        if self.spare_locals.capacity() > scratch.locals.capacity() {
-            scratch.locals = std::mem::take(&mut self.spare_locals);
-        }
+        self.return_locals_to_scratch(scratch);
         self.depth = base_depth;
         res
     }
@@ -1559,9 +1654,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                 for f in scratch.frames.drain(..) {
                     self.release_frame_owned(f);
                 }
-                if self.spare_locals.capacity() > scratch.locals.capacity() {
-                    scratch.locals = std::mem::take(&mut self.spare_locals);
-                }
+                self.return_locals_to_scratch(&mut scratch);
                 self.depth = base_depth;
                 res
             }
@@ -1592,7 +1685,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         args: Vec<Value>,
         pos: Pos,
     ) -> Result<CallFrame, Stop> {
-        let locals = std::mem::take(&mut self.spare_locals);
+        let locals = self.take_spare_locals();
         self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, locals)
     }
 
@@ -1631,7 +1724,7 @@ impl<'p, 'l> Machine<'p, 'l> {
             pc: 0,
             locals,
             stack_base: 0,
-            handlers: Vec::new(),
+            handlers: HandlerStack::new(),
         })
     }
 
@@ -1735,18 +1828,13 @@ impl<'p, 'l> Machine<'p, 'l> {
     }
 
     fn release_frame_owned(&mut self, frame: CallFrame) {
-        if let CallFrame::Bytecode { mut locals, .. } = frame {
+        if let CallFrame::Bytecode { locals, .. } = frame {
             if self.has_budget {
                 let bytes = locals.len().saturating_mul(std::mem::size_of::<Value>());
                 self.limits.budget.release(bytes);
                 self.charged = self.charged.saturating_sub(bytes);
             }
-            if locals.capacity() > self.spare_locals.capacity()
-                && locals.capacity() <= MAX_SCRATCH_CAP
-            {
-                locals.clear();
-                self.spare_locals = locals;
-            }
+            self.recycle_locals(locals);
         }
     }
 
@@ -1794,8 +1882,15 @@ impl<'p, 'l> Machine<'p, 'l> {
         if self.depth >= self.limits.max_depth {
             return body_error("recursion too deep", pos);
         }
-        let locals = if self.spare_locals.capacity() >= scratch.locals.capacity() {
-            std::mem::take(&mut self.spare_locals)
+        let locals = if let Some(buf) = self.locals_pool.as_mut().and_then(|pool| pool.pop()) {
+            if buf.capacity() >= scratch.locals.capacity() {
+                buf
+            } else {
+                if let Some(pool) = &mut self.locals_pool {
+                    pool.push(buf);
+                }
+                std::mem::take(&mut scratch.locals)
+            }
         } else {
             std::mem::take(&mut scratch.locals)
         };
@@ -1810,9 +1905,7 @@ impl<'p, 'l> Machine<'p, 'l> {
             self.release_frame_owned(f);
         }
         scratch.stack.clear();
-        if self.spare_locals.capacity() > scratch.locals.capacity() {
-            scratch.locals = std::mem::take(&mut self.spare_locals);
-        }
+        self.return_locals_to_scratch(scratch);
         self.depth = base_depth;
         res
     }
@@ -1901,13 +1994,13 @@ impl<'p, 'l> Machine<'p, 'l> {
                     }
                     let len = l.len();
                     self.alloc_values(len)?;
-                    frames.push(CallFrame::MapLoop {
+                    frames.push(CallFrame::MapLoop(Box::new(MapLoopFrame {
                         func: f,
                         items: l,
                         index: 0,
                         out: Vec::with_capacity(len),
                         pos,
-                    });
+                    })));
                     self.depth = base_depth + frames.len();
                     Ok(None)
                 }
@@ -1923,14 +2016,14 @@ impl<'p, 'l> Machine<'p, 'l> {
                     if is_tail {
                         self.drop_top_frame(frames);
                     }
-                    frames.push(CallFrame::FilterLoop {
+                    frames.push(CallFrame::FilterLoop(Box::new(FilterLoopFrame {
                         func: f,
                         items: l,
                         index: 0,
                         out: Vec::new(),
                         pending: None,
                         pos,
-                    });
+                    })));
                     self.depth = base_depth + frames.len();
                     Ok(None)
                 }
@@ -1950,12 +2043,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                         self.drop_top_frame(frames);
                     }
                     stack.push(init);
-                    frames.push(CallFrame::FoldLoop {
+                    frames.push(CallFrame::FoldLoop(Box::new(FoldLoopFrame {
                         func: f,
                         items: l,
                         index: 0,
                         pos,
-                    });
+                    })));
                     self.depth = base_depth + frames.len();
                     Ok(None)
                 }
@@ -1989,12 +2082,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                     if is_tail {
                         self.drop_top_frame(frames);
                     }
-                    frames.push(CallFrame::UpdateMap {
+                    frames.push(CallFrame::UpdateMap(Box::new(UpdateMapFrame {
                         map: m,
                         key,
                         pending: Some((f, current)),
                         pos,
-                    });
+                    })));
                     self.depth = base_depth + frames.len();
                     Ok(None)
                 }
@@ -2021,12 +2114,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                     if is_tail {
                         self.drop_top_frame(frames);
                     }
-                    frames.push(CallFrame::UpdateMap {
+                    frames.push(CallFrame::UpdateMap(Box::new(UpdateMapFrame {
                         map: m,
                         key,
                         pending: Some((f, current)),
                         pos,
-                    });
+                    })));
                     self.depth = base_depth + frames.len();
                     Ok(None)
                 }
@@ -2041,13 +2134,13 @@ impl<'p, 'l> Machine<'p, 'l> {
                     if is_tail {
                         self.drop_top_frame(frames);
                     }
-                    frames.push(CallFrame::EqLoop {
+                    frames.push(CallFrame::EqLoop(Box::new(EqLoopFrame {
                         negate: b == Builtin::Ne,
                         top_level: true,
                         pairs: vec![(a, b_val)],
                         pending: EqPending::None,
                         pos,
-                    });
+                    })));
                     self.depth = base_depth + frames.len();
                     Ok(None)
                 }
@@ -2162,7 +2255,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                 if base_depth + frames.len() >= self.limits.max_depth {
                     return body_error("recursion too deep", pos);
                 }
-                let locals = std::mem::take(&mut self.spare_locals);
+                let locals = self.take_spare_locals();
                 let mut new_frame =
                     self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, locals)?;
                 if let CallFrame::Bytecode { stack_base, .. } = &mut new_frame {
@@ -2430,7 +2523,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     return body_error("recursion too deep", pos);
                 }
                 let thunk = ActiveThunk::new(lazy);
-                let locals = std::mem::take(&mut self.spare_locals);
+                let locals = self.take_spare_locals();
                 let mut new_frame =
                     self.make_frame_reusing(chunk_id, &captures, std::iter::empty(), pos, locals)?;
                 if let CallFrame::Bytecode { stack_base, .. } = &mut new_frame {
@@ -2459,13 +2552,13 @@ impl<'p, 'l> Machine<'p, 'l> {
         frames: &mut Vec<CallFrame>,
         base_depth: usize,
     ) {
-        frames.push(CallFrame::DeepForce {
+        frames.push(CallFrame::DeepForce(Box::new(DeepForceFrame {
             tasks: vec![DeepTask::Visit(val)],
             outputs: Vec::new(),
             target,
             pos,
             waiting_force: false,
-        });
+        })));
         self.depth = base_depth + frames.len();
     }
 
@@ -2534,24 +2627,19 @@ impl<'p, 'l> Machine<'p, 'l> {
         base_depth: usize,
     ) -> Result<Option<VmStep>, Stop> {
         let pos = match frames.last_mut() {
-            Some(CallFrame::EqLoop {
-                pairs,
-                pending,
-                pos,
-                ..
-            }) => {
-                match std::mem::replace(pending, EqPending::None) {
+            Some(CallFrame::EqLoop(frame)) => {
+                match std::mem::replace(&mut frame.pending, EqPending::None) {
                     EqPending::None => {}
                     EqPending::Left(right) => {
                         let left = stack.pop().expect("forced left eq operand");
-                        pairs.push((left, right));
+                        frame.pairs.push((left, right));
                     }
                     EqPending::Right(left) => {
                         let right = stack.pop().expect("forced right eq operand");
-                        pairs.push((left, right));
+                        frame.pairs.push((left, right));
                     }
                 }
-                *pos
+                frame.pos
             }
             _ => unreachable!("EqLoop at top of frames"),
         };
@@ -2559,7 +2647,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         let mut equal = true;
         loop {
             let next_pair = match frames.last_mut() {
-                Some(CallFrame::EqLoop { pairs, .. }) => pairs.pop(),
+                Some(CallFrame::EqLoop(frame)) => frame.pairs.pop(),
                 _ => unreachable!("EqLoop at top of frames"),
             };
             let Some((mut a, mut b)) = next_pair else {
@@ -2572,8 +2660,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                     Some(resolved) => a = resolved,
                     None => {
                         let len = frames.len();
-                        if let Some(CallFrame::EqLoop { pending, .. }) = frames.get_mut(len - 3) {
-                            *pending = EqPending::Left(b);
+                        if let Some(CallFrame::EqLoop(frame)) = frames.get_mut(len - 3) {
+                            frame.pending = EqPending::Left(b);
                         }
                         return Ok(None);
                     }
@@ -2585,19 +2673,18 @@ impl<'p, 'l> Machine<'p, 'l> {
                     Some(resolved) => b = resolved,
                     None => {
                         let len = frames.len();
-                        if let Some(CallFrame::EqLoop { pending, .. }) = frames.get_mut(len - 3) {
-                            *pending = EqPending::Right(a);
+                        if let Some(CallFrame::EqLoop(frame)) = frames.get_mut(len - 3) {
+                            frame.pending = EqPending::Right(a);
                         }
                         return Ok(None);
                     }
                 }
             }
-            let Some(CallFrame::EqLoop {
-                top_level, pairs, ..
-            }) = frames.last_mut()
-            else {
+            let Some(CallFrame::EqLoop(frame)) = frames.last_mut() else {
                 unreachable!("EqLoop at top of frames");
             };
+            let top_level = &mut frame.top_level;
+            let pairs = &mut frame.pairs;
             if *top_level {
                 *top_level = false;
                 match (&a, &b) {
@@ -2769,10 +2856,10 @@ impl<'p, 'l> Machine<'p, 'l> {
             }
         }
 
-        let Some(CallFrame::EqLoop { negate, .. }) = frames.pop() else {
+        let Some(CallFrame::EqLoop(frame)) = frames.pop() else {
             unreachable!("EqLoop at top of frames");
         };
-        let res = Value::Bool(if negate { !equal } else { equal });
+        let res = Value::Bool(if frame.negate { !equal } else { equal });
         Ok(self.deliver_target(res, ForceTarget::Push, frames, stack, base_depth))
     }
 
@@ -2785,25 +2872,20 @@ impl<'p, 'l> Machine<'p, 'l> {
         base_depth: usize,
     ) -> Result<Option<VmStep>, Stop> {
         let pos = match frames.last_mut() {
-            Some(CallFrame::DeepForce {
-                tasks,
-                waiting_force,
-                pos,
-                ..
-            }) => {
-                if *waiting_force {
-                    *waiting_force = false;
+            Some(CallFrame::DeepForce(frame)) => {
+                if frame.waiting_force {
+                    frame.waiting_force = false;
                     let forced = stack.pop().expect("forced value for DeepForce");
-                    tasks.push(DeepTask::Visit(forced));
+                    frame.tasks.push(DeepTask::Visit(forced));
                 }
-                *pos
+                frame.pos
             }
             _ => unreachable!("DeepForce at top of frames"),
         };
 
         loop {
             let next_task = match frames.last_mut() {
-                Some(CallFrame::DeepForce { tasks, .. }) => tasks.pop(),
+                Some(CallFrame::DeepForce(frame)) => frame.tasks.pop(),
                 _ => unreachable!("DeepForce at top of frames"),
             };
             let Some(task) = next_task else {
@@ -2823,44 +2905,44 @@ impl<'p, 'l> Machine<'p, 'l> {
                             base_depth,
                         )? {
                             Some(resolved) => {
-                                if let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut()
-                                {
-                                    tasks.push(DeepTask::Visit(resolved));
+                                if let Some(CallFrame::DeepForce(frame)) = frames.last_mut() {
+                                    frame.tasks.push(DeepTask::Visit(resolved));
                                 }
                             }
                             None => {
                                 let len = frames.len();
-                                if let Some(CallFrame::DeepForce { waiting_force, .. }) =
-                                    frames.get_mut(len - 3)
-                                {
-                                    *waiting_force = true;
+                                if let Some(CallFrame::DeepForce(frame)) = frames.get_mut(len - 3) {
+                                    frame.waiting_force = true;
                                 }
                                 return Ok(None);
                             }
                         }
                     }
                     Value::List(l) if l.as_slice().iter().any(contains_lazy) => {
-                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                        let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                             unreachable!();
                         };
+                        let tasks = &mut frame.tasks;
                         tasks.push(DeepTask::BuildList(l.len()));
                         for item in l.as_slice().iter().rev() {
                             tasks.push(DeepTask::Visit(item.clone()));
                         }
                     }
                     Value::Tuple(t) if t.iter().any(contains_lazy) => {
-                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                        let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                             unreachable!();
                         };
+                        let tasks = &mut frame.tasks;
                         tasks.push(DeepTask::BuildTuple(t.len()));
                         for item in t.iter().rev() {
                             tasks.push(DeepTask::Visit(item.clone()));
                         }
                     }
                     Value::Map(m) if m.values().any(contains_lazy) => {
-                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                        let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                             unreachable!();
                         };
+                        let tasks = &mut frame.tasks;
                         let mut keys = Vec::with_capacity(m.len());
                         let mut vals = Vec::with_capacity(m.len());
                         for (k, v) in m.iter() {
@@ -2873,9 +2955,10 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                     }
                     Value::Record(r) if r.values().any(contains_lazy) => {
-                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                        let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                             unreachable!();
                         };
+                        let tasks = &mut frame.tasks;
                         let mut names = Vec::with_capacity(r.len());
                         let mut vals = Vec::with_capacity(r.len());
                         for (k, v) in r.iter() {
@@ -2888,30 +2971,34 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                     }
                     Value::Option(Some(inner)) if contains_lazy(inner) => {
-                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                        let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                             unreachable!();
                         };
+                        let tasks = &mut frame.tasks;
                         tasks.push(DeepTask::BuildOptionSome);
                         tasks.push(DeepTask::Visit(Value::clone(inner)));
                     }
                     Value::Result(Ok(inner)) if contains_lazy(inner) => {
-                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                        let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                             unreachable!();
                         };
+                        let tasks = &mut frame.tasks;
                         tasks.push(DeepTask::BuildResultOk);
                         tasks.push(DeepTask::Visit((**inner).clone()));
                     }
                     Value::Result(Err(inner)) if contains_lazy(inner) => {
-                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                        let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                             unreachable!();
                         };
+                        let tasks = &mut frame.tasks;
                         tasks.push(DeepTask::BuildResultErr);
                         tasks.push(DeepTask::Visit((**inner).clone()));
                     }
                     Value::Variant(v) if v.payload.as_ref().is_some_and(contains_lazy) => {
-                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                        let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                             unreachable!();
                         };
+                        let tasks = &mut frame.tasks;
                         tasks.push(DeepTask::BuildVariant {
                             enum_name: Arc::clone(&v.enum_name),
                             tag: Arc::clone(&v.tag),
@@ -2921,9 +3008,10 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                     }
                     Value::Pipe(p) if pipe_contains_lazy(&p.0) => {
-                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                        let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                             unreachable!();
                         };
+                        let tasks = &mut frame.tasks;
                         let mut steps = Vec::new();
                         let mut to_visit = Vec::new();
                         match p.0.head() {
@@ -2982,37 +3070,42 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                     }
                     _ => {
-                        let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                        let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                             unreachable!();
                         };
+                        let outputs = &mut frame.outputs;
                         outputs.push(val);
                     }
                 },
                 DeepTask::BuildList(n) => {
-                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                    let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                         unreachable!();
                     };
+                    let outputs = &mut frame.outputs;
                     let items = outputs.split_off(outputs.len() - n);
                     outputs.push(Value::list(items));
                 }
                 DeepTask::BuildTuple(n) => {
-                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                    let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                         unreachable!();
                     };
+                    let outputs = &mut frame.outputs;
                     let items = outputs.split_off(outputs.len() - n);
                     outputs.push(Value::tuple(items));
                 }
                 DeepTask::BuildMap(keys) => {
-                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                    let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                         unreachable!();
                     };
+                    let outputs = &mut frame.outputs;
                     let vals = outputs.split_off(outputs.len() - keys.len());
                     outputs.push(Value::map(keys.into_iter().zip(vals)));
                 }
                 DeepTask::BuildRecord(names) => {
-                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                    let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                         unreachable!();
                     };
+                    let outputs = &mut frame.outputs;
                     let vals = outputs.split_off(outputs.len() - names.len());
                     let mut fields = BTreeMap::new();
                     for (name, val) in names.into_iter().zip(vals) {
@@ -3021,37 +3114,42 @@ impl<'p, 'l> Machine<'p, 'l> {
                     outputs.push(Value::record(fields));
                 }
                 DeepTask::BuildOptionSome => {
-                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                    let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                         unreachable!();
                     };
+                    let outputs = &mut frame.outputs;
                     let v = outputs.pop().expect("DeepForce option child");
                     outputs.push(Value::some(v));
                 }
                 DeepTask::BuildResultOk => {
-                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                    let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                         unreachable!();
                     };
+                    let outputs = &mut frame.outputs;
                     let v = outputs.pop().expect("DeepForce result ok child");
                     outputs.push(Value::ok(v));
                 }
                 DeepTask::BuildResultErr => {
-                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                    let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                         unreachable!();
                     };
+                    let outputs = &mut frame.outputs;
                     let v = outputs.pop().expect("DeepForce result err child");
                     outputs.push(Value::err(v));
                 }
                 DeepTask::BuildVariant { enum_name, tag } => {
-                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                    let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                         unreachable!();
                     };
+                    let outputs = &mut frame.outputs;
                     let p = outputs.pop().expect("DeepForce variant payload");
                     outputs.push(Value::variant(enum_name, tag, Some(p)));
                 }
                 DeepTask::BuildPipe { steps } => {
-                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                    let Some(CallFrame::DeepForce(frame)) = frames.last_mut() else {
                         unreachable!();
                     };
+                    let outputs = &mut frame.outputs;
                     let mut needed = 0usize;
                     for s in &steps {
                         needed += match s {
@@ -3162,16 +3260,11 @@ impl<'p, 'l> Machine<'p, 'l> {
             }
         }
 
-        let Some(CallFrame::DeepForce {
-            mut outputs,
-            target,
-            ..
-        }) = frames.pop()
-        else {
+        let Some(CallFrame::DeepForce(mut frame)) = frames.pop() else {
             unreachable!("DeepForce at top of frames");
         };
-        let res = outputs.pop().expect("DeepForce root output");
-        Ok(self.deliver_target(res, target, frames, stack, base_depth))
+        let res = frame.outputs.pop().expect("DeepForce root output");
+        Ok(self.deliver_target(res, frame.target, frames, stack, base_depth))
     }
 
     #[cold]
@@ -3369,8 +3462,8 @@ impl<'p, 'l> Machine<'p, 'l> {
         STEP_ONE_FRAME_ENTRIES.with(|n| n.set(n.get() + 1));
         match frames.last_mut().expect("non-empty frames") {
             CallFrame::ForceThunk { .. } => self.step_force_thunk(frames, stack, base_depth),
-            CallFrame::EqLoop { .. } => self.step_eq_loop(frames, stack, base_depth),
-            CallFrame::DeepForce { .. } => self.step_deep_force(frames, stack, base_depth),
+            CallFrame::EqLoop(_) => self.step_eq_loop(frames, stack, base_depth),
+            CallFrame::DeepForce(_) => self.step_deep_force(frames, stack, base_depth),
             CallFrame::PendingInlineCall { .. } => {
                 self.step_pending_inline_call(frames, stack, base_depth, can_await)
             }
@@ -3383,13 +3476,14 @@ impl<'p, 'l> Machine<'p, 'l> {
                 }
                 Ok(None)
             }
-            CallFrame::MapLoop {
-                func,
-                items,
-                index,
-                out,
-                pos,
-            } => {
+            CallFrame::MapLoop(frame) => {
+                let MapLoopFrame {
+                    func,
+                    items,
+                    index,
+                    out,
+                    pos,
+                } = frame.as_mut();
                 if *index > 0 {
                     let mapped = stack.pop().expect("map callback result on stack");
                     out.push(mapped);
@@ -3419,10 +3513,10 @@ impl<'p, 'l> Machine<'p, 'l> {
                 stack.push(finished);
                 Ok(None)
             }
-            CallFrame::FilterLoop { pending, pos, .. } => {
-                if let Some(prev_item) = pending.take() {
+            CallFrame::FilterLoop(frame) => {
+                if let Some(prev_item) = frame.pending.take() {
                     let pred_val = stack.pop().expect("filter callback result on stack");
-                    let call_pos = *pos;
+                    let call_pos = frame.pos;
                     let mut resolved = pred_val;
                     if let Value::Lazy(ref lazy) = resolved {
                         let lazy = lazy.clone();
@@ -3437,10 +3531,9 @@ impl<'p, 'l> Machine<'p, 'l> {
                             Some(v) => resolved = v,
                             None => {
                                 let len = frames.len();
-                                if let Some(CallFrame::FilterLoop { pending, .. }) =
-                                    frames.get_mut(len - 3)
+                                if let Some(CallFrame::FilterLoop(frame)) = frames.get_mut(len - 3)
                                 {
-                                    *pending = Some(prev_item);
+                                    frame.pending = Some(prev_item);
                                 }
                                 return Ok(None);
                             }
@@ -3449,25 +3542,25 @@ impl<'p, 'l> Machine<'p, 'l> {
                     match resolved {
                         Value::Bool(true) => {
                             self.alloc_values(1)?;
-                            if let Some(CallFrame::FilterLoop { out, .. }) = frames.last_mut() {
-                                out.push(prev_item);
+                            if let Some(CallFrame::FilterLoop(frame)) = frames.last_mut() {
+                                frame.out.push(prev_item);
                             }
                         }
                         Value::Bool(false) => {}
                         _ => return body_error("filter function did not return a bool", call_pos),
                     }
                 }
-                let Some(CallFrame::FilterLoop {
+                let Some(CallFrame::FilterLoop(frame)) = frames.last_mut() else {
+                    unreachable!("FilterLoop at top of frames");
+                };
+                let FilterLoopFrame {
                     func,
                     items,
                     index,
                     out,
                     pending,
                     pos,
-                }) = frames.last_mut()
-                else {
-                    unreachable!("FilterLoop at top of frames");
-                };
+                } = frame.as_mut();
                 if *index < items.len() {
                     let item = items.as_slice()[*index].clone();
                     let callee = func.clone();
@@ -3494,12 +3587,13 @@ impl<'p, 'l> Machine<'p, 'l> {
                 stack.push(finished);
                 Ok(None)
             }
-            CallFrame::FoldLoop {
-                func,
-                items,
-                index,
-                pos,
-            } => {
+            CallFrame::FoldLoop(frame) => {
+                let FoldLoopFrame {
+                    func,
+                    items,
+                    index,
+                    pos,
+                } = frame.as_mut();
                 if *index < items.len() {
                     let acc = stack.pop().expect("fold accumulator on stack");
                     let item = items.as_slice()[*index].clone();
@@ -3526,9 +3620,9 @@ impl<'p, 'l> Machine<'p, 'l> {
                 stack.push(finished);
                 Ok(None)
             }
-            CallFrame::UpdateMap { pending, pos, .. } => {
-                if let Some((mut callee, arg)) = pending.take() {
-                    let call_pos = *pos;
+            CallFrame::UpdateMap(frame) => {
+                if let Some((mut callee, arg)) = frame.pending.take() {
+                    let call_pos = frame.pos;
                     if let Value::Lazy(ref lazy) = callee {
                         let lazy = lazy.clone();
                         match self.start_force(
@@ -3542,10 +3636,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                             Some(v) => callee = v,
                             None => {
                                 let len = frames.len();
-                                if let Some(CallFrame::UpdateMap { pending, .. }) =
-                                    frames.get_mut(len - 3)
-                                {
-                                    *pending = Some((Value::Lazy(lazy), arg));
+                                if let Some(CallFrame::UpdateMap(frame)) = frames.get_mut(len - 3) {
+                                    frame.pending = Some((Value::Lazy(lazy), arg));
                                 }
                                 return Ok(None);
                             }
@@ -3563,20 +3655,20 @@ impl<'p, 'l> Machine<'p, 'l> {
                     );
                 }
                 let updated_val = stack.pop().expect("update callback result on stack");
-                let Some(CallFrame::UpdateMap { map, key, .. }) = frames.pop() else {
+                let Some(CallFrame::UpdateMap(frame)) = frames.pop() else {
                     unreachable!("UpdateMap at top of frames");
                 };
                 self.depth = base_depth + frames.len();
-                let finished = self.insert_updated_map(map, key, updated_val)?;
+                let finished = self.insert_updated_map(frame.map, frame.key, updated_val)?;
                 if frames.is_empty() {
                     return Ok(Some(VmStep::Done(finished)));
                 }
                 stack.push(finished);
                 Ok(None)
             }
-            CallFrame::UpdateRecord { pending, pos, .. } => {
-                if let Some((mut callee, arg)) = pending.take() {
-                    let call_pos = *pos;
+            CallFrame::UpdateRecord(frame) => {
+                if let Some((mut callee, arg)) = frame.pending.take() {
+                    let call_pos = frame.pos;
                     if let Value::Lazy(ref lazy) = callee {
                         let lazy = lazy.clone();
                         match self.start_force(
@@ -3590,10 +3682,10 @@ impl<'p, 'l> Machine<'p, 'l> {
                             Some(v) => callee = v,
                             None => {
                                 let len = frames.len();
-                                if let Some(CallFrame::UpdateRecord { pending, .. }) =
+                                if let Some(CallFrame::UpdateRecord(frame)) =
                                     frames.get_mut(len - 3)
                                 {
-                                    *pending = Some((Value::Lazy(lazy), arg));
+                                    frame.pending = Some((Value::Lazy(lazy), arg));
                                 }
                                 return Ok(None);
                             }
@@ -3611,11 +3703,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                     );
                 }
                 let updated_val = stack.pop().expect("update callback result on stack");
-                let Some(CallFrame::UpdateRecord { record, field, .. }) = frames.pop() else {
+                let Some(CallFrame::UpdateRecord(frame)) = frames.pop() else {
                     unreachable!("UpdateRecord at top of frames");
                 };
                 self.depth = base_depth + frames.len();
-                let finished = self.insert_updated_record(record, field, updated_val)?;
+                let finished =
+                    self.insert_updated_record(frame.record, frame.field, updated_val)?;
                 if frames.is_empty() {
                     return Ok(Some(VmStep::Done(finished)));
                 }
@@ -3958,12 +4051,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let Some(current) = rec.get(field).cloned() else {
                                 return body_error(format!("record has no field :{field}"), pos);
                             };
-                            frames.push(CallFrame::UpdateRecord {
+                            frames.push(CallFrame::UpdateRecord(Box::new(UpdateRecordFrame {
                                 record: rec,
                                 field: Arc::clone(field),
                                 pending: Some((callee, current)),
                                 pos,
-                            });
+                            })));
                             self.depth = base_depth + frames.len();
                             return Ok(None);
                         }
@@ -4423,7 +4516,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     if base_depth + frames.len() >= self.limits.max_depth {
                                         return body_error("recursion too deep", pos);
                                     }
-                                    (std::mem::take(&mut self.spare_locals), split - 1)
+                                    (self.take_spare_locals(), split - 1)
                                 };
                                 let mut new_frame = self.make_frame_reusing(
                                     cid,
@@ -5282,7 +5375,7 @@ mod record_vm_tests {
         ));
         assert!(frames
             .iter()
-            .any(|f| matches!(f, CallFrame::UpdateRecord { field, pending: None, .. } if field.as_ref() == "age")));
+            .any(|f| matches!(f, CallFrame::UpdateRecord(frame) if frame.pending.is_none() && frame.field.as_ref() == "age")));
 
         let resumed = m.resume_frames_step(frames, stack, Value::Int(31)).unwrap();
         m.release_all();
@@ -6037,5 +6130,14 @@ mod runtime_walk_tests {
             expected.insert(Key::Text(Arc::from("k")), Value::Int(NESTING + 1));
             assert_eq!(res, Value::Map(expected));
         });
+    }
+
+    #[test]
+    fn given_call_frame_when_sized_then_fits_in_one_cache_line() {
+        assert!(
+            std::mem::size_of::<CallFrame>() <= 64,
+            "CallFrame is {} bytes, expected <= 64",
+            std::mem::size_of::<CallFrame>()
+        );
     }
 }

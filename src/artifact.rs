@@ -1360,13 +1360,14 @@ fn write_call_frame(out: &mut String, frame: &CallFrame, thunks: &RefCell<ThunkT
             }
             out.push_str("]]");
         }
-        CallFrame::MapLoop {
-            func,
-            items,
-            index,
-            out: mapped_out,
-            pos,
-        } => {
+        CallFrame::MapLoop(frame) => {
+            let crate::eval::MapLoopFrame {
+                func,
+                items,
+                index,
+                out: mapped_out,
+                pos,
+            } = frame.as_ref();
             out.push_str("[\"map_loop\" ");
             write_rt_value_with_thunks(out, func, thunks);
             out.push_str(" [");
@@ -1391,14 +1392,15 @@ fn write_call_frame(out: &mut String, frame: &CallFrame, thunks: &RefCell<ThunkT
             out.push_str(&pos.col.to_string());
             out.push_str("]]");
         }
-        CallFrame::FilterLoop {
-            func,
-            items,
-            index,
-            out: filtered_out,
-            pending,
-            pos,
-        } => {
+        CallFrame::FilterLoop(frame) => {
+            let crate::eval::FilterLoopFrame {
+                func,
+                items,
+                index,
+                out: filtered_out,
+                pending,
+                pos,
+            } = frame.as_ref();
             out.push_str("[\"filter_loop\" ");
             write_rt_value_with_thunks(out, func, thunks);
             out.push_str(" [");
@@ -1432,12 +1434,13 @@ fn write_call_frame(out: &mut String, frame: &CallFrame, thunks: &RefCell<ThunkT
             out.push_str(&pos.col.to_string());
             out.push_str("]]");
         }
-        CallFrame::FoldLoop {
-            func,
-            items,
-            index,
-            pos,
-        } => {
+        CallFrame::FoldLoop(frame) => {
+            let crate::eval::FoldLoopFrame {
+                func,
+                items,
+                index,
+                pos,
+            } = frame.as_ref();
             out.push_str("[\"fold_loop\" ");
             write_rt_value_with_thunks(out, func, thunks);
             out.push_str(" [");
@@ -1455,12 +1458,13 @@ fn write_call_frame(out: &mut String, frame: &CallFrame, thunks: &RefCell<ThunkT
             out.push_str(&pos.col.to_string());
             out.push_str("]]");
         }
-        CallFrame::UpdateMap {
-            map,
-            key,
-            pending,
-            pos,
-        } => {
+        CallFrame::UpdateMap(frame) => {
+            let crate::eval::UpdateMapFrame {
+                map,
+                key,
+                pending,
+                pos,
+            } = frame.as_ref();
             out.push_str("[\"update_map\" ");
             write_rt_value_with_thunks(out, &Value::Map(map.clone()), thunks);
             out.push(' ');
@@ -1482,12 +1486,13 @@ fn write_call_frame(out: &mut String, frame: &CallFrame, thunks: &RefCell<ThunkT
             out.push_str(&pos.col.to_string());
             out.push_str("]]");
         }
-        CallFrame::UpdateRecord {
-            record,
-            field,
-            pending,
-            pos,
-        } => {
+        CallFrame::UpdateRecord(frame) => {
+            let crate::eval::UpdateRecordFrame {
+                record,
+                field,
+                pending,
+                pos,
+            } = frame.as_ref();
             out.push_str("[\"update_record\" ");
             write_rt_value_with_thunks(out, &Value::Record(Arc::clone(record)), thunks);
             out.push(' ');
@@ -5760,7 +5765,7 @@ impl SnapshotDecoder<'_> {
                     pc,
                     locals,
                     stack_base,
-                    handlers,
+                    handlers: crate::eval::HandlerStack::from_vec(handlers),
                 })
             }
             (
@@ -5784,13 +5789,13 @@ impl SnapshotDecoder<'_> {
                     out.push(self.decode_rt_value(n)?);
                 }
                 let pos = decode_pos(pos_node)?;
-                Ok(CallFrame::MapLoop {
+                Ok(CallFrame::MapLoop(Box::new(crate::eval::MapLoopFrame {
                     func,
                     items: crate::value::ListVal::new(items),
                     index,
                     out,
                     pos,
-                })
+                })))
             }
             (
                 "filter_loop",
@@ -5833,14 +5838,16 @@ impl SnapshotDecoder<'_> {
                     }
                 };
                 let pos = decode_pos(pos_node)?;
-                Ok(CallFrame::FilterLoop {
-                    func,
-                    items: crate::value::ListVal::new(items),
-                    index,
-                    out,
-                    pending,
-                    pos,
-                })
+                Ok(CallFrame::FilterLoop(Box::new(
+                    crate::eval::FilterLoopFrame {
+                        func,
+                        items: crate::value::ListVal::new(items),
+                        index,
+                        out,
+                        pending,
+                        pos,
+                    },
+                )))
             }
             (
                 "fold_loop",
@@ -5856,12 +5863,12 @@ impl SnapshotDecoder<'_> {
                 }
                 let index = decode_usize(idx_node)?;
                 let pos = decode_pos(pos_node)?;
-                Ok(CallFrame::FoldLoop {
+                Ok(CallFrame::FoldLoop(Box::new(crate::eval::FoldLoopFrame {
                     func,
                     items: crate::value::ListVal::new(items),
                     index,
                     pos,
-                })
+                })))
             }
             ("update_map", [_, map_node, key_node, pending_node, pos_node]) => {
                 let Some(map) = self.decode_rt_value(map_node)?.into_map() else {
@@ -5896,12 +5903,14 @@ impl SnapshotDecoder<'_> {
                     }
                 };
                 let pos = decode_pos(pos_node)?;
-                Ok(CallFrame::UpdateMap {
-                    map,
-                    key,
-                    pending,
-                    pos,
-                })
+                Ok(CallFrame::UpdateMap(Box::new(
+                    crate::eval::UpdateMapFrame {
+                        map,
+                        key,
+                        pending,
+                        pos,
+                    },
+                )))
             }
             (
                 "update_record",
@@ -5940,12 +5949,14 @@ impl SnapshotDecoder<'_> {
                     }
                 };
                 let pos = decode_pos(pos_node)?;
-                Ok(CallFrame::UpdateRecord {
-                    record,
-                    field,
-                    pending,
-                    pos,
-                })
+                Ok(CallFrame::UpdateRecord(Box::new(
+                    crate::eval::UpdateRecordFrame {
+                        record,
+                        field,
+                        pending,
+                        pos,
+                    },
+                )))
             }
             ("with_scope", [_, rf_node, rhl_node]) => Ok(CallFrame::WithScope {
                 resume_frame: decode_usize(rf_node)?,
@@ -7075,15 +7086,17 @@ mod record_artifact_tests {
                 args: vec![Value::Record(Arc::clone(&rec)), empty_map.clone()],
                 journal: Journal::new(),
                 journal_lineage: None,
-                frames: vec![CallFrame::UpdateRecord {
-                    record: Arc::clone(&rec),
-                    field: Arc::from("age"),
-                    pending: Some((
-                        Value::Func(Func(Callable::Builtin(Builtin::Add))),
-                        Value::Int(30),
-                    )),
-                    pos: Pos { line: 3, col: 5 },
-                }],
+                frames: vec![CallFrame::UpdateRecord(Box::new(
+                    crate::eval::UpdateRecordFrame {
+                        record: Arc::clone(&rec),
+                        field: Arc::from("age"),
+                        pending: Some((
+                            Value::Func(Func(Callable::Builtin(Builtin::Add))),
+                            Value::Int(30),
+                        )),
+                        pos: Pos { line: 3, col: 5 },
+                    },
+                ))],
                 stack: vec![Value::Record(Arc::clone(&rec)), empty_map.clone()],
                 pending_name: Arc::from("bump"),
                 pending_args: vec![Value::Record(Arc::clone(&rec))],
@@ -7101,8 +7114,11 @@ mod record_artifact_tests {
         assert_eq!(snap.pending_args, vec![Value::Record(Arc::clone(&rec))]);
         assert!(matches!(
             &snap.frames[0],
-            CallFrame::UpdateRecord { record, field, pending: Some((_, Value::Int(30))), pos }
-            if record == &rec && field.as_ref() == "age" && *pos == Pos { line: 3, col: 5 }
+            CallFrame::UpdateRecord(frame)
+            if frame.record == rec
+                && frame.field.as_ref() == "age"
+                && matches!(&frame.pending, Some((_, Value::Int(30))))
+                && frame.pos == Pos { line: 3, col: 5 }
         ));
         assert_eq!(snap.stack, vec![Value::Record(Arc::clone(&rec)), empty_map]);
     }
