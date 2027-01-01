@@ -728,12 +728,19 @@ pub(crate) fn builtin_arg_forcing_entries() -> u64 {
 #[cfg(test)]
 thread_local! {
     static BOUNDARY_LAZY_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BATCH_FAST_PATH_BAILOUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Number of times this thread scanned a value for lazy cells at a host boundary.
 #[cfg(test)]
 pub(crate) fn boundary_lazy_scans() -> u64 {
     BOUNDARY_LAZY_SCANS.with(std::cell::Cell::get)
+}
+
+/// Number of times this thread fell back from `call_top_batch_row` to the general VM.
+#[cfg(test)]
+pub(crate) fn batch_fast_path_bailouts() -> u64 {
+    BATCH_FAST_PATH_BAILOUTS.with(std::cell::Cell::get)
 }
 
 #[inline]
@@ -1095,6 +1102,19 @@ impl<'p, 'l> Machine<'p, 'l> {
                     stack.push(Value::Record(Arc::new(rec)));
                     pc += 1;
                 }
+                Op::MakeList(n) => {
+                    let count = usize::from(n);
+                    if self.has_budget {
+                        if let Err(stop) = self.alloc_values(count) {
+                            stack.clear();
+                            return Err(Self::attach_chunk_source(chunk, stop));
+                        }
+                    }
+                    let split = stack.len() - count;
+                    let items = stack.split_off(split);
+                    stack.push(Value::list(items));
+                    pc += 1;
+                }
                 Op::MakeTuple(n) => {
                     let count = usize::from(n);
                     if self.has_budget {
@@ -1134,10 +1154,40 @@ impl<'p, 'l> Machine<'p, 'l> {
                         return self.finish_batch_row_in_vm(chunk_id, pc, scratch);
                     }
                 }
+                Op::TryMatch { rule, fail_target } => {
+                    let scrut = stack.pop().expect("scrutinee on stack");
+                    match match_rule_lazy(
+                        &pools.pat_rules[rule as usize],
+                        &scrut,
+                        locals,
+                        positions[pc],
+                    ) {
+                        Ok(MatchOutcome::Matched) => {
+                            pc += 1;
+                        }
+                        Ok(MatchOutcome::Failed) => {
+                            pc = fail_target as usize;
+                        }
+                        Ok(MatchOutcome::NeedForce(_)) => {
+                            stack.push(scrut);
+                            self.used -= 1;
+                            return self.finish_batch_row_in_vm(chunk_id, pc, scratch);
+                        }
+                        Err(stop) => {
+                            stack.clear();
+                            return Err(Self::attach_chunk_source(chunk, stop));
+                        }
+                    }
+                }
                 Op::CallBuiltin(b, argc) => {
                     let count = usize::from(argc);
                     let split = stack.len() - count;
-                    if let Some(res) = self.try_builtin_slice(b, &stack[split..], positions[pc]) {
+                    let fast = if b == Builtin::Cons {
+                        self.try_builtin_cons_on_stack(&mut stack[split..], positions[pc])
+                    } else {
+                        self.try_builtin_slice(b, &stack[split..], positions[pc])
+                    };
+                    if let Some(res) = fast {
                         match res {
                             Ok(val) => {
                                 if count > 0 {
@@ -1161,7 +1211,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                 Op::TailCallBuiltin(b, argc) if !self.may_create_lazy => {
                     let count = usize::from(argc);
                     let split = stack.len() - count;
-                    if let Some(res) = self.try_builtin_slice(b, &stack[split..], positions[pc]) {
+                    let fast = if b == Builtin::Cons {
+                        self.try_builtin_cons_on_stack(&mut stack[split..], positions[pc])
+                    } else {
+                        self.try_builtin_slice(b, &stack[split..], positions[pc])
+                    };
+                    if let Some(res) = fast {
                         stack.clear();
                         return res.map_err(|stop| Self::attach_chunk_source(chunk, stop));
                     }
@@ -1224,6 +1279,8 @@ impl<'p, 'l> Machine<'p, 'l> {
         pc: usize,
         scratch: &mut ScratchGuard,
     ) -> Result<Value, Stop> {
+        #[cfg(test)]
+        BATCH_FAST_PATH_BAILOUTS.with(|n| n.set(n.get() + 1));
         let locals = std::mem::take(&mut scratch.locals);
         let base_depth = self.depth;
         self.depth += 1;
@@ -4129,7 +4186,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let is_tail = matches!(op, Op::TailCallBuiltin(_, _));
                             let count = usize::from(argc);
                             let split = stack.len() - count;
-                            if let Some(res) = self.try_builtin_slice(b, &stack[split..], pos) {
+                            let fast = if b == Builtin::Cons {
+                                self.try_builtin_cons_on_stack(&mut stack[split..], pos)
+                            } else {
+                                self.try_builtin_slice(b, &stack[split..], pos)
+                            };
+                            if let Some(res) = fast {
                                 let res = res?;
                                 if is_tail {
                                     stack.truncate(split);
@@ -4656,7 +4718,9 @@ fn match_step<'a>(
             },
             Value::Variant(variant),
         ) => {
-            if pat_enum != &variant.enum_name || pat_tag != &variant.tag {
+            if (!Arc::ptr_eq(pat_enum, &variant.enum_name) && pat_enum != &variant.enum_name)
+                || (!Arc::ptr_eq(pat_tag, &variant.tag) && pat_tag != &variant.tag)
+            {
                 return Ok(MatchOutcome::Failed);
             }
             match (pat_payload, &variant.payload) {
@@ -4694,15 +4758,160 @@ fn match_rule_lazy(
     locals: &mut [Value],
     pos: Pos,
 ) -> Result<MatchOutcome, Stop> {
+    let mut node_idx = rule.root;
+    let mut scrut = MatchValue::Borrowed(v);
+    loop {
+        match (&rule.nodes[node_idx as usize], scrut.as_value()) {
+            (PatRuleNode::Wild, _) => return Ok(MatchOutcome::Matched),
+            (PatRuleNode::Var(slot), _) => {
+                locals[usize::from(*slot)] = scrut.into_value();
+                return Ok(MatchOutcome::Matched);
+            }
+            (PatRuleNode::As(slot, inner), _) => {
+                locals[usize::from(*slot)] = scrut.as_value().clone();
+                node_idx = *inner;
+                continue;
+            }
+            (_, Value::Lazy(lazy)) => {
+                let next = {
+                    let guard = lazy.0.lock().unwrap_or_else(|e| e.into_inner());
+                    match &*guard {
+                        LazyState::Evaluated(inner) => MatchValue::Owned(inner.clone()),
+                        LazyState::Evaluating(_) => {
+                            return body_error("cyclic lazy evaluation", pos);
+                        }
+                        LazyState::Unevaluated(_) => {
+                            return Ok(MatchOutcome::NeedForce(lazy.clone()));
+                        }
+                    }
+                };
+                scrut = next;
+                continue;
+            }
+            (PatRuleNode::Int(a), Value::Int(b)) => {
+                return Ok(if a == b {
+                    MatchOutcome::Matched
+                } else {
+                    MatchOutcome::Failed
+                });
+            }
+            (PatRuleNode::Bool(a), Value::Bool(b)) => {
+                return Ok(if a == b {
+                    MatchOutcome::Matched
+                } else {
+                    MatchOutcome::Failed
+                });
+            }
+            (PatRuleNode::Char(a), Value::Char(b)) => {
+                return Ok(if a == b {
+                    MatchOutcome::Matched
+                } else {
+                    MatchOutcome::Failed
+                });
+            }
+            (PatRuleNode::Text(a), Value::Text(b)) => {
+                return Ok(if a == b {
+                    MatchOutcome::Matched
+                } else {
+                    MatchOutcome::Failed
+                });
+            }
+            (PatRuleNode::Unit, Value::Unit) | (PatRuleNode::Nil, Value::Option(None)) => {
+                return Ok(MatchOutcome::Matched);
+            }
+            (PatRuleNode::EmptyList, Value::List(l)) => {
+                return Ok(if l.is_empty() {
+                    MatchOutcome::Matched
+                } else {
+                    MatchOutcome::Failed
+                });
+            }
+            (PatRuleNode::Some(inner), Value::Option(Some(_))) => {
+                let next = match &scrut {
+                    MatchValue::Borrowed(Value::Option(Some(x))) => MatchValue::Borrowed(x),
+                    MatchValue::Owned(Value::Option(Some(x))) => MatchValue::Owned((**x).clone()),
+                    _ => unreachable!(),
+                };
+                scrut = next;
+                node_idx = *inner;
+                continue;
+            }
+            (PatRuleNode::Some(_), Value::Option(None)) => return Ok(MatchOutcome::Failed),
+            (PatRuleNode::Some(inner), _) => {
+                node_idx = *inner;
+                continue;
+            }
+            (PatRuleNode::Ok(inner), Value::Result(Ok(_))) => {
+                let next = match &scrut {
+                    MatchValue::Borrowed(Value::Result(Ok(x))) => MatchValue::Borrowed(x),
+                    MatchValue::Owned(Value::Result(Ok(x))) => MatchValue::Owned((**x).clone()),
+                    _ => unreachable!(),
+                };
+                scrut = next;
+                node_idx = *inner;
+                continue;
+            }
+            (PatRuleNode::Ok(_), _) => return Ok(MatchOutcome::Failed),
+            (PatRuleNode::Err(inner), Value::Result(Err(_))) => {
+                let next = match &scrut {
+                    MatchValue::Borrowed(Value::Result(Err(x))) => MatchValue::Borrowed(x),
+                    MatchValue::Owned(Value::Result(Err(x))) => MatchValue::Owned((**x).clone()),
+                    _ => unreachable!(),
+                };
+                scrut = next;
+                node_idx = *inner;
+                continue;
+            }
+            (PatRuleNode::Err(_), _) => return Ok(MatchOutcome::Failed),
+            (
+                PatRuleNode::Variant {
+                    enum_name: pat_enum,
+                    tag: pat_tag,
+                    payload: pat_payload,
+                },
+                Value::Variant(variant),
+            ) => {
+                if (!Arc::ptr_eq(pat_enum, &variant.enum_name) && pat_enum != &variant.enum_name)
+                    || (!Arc::ptr_eq(pat_tag, &variant.tag) && pat_tag != &variant.tag)
+                {
+                    return Ok(MatchOutcome::Failed);
+                }
+                match (pat_payload, &variant.payload) {
+                    (None, None) => return Ok(MatchOutcome::Matched),
+                    (Some(inner), Some(_)) => {
+                        let next = match &scrut {
+                            MatchValue::Borrowed(Value::Variant(v)) => {
+                                MatchValue::Borrowed(v.payload.as_ref().expect("checked Some"))
+                            }
+                            MatchValue::Owned(Value::Variant(v)) => {
+                                MatchValue::Owned(v.payload.as_ref().expect("checked Some").clone())
+                            }
+                            _ => unreachable!(),
+                        };
+                        scrut = next;
+                        node_idx = *inner;
+                        continue;
+                    }
+                    _ => return Ok(MatchOutcome::Failed),
+                }
+            }
+            (PatRuleNode::TypeCheck(bt, inner), val) => {
+                if !bt.matches_value(val) {
+                    return Ok(MatchOutcome::Failed);
+                }
+                node_idx = *inner;
+                continue;
+            }
+            (
+                PatRuleNode::Cons(_, _) | PatRuleNode::Tuple(_) | PatRuleNode::Record(_),
+                _,
+            ) => break,
+            _ => return Ok(MatchOutcome::Failed),
+        }
+    }
+
     let mut walk: Traversal<MatchTask<'_>, Infallible> = Traversal::new();
-    match match_step(
-        rule,
-        rule.root,
-        MatchValue::Borrowed(v),
-        locals,
-        &mut walk,
-        pos,
-    )? {
+    match match_step(rule, node_idx, scrut, locals, &mut walk, pos)? {
         MatchOutcome::Matched => {}
         other => return Ok(other),
     }

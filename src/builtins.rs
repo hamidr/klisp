@@ -520,9 +520,106 @@ impl Machine<'_, '_> {
                 }
                 self.str_of(args, pos)
             }
+            Builtin::Cdr => match args {
+                [Value::List(l)] => Ok(Value::List(l.tail())),
+                [Value::Lazy(_)] => return None,
+                _ => body_error("argument is not a list", pos),
+            },
+            Builtin::Some => match self.alloc_values(1) {
+                Ok(()) => Ok(Value::some(args[0].clone())),
+                Err(e) => Err(e),
+            },
+            Builtin::Ok => match self.alloc_values(1) {
+                Ok(()) => Ok(Value::ok(args[0].clone())),
+                Err(e) => Err(e),
+            },
+            Builtin::Err => match self.alloc_values(1) {
+                Ok(()) => Ok(Value::err(args[0].clone())),
+                Err(e) => Err(e),
+            },
+            Builtin::BytesLen => match args {
+                [Value::Bytes(b)] => Ok(Value::Int(b.len() as i64)),
+                [Value::Lazy(_)] => return None,
+                _ => body_error("argument is not bytes", pos),
+            },
+            Builtin::BytesGet => match args {
+                [Value::Bytes(b), Value::Int(i)] => Ok(usize::try_from(*i)
+                    .ok()
+                    .and_then(|idx| b.get(idx))
+                    .map_or_else(Value::nil, |&byte| Value::some(Value::Int(i64::from(byte))))),
+                [Value::Lazy(_), _] | [_, Value::Lazy(_)] => return None,
+                _ => body_error("arguments are not bytes and an int", pos),
+            },
+            Builtin::DynKind => match args {
+                [Value::Dyn(d)] => Ok(Value::text(d.kind_name())),
+                [Value::Lazy(_)] => return None,
+                _ => body_error("argument is not dyn", pos),
+            },
+            Builtin::DynGet => match args {
+                [Value::Dyn(d), Value::Text(k)] => match d.as_ref() {
+                    crate::dyn_val::DynVal::Object(map) => match map.get(k.as_ref()) {
+                        Some(v) => match self.alloc(std::mem::size_of::<Value>()) {
+                            Ok(()) => Ok(Value::some(Value::Dyn(Arc::clone(v)))),
+                            Err(e) => Err(e),
+                        },
+                        None => Ok(Value::nil()),
+                    },
+                    _ => Ok(Value::nil()),
+                },
+                [Value::Lazy(_), _] | [_, Value::Lazy(_)] => return None,
+                _ => body_error("arguments are not dyn and text", pos),
+            },
+            Builtin::DynAt => match args {
+                [Value::Dyn(d), Value::Int(i)] => match d.as_ref() {
+                    crate::dyn_val::DynVal::Array(items) => {
+                        match usize::try_from(*i).ok().and_then(|idx| items.get(idx)) {
+                            Some(v) => match self.alloc(std::mem::size_of::<Value>()) {
+                                Ok(()) => Ok(Value::some(Value::Dyn(Arc::clone(v)))),
+                                Err(e) => Err(e),
+                            },
+                            None => Ok(Value::nil()),
+                        }
+                    }
+                    _ => Ok(Value::nil()),
+                },
+                [Value::Lazy(_), _] | [_, Value::Lazy(_)] => return None,
+                _ => body_error("arguments are not dyn and int", pos),
+            },
             _ => return None,
         };
         Some(res)
+    }
+
+    #[inline]
+    pub(crate) fn try_builtin_cons_on_stack(
+        &mut self,
+        stack: &mut [Value],
+        pos: Pos,
+    ) -> Option<Result<Value, Stop>> {
+        if stack.len() != 2 {
+            return Some(body_error("arguments are not an element and a list", pos));
+        }
+        if !matches!(stack[1], Value::List(_)) {
+            if matches!(stack[1], Value::Lazy(_)) {
+                return None;
+            }
+            return Some(body_error("arguments are not an element and a list", pos));
+        }
+        let list_val = std::mem::replace(&mut stack[1], Value::Unit);
+        let head = std::mem::replace(&mut stack[0], Value::Unit);
+        let Some(l) = list_val.into_list() else {
+            unreachable!();
+        };
+        let (steps, alloc) = l.cons_cost();
+        if let Err(e) = self.spend(steps) {
+            return Some(Err(e));
+        }
+        if alloc > 0 {
+            if let Err(e) = self.alloc_values(alloc) {
+                return Some(Err(e));
+            }
+        }
+        Some(Ok(Value::List(l.cons(head))))
     }
 
     pub(crate) fn builtin(
@@ -558,7 +655,16 @@ impl Machine<'_, '_> {
             | Builtin::SetLen
             | Builtin::Fst
             | Builtin::Snd
-            | Builtin::Str => unreachable!("handled by try_builtin_slice"),
+            | Builtin::Str
+            | Builtin::Cdr
+            | Builtin::Some
+            | Builtin::Ok
+            | Builtin::Err
+            | Builtin::BytesLen
+            | Builtin::BytesGet
+            | Builtin::DynKind
+            | Builtin::DynGet
+            | Builtin::DynAt => unreachable!("handled by try_builtin_slice"),
             Builtin::Chars => match args.as_slice() {
                 [Value::Text(s)] => {
                     let count = s.chars().count();
@@ -586,10 +692,6 @@ impl Machine<'_, '_> {
                 }
                 Ok(Value::List(l.reverse()))
             }
-            Builtin::Cdr => match args.as_slice() {
-                [Value::List(l)] => Ok(Value::List(l.tail())),
-                _ => body_error("argument is not a list", pos),
-            },
             Builtin::Cons => {
                 if !matches!(args.as_slice(), [_, Value::List(_)]) {
                     return body_error("arguments are not an element and a list", pos);
@@ -605,18 +707,6 @@ impl Machine<'_, '_> {
                     self.alloc_values(alloc)?;
                 }
                 Ok(Value::List(l.cons(head)))
-            }
-            Builtin::Some => {
-                self.alloc_values(1)?;
-                Ok(Value::some(args[0].clone()))
-            }
-            Builtin::Ok => {
-                self.alloc_values(1)?;
-                Ok(Value::ok(args[0].clone()))
-            }
-            Builtin::Err => {
-                self.alloc_values(1)?;
-                Ok(Value::err(args[0].clone()))
             }
             Builtin::Assoc => self.assoc_map(args, pos),
             Builtin::Dissoc => self.dissoc_map(args, pos),
@@ -664,55 +754,12 @@ impl Machine<'_, '_> {
                 _ => body_error("argument is not a set", pos),
             },
             Builtin::SetFromList => self.set_from_list(&args, pos),
-            Builtin::BytesLen => match args.as_slice() {
-                [Value::Bytes(b)] => Ok(Value::Int(b.len() as i64)),
-                _ => body_error("argument is not bytes", pos),
-            },
-            Builtin::BytesGet => match args.as_slice() {
-                [Value::Bytes(b), Value::Int(i)] => Ok(usize::try_from(*i)
-                    .ok()
-                    .and_then(|idx| b.get(idx))
-                    .map_or_else(Value::nil, |&byte| Value::some(Value::Int(i64::from(byte))))),
-                _ => body_error("arguments are not bytes and an int", pos),
-            },
             Builtin::BytesSlice => self.bytes_slice(&args, pos),
             Builtin::BytesConcat => self.bytes_concat(&args, pos),
             Builtin::BytesFromList => self.bytes_from_list(&args, pos),
             Builtin::BytesToList => self.bytes_to_list(&args, pos),
             Builtin::BytesFromUtf8 => self.bytes_from_utf8(&args, pos),
             Builtin::BytesToUtf8 => self.bytes_to_utf8(&args, pos),
-            Builtin::DynKind => match args.as_slice() {
-                [Value::Dyn(d)] => Ok(Value::text(d.kind_name())),
-                _ => body_error("argument is not dyn", pos),
-            },
-            Builtin::DynGet => match args.as_slice() {
-                [Value::Dyn(d), Value::Text(k)] => match d.as_ref() {
-                    crate::dyn_val::DynVal::Object(map) => match map.get(k.as_ref()) {
-                        Some(v) => {
-                            self.alloc(std::mem::size_of::<Value>())?;
-                            Ok(Value::some(Value::Dyn(Arc::clone(v))))
-                        }
-                        None => Ok(Value::nil()),
-                    },
-                    _ => Ok(Value::nil()),
-                },
-                _ => body_error("arguments are not dyn and text", pos),
-            },
-            Builtin::DynAt => match args.as_slice() {
-                [Value::Dyn(d), Value::Int(i)] => match d.as_ref() {
-                    crate::dyn_val::DynVal::Array(items) => {
-                        match usize::try_from(*i).ok().and_then(|idx| items.get(idx)) {
-                            Some(v) => {
-                                self.alloc(std::mem::size_of::<Value>())?;
-                                Ok(Value::some(Value::Dyn(Arc::clone(v))))
-                            }
-                            None => Ok(Value::nil()),
-                        }
-                    }
-                    _ => Ok(Value::nil()),
-                },
-                _ => body_error("arguments are not dyn and int", pos),
-            },
             Builtin::PipeFromList => match args.as_slice() {
                 [Value::List(l)] => {
                     self.alloc_values(1)?;

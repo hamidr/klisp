@@ -500,3 +500,93 @@ fn given_cancel_mid_batch_when_call_batch_all_then_subsequent_rows_return_cancel
     assert_eq!(outcomes[3].result, Err(CallError::Cancelled));
     assert_eq!(outcomes[3].fuel_used, 0);
 }
+
+#[test]
+fn given_dyn_and_match_function_when_called_then_stays_on_fast_path_and_matches_step() {
+    let f = function(
+        "dyn_nav",
+        r#"(fn [^dyn doc]
+             (if (= (dyn/kind doc) "object")
+               (match (dyn/get doc "items")
+                 nil 0
+                 (some items)
+                   (match (dyn/at items 1)
+                     nil 0
+                     (some item)
+                       (match (dyn/get item "id")
+                         nil 0
+                         (some _) 1)))
+               0))"#,
+    );
+    let doc = Value::dyn_val(
+        crate::DynVal::from_json(r#"{"items":[{"id":10},{"id":20}]}"#).expect("parse json"),
+    );
+    let limits = Limits::unbounded(10_000);
+    let before = crate::eval::batch_fast_path_bailouts();
+    let out = f.call(&[doc.clone()], &limits);
+    let after = crate::eval::batch_fast_path_bailouts();
+    assert_eq!(out.result, Ok(Value::Int(1)));
+    assert_eq!(
+        after, before,
+        "dyn/kind, dyn/get, dyn/at, and match should stay on fast path"
+    );
+    assert_call_matches_step(&f, &[doc], &limits);
+}
+
+#[test]
+fn given_o1_builtins_when_called_then_stay_on_fast_path_and_match_step() {
+    let f = function(
+        "o1_ops",
+        r#"(fn [^bytes bs ^(list int) xs]
+             (let [n (bytes/len bs)
+                   b (match (bytes/get bs 0) nil 0 (some v) v)
+                   ys (cons (+ n b) (cdr xs))
+                   opt (some ys)
+                   r1 (ok opt)
+                   r2 (err "bad")]
+               (match r1
+                 (ok (some [h & _])) (match r2 (err _) h _ 0)
+                 _ 0)))"#,
+    );
+    let args = [
+        Value::bytes(vec![65, 66, 67]),
+        Value::list(vec![Value::Int(1), Value::Int(2)]),
+    ];
+    let limits = Limits::unbounded(10_000);
+    let before = crate::eval::batch_fast_path_bailouts();
+    let out = f.call(&args, &limits);
+    let after = crate::eval::batch_fast_path_bailouts();
+    assert_eq!(out.result, Ok(Value::Int(68)));
+    assert_eq!(
+        after, before,
+        "bytes/len, bytes/get, cdr, cons, some, ok, err, and match should stay on fast path"
+    );
+    assert_call_matches_step(&f, &args, &limits);
+}
+
+#[test]
+fn given_lazy_args_to_o1_builtins_and_match_when_called_then_force_and_match_step() {
+    let f = function(
+        "lazy_o1",
+        r#"(fn [^dyn doc ^bytes bs ^(list int) xs]
+             (let [ld 'doc
+                   lb 'bs
+                   lx 'xs
+                   _ (some '(/ 1 0))
+                   _ (ok '(/ 1 0))
+                   _ (err '(/ 1 0))
+                   n (bytes/len lb)
+                   b (match (bytes/get lb 0) nil 0 (some v) v)
+                   ys (cons n (cdr lx))
+                   k (dyn/kind ld)
+                   g (match (dyn/get ld "k") nil 0 (some _) 1)]
+               (+ (+ n b) (+ g (if (= k "object") (match ys [h & _] h [] 0) 0)))))"#,
+    );
+    let args = [
+        Value::dyn_val(crate::DynVal::from_json(r#"{"k":1}"#).expect("parse json")),
+        Value::bytes(vec![10, 20]),
+        Value::list(vec![Value::Int(5), Value::Int(6)]),
+    ];
+    let limits = Limits::unbounded(10_000);
+    assert_call_matches_step(&f, &args, &limits);
+}
