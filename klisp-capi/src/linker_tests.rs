@@ -185,7 +185,7 @@ fn given_extern_fn_when_compiled_serialized_and_linked_via_capi_then_round_trips
     unsafe { klisp_signature_free(ext_sig) };
 
     let artifact = try_artifact_text(&caller).unwrap();
-    assert!(artifact.contains(":version 6"));
+    assert!(artifact.contains(":version 7"));
     assert!(artifact.contains(":externs"));
 
     let restored = Compiled::from(|out, e| unsafe {

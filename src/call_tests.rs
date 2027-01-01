@@ -704,3 +704,26 @@ fn given_recursive_fib_when_called_then_stays_in_single_step_one_frame_entry() {
         "bytecode-to-bytecode calls and returns should stay inside one step_one_frame entry"
     );
 }
+
+#[test]
+fn given_recursive_global_call_when_compiled_then_emits_fused_call_global_and_round_trips() {
+    let fib = function(
+        "fib",
+        "(fn [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))",
+    );
+    let art = fib.to_artifact_text();
+    assert!(
+        art.contains(r#"["call_global" 0 1]"#),
+        "expected fused call_global op in artifact, got: {art}"
+    );
+    assert!(
+        !art.contains(r#"["load_global""#),
+        "expected load_global to be fused away, got: {art}"
+    );
+    let restored = CompiledFn::from_artifact_text(&art).unwrap();
+    let limits = Limits::unbounded(50_000);
+    assert_eq!(
+        restored.call(&[Value::Int(10)], &limits).result.unwrap(),
+        Value::Int(55)
+    );
+}

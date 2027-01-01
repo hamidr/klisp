@@ -253,7 +253,7 @@ fn given_compiled_fn_with_when_and_or_when_artifact_round_tripped_then_v3_compat
     let f = compile(src);
     let text = f.to_artifact_text();
     assert!(
-        text.contains(":version 6"),
+        text.contains(":version 7"),
         "expected ARTIFACT_VERSION = 6 in artifact text"
     );
     let restored = CompiledFn::from_artifact_text(&text).expect("artifact round-trip must succeed");

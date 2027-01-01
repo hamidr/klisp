@@ -174,6 +174,8 @@ pub(crate) enum Op {
     TailCallBuiltin(Builtin, u16),
     CallHostPure(u16, u16),
     TailCallHostPure(u16, u16),
+    CallGlobal(u32, u16),
+    TailCallGlobal(u32, u16),
     Return,
 }
 
@@ -1181,6 +1183,16 @@ impl Compiler<'_> {
             return None;
         }
         self.pure_fn_indices.get(&name).map(|&(idx, _)| idx)
+    }
+
+    fn resolve_direct_global(&self, id: ExprId) -> Option<u32> {
+        let ExprNode::Var(name, origin) = self.ir.expr(id) else {
+            return None;
+        };
+        if origin == SymbolOrigin::Prelude || self.lookup_local(name, origin).is_some() {
+            return None;
+        }
+        self.globals.get(&name).copied()
     }
 
     fn emit_host_pure_thunk(&mut self, fn_idx: u16, arity: u16, pos: Pos) {
@@ -2443,6 +2455,23 @@ impl Compiler<'_> {
                         Op::TailCallHostPure(fn_idx, argc)
                     } else {
                         Op::CallHostPure(fn_idx, argc)
+                    };
+                    stack.push(EmitTask::EmitOp { op, pos });
+                    for &arg in items[1..].iter().rev() {
+                        stack.push(EmitTask::Expr {
+                            id: arg,
+                            is_tail: false,
+                        });
+                    }
+                } else if let Some(gid) = items
+                    .first()
+                    .and_then(|&head| self.resolve_direct_global(head))
+                {
+                    let argc = u16::try_from(items.len().saturating_sub(1)).unwrap_or(u16::MAX);
+                    let op = if is_tail {
+                        Op::TailCallGlobal(gid, argc)
+                    } else {
+                        Op::CallGlobal(gid, argc)
                     };
                     stack.push(EmitTask::EmitOp { op, pos });
                     for &arg in items[1..].iter().rev() {

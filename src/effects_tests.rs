@@ -589,7 +589,7 @@ fn artifact_v3_round_trips_effects_and_ops_while_v2_rejects_but_keeps_expanded()
     )
     .expect("eff_roundtrip declares");
     let art = f.to_artifact_text();
-    assert!(art.starts_with("{:version 6 "), "{art}");
+    assert!(art.starts_with("{:version 7 "), "{art}");
     let restored = CompiledFn::from_artifact_text(&art).expect("v5 artifact round-trips");
     assert_eq!(restored.signature(), f.signature());
     assert_eq!(
@@ -610,7 +610,7 @@ fn artifact_v3_round_trips_effects_and_ops_while_v2_rejects_but_keeps_expanded()
         Ok(Value::Int(5))
     );
 
-    let v3 = art.replacen("{:version 6 ", "{:version 3 ", 1);
+    let v3 = art.replacen("{:version 7 ", "{:version 3 ", 1);
     assert_eq!(
         CompiledFn::from_artifact_text(&v3).unwrap_err(),
         ArtifactError::UnsupportedVersion(3)

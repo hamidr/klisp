@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-const ARTIFACT_VERSION: i64 = 6;
+const ARTIFACT_VERSION: i64 = 7;
 const CACHE_VERSION: i64 = 3;
 
 /// Error returned when decoding a serialized bytecode artifact or [`IoCache`] snapshot.
@@ -1009,6 +1009,20 @@ fn write_op(out: &mut String, op: &Op, pools: &crate::bytecode::ChunkPools) {
         Op::TailCallHostPure(idx, n) => {
             out.push_str("[\"tail_call_host_pure\" ");
             out.push_str(&idx.to_string());
+            out.push(' ');
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        Op::CallGlobal(g, n) => {
+            out.push_str("[\"call_global\" ");
+            out.push_str(&g.to_string());
+            out.push(' ');
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        Op::TailCallGlobal(g, n) => {
+            out.push_str("[\"tail_call_global\" ");
+            out.push_str(&g.to_string());
             out.push(' ');
             out.push_str(&n.to_string());
             out.push(']');
@@ -4742,6 +4756,8 @@ fn decode_op(node: &Node, pools: &mut crate::bytecode::ChunkPools) -> Result<Op,
         ("tail_call_host_pure", [_, idx, n]) => {
             Ok(Op::TailCallHostPure(decode_u16(idx)?, decode_u16(n)?))
         }
+        ("call_global", [_, g, n]) => Ok(Op::CallGlobal(decode_u32(g)?, decode_u16(n)?)),
+        ("tail_call_global", [_, g, n]) => Ok(Op::TailCallGlobal(decode_u32(g)?, decode_u16(n)?)),
         ("ret", [_]) => Ok(Op::Return),
         _ => Err(ArtifactError::InvalidFormat(format!("invalid op `{tag}`"))),
     }
@@ -5073,7 +5089,9 @@ fn verify_chunks(
                         "local slot out of bounds".to_string(),
                     ));
                 }
-                Op::LoadGlobal(gid) if *gid >= num_chunks => {
+                Op::LoadGlobal(gid) | Op::CallGlobal(gid, _) | Op::TailCallGlobal(gid, _)
+                    if *gid >= num_chunks =>
+                {
                     return Err(ArtifactError::InvalidFormat(
                         "global chunk id out of bounds".to_string(),
                     ));
@@ -5254,7 +5272,9 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
             | Op::CallBuiltin(_, n)
             | Op::TailCallBuiltin(_, n)
             | Op::CallHostPure(_, n)
-            | Op::TailCallHostPure(_, n) => {
+            | Op::TailCallHostPure(_, n)
+            | Op::CallGlobal(_, n)
+            | Op::TailCallGlobal(_, n) => {
                 let count = usize::from(*n);
                 if height < count {
                     return Err(ArtifactError::InvalidFormat(
@@ -7472,7 +7492,7 @@ mod record_artifact_tests {
             "(fn [^int x] (let [s (math/scale x) w (db/write s)] (pipe/collect (events/nums w))))";
         let orig = crate::declare_with(&dialect, "workflow", src).expect("declare workflow");
         let artifact = orig.to_artifact_text();
-        let stale = artifact.replacen("{:version 6 ", "{:version 99 ", 1);
+        let stale = artifact.replacen("{:version 7 ", "{:version 99 ", 1);
 
         assert_eq!(
             CompiledFn::from_artifact_text_with_dialect(&dialect, &stale).unwrap_err(),
@@ -7513,7 +7533,7 @@ mod record_artifact_tests {
         let stale = crate::declare_with(&dialect, "workflow", src)
             .expect("declare")
             .to_artifact_text()
-            .replacen("{:version 6 ", "{:version 99 ", 1);
+            .replacen("{:version 7 ", "{:version 99 ", 1);
 
         let no_cmd = Dialect::new()
             .pipe_source(dialect.pipe_sources()[0].clone())
@@ -7563,7 +7583,7 @@ mod record_artifact_tests {
         let stale = crate::declare_with(&dialect, "workflow", src)
             .expect("declare")
             .to_artifact_text()
-            .replacen("{:version 6 ", "{:version 99 ", 1);
+            .replacen("{:version 7 ", "{:version 99 ", 1);
 
         let wrong_cmd = CommandSig::new(
             "db/write",
@@ -7637,7 +7657,7 @@ mod record_artifact_tests {
         let orig = crate::declare("inc", "(fn [^int x] (+ x 1))").expect("declare");
         let drifted = orig
             .to_artifact_text()
-            .replacen("{:version 6 ", "{:version 99 ", 1)
+            .replacen("{:version 7 ", "{:version 99 ", 1)
             .replacen(":ret \"int\"", ":ret \"text\"", 1);
 
         let err = recompile_artifact(&Dialect::new(), "inc", &drifted).unwrap_err();
@@ -7665,7 +7685,7 @@ mod record_artifact_tests {
             .expect("declare open-record trigger");
         let stale = orig
             .to_artifact_text()
-            .replacen("{:version 6 ", "{:version 99 ", 1);
+            .replacen("{:version 7 ", "{:version 99 ", 1);
 
         let recompiled = recompile_artifact(&Dialect::new(), "trigger", &stale)
             .expect("recompile_artifact must unify stored OpenRecord base fields automatically");
@@ -7698,7 +7718,7 @@ mod record_artifact_tests {
             .expect("declare with old prelude");
         let stale = orig
             .to_artifact_text()
-            .replacen("{:version 6 ", "{:version 99 ", 1);
+            .replacen("{:version 7 ", "{:version 99 ", 1);
 
         let new_dialect = Dialect::new().prelude("(defsyntax + ([?a ?b] \"broken\"))");
         let recompiled =
@@ -7715,7 +7735,7 @@ mod record_artifact_tests {
         let orig = crate::declare("f", "(fn [^int x] (+ x 1))").expect("declare");
         let tampered = orig
             .to_artifact_text()
-            .replacen("{:version 6 ", "{:version 99 ", 1)
+            .replacen("{:version 7 ", "{:version 99 ", 1)
             .replacen("(+ x 1)", "(do (defsyntax m ([?a] ?a)) (m (+ x 1)))", 1);
         assert!(matches!(
             recompile_artifact(&Dialect::new(), "f", &tampered).unwrap_err(),
@@ -7810,7 +7830,7 @@ mod record_artifact_tests {
         let loaded = CompiledFn::from_artifact_text(&artifact).expect("from_artifact_text bytes");
         assert_eq!(loaded.signature(), f.signature());
 
-        let stale = artifact.replacen("{:version 6 ", "{:version 99 ", 1);
+        let stale = artifact.replacen("{:version 7 ", "{:version 99 ", 1);
         let recompiled =
             recompile_artifact(&dialect, "run_bytes", &stale).expect("recompile bytes");
         assert_eq!(recompiled.signature(), f.signature());
@@ -7880,7 +7900,7 @@ mod record_artifact_tests {
         assert!(pure_fn.signature().effects.is_pure());
         let pure_art = pure_fn.to_artifact_text();
         assert!(
-            pure_art.starts_with("{:version 6 "),
+            pure_art.starts_with("{:version 7 "),
             "expected v6 artifact, got: {pure_art}"
         );
         assert!(pure_art.contains(r#"["push_with" ["fx/a"]]"#), "{pure_art}");
@@ -7901,7 +7921,7 @@ mod record_artifact_tests {
         .expect("declare partial_with");
         assert!(partial_fn.signature().effects.io);
         let partial_art = partial_fn.to_artifact_text();
-        assert!(partial_art.starts_with("{:version 6 "), "{partial_art}");
+        assert!(partial_art.starts_with("{:version 7 "), "{partial_art}");
         let loaded_partial =
             CompiledFn::from_artifact_text(&partial_art).expect("v6 partial_with round-trip");
         let mut journal = Journal::new();
@@ -7924,7 +7944,7 @@ mod record_artifact_tests {
         .expect("declare spec_with");
         assert!(spec_fn.signature().effects.is_pure());
         let spec_art = spec_fn.to_artifact_text();
-        assert!(spec_art.starts_with("{:version 6 "), "{spec_art}");
+        assert!(spec_art.starts_with("{:version 7 "), "{spec_art}");
         let loaded_spec = CompiledFn::from_artifact_text_with_dialect(&dialect, &spec_art)
             .expect("v6 spec_with round-trip");
         assert_eq!(
@@ -7954,8 +7974,8 @@ mod record_artifact_tests {
         )
         .expect("declare pure_with");
         let v6 = f.to_artifact_text();
-        assert!(v6.starts_with("{:version 6 "), "{v6}");
-        let v5 = v6.replacen("{:version 6 ", "{:version 5 ", 1);
+        assert!(v6.starts_with("{:version 7 "), "{v6}");
+        let v5 = v6.replacen("{:version 7 ", "{:version 5 ", 1);
         assert_eq!(
             CompiledFn::from_artifact_text(&v5).unwrap_err(),
             ArtifactError::UnsupportedVersion(5)

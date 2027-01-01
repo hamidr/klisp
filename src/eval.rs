@@ -4448,6 +4448,43 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 stack.push(res);
                             }
                         }
+                        Op::CallGlobal(cid, argc) | Op::TailCallGlobal(cid, argc) => {
+                            let is_tail = matches!(op, Op::TailCallGlobal(_, _));
+                            let count = usize::from(argc);
+                            let split = stack.len() - count;
+                            let (reused, inherited_base) = if is_tail {
+                                match frames.pop() {
+                                    Some(old) => {
+                                        self.release_frame(&old);
+                                        match old {
+                                            CallFrame::Bytecode {
+                                                locals, stack_base, ..
+                                            } => (locals, stack_base),
+                                            _ => (Vec::new(), split),
+                                        }
+                                    }
+                                    None => (Vec::new(), split),
+                                }
+                            } else {
+                                if base_depth + frames.len() >= self.limits.max_depth {
+                                    return body_error("recursion too deep", pos);
+                                }
+                                (self.take_spare_locals(), split)
+                            };
+                            let mut new_frame = self.make_frame_reusing(
+                                cid,
+                                &[],
+                                stack.drain(split..),
+                                pos,
+                                reused,
+                            )?;
+                            if let CallFrame::Bytecode { stack_base, .. } = &mut new_frame {
+                                *stack_base = inherited_base;
+                            }
+                            frames.push(new_frame);
+                            self.depth = base_depth + frames.len();
+                            continue 'bytecode;
+                        }
                         Op::Call(argc) | Op::TailCall(argc) => {
                             let is_tail = matches!(op, Op::TailCall(_));
                             let count = usize::from(argc);

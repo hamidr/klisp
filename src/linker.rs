@@ -718,7 +718,7 @@ fn rebase_chunk(
     }
     for op in &mut out.code {
         match op {
-            Op::LoadGlobal(g) => {
+            Op::LoadGlobal(g) | Op::CallGlobal(g, _) | Op::TailCallGlobal(g, _) => {
                 *g = checked_add_u32(layout.chunk_base, *g, "LoadGlobal")?;
             }
             Op::LoadExtern(idx) => {

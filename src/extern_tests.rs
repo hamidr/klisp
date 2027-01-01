@@ -173,10 +173,10 @@ fn given_v4_artifact_when_decoded_and_recompiled_then_returns_unsupported_versio
     let standalone = declare("inc", "(fn [^int x] (+ x 1))").expect("declare standalone fn");
     let v6_text = standalone.to_artifact_text();
     assert!(
-        v6_text.starts_with("{:version 6 "),
+        v6_text.starts_with("{:version 7 "),
         "expected v6 artifact, got: {v6_text}"
     );
-    let v4_text = v6_text.replacen("{:version 6 ", "{:version 4 ", 1);
+    let v4_text = v6_text.replacen("{:version 7 ", "{:version 4 ", 1);
     assert_eq!(
         CompiledFn::from_artifact_text(&v4_text).unwrap_err(),
         ArtifactError::UnsupportedVersion(4)
@@ -211,7 +211,7 @@ fn given_unlinked_artifact_when_round_tripped_verified_and_recompiled_without_mo
     let text = unlinked
         .try_to_artifact_text()
         .expect("unlinked artifact serialization");
-    assert!(text.starts_with("{:version 6 "), "expected v6: {text}");
+    assert!(text.starts_with("{:version 7 "), "expected v6: {text}");
     assert!(text.contains(":externs ["), "expected :externs in {text}");
 
     let restored = CompiledFn::from_artifact_text_with_dialect(&Dialect::new(), &text)
@@ -227,7 +227,7 @@ fn given_unlinked_artifact_when_round_tripped_verified_and_recompiled_without_mo
         "expected InvalidFormat mentioning extern, got {oob_err:?}"
     );
 
-    let future_text = text.replacen("{:version 6 ", "{:version 999 ", 1);
+    let future_text = text.replacen("{:version 7 ", "{:version 999 ", 1);
     let info = artifact_fallback_info_with(&future_text, SourceLimits::default())
         .expect("future version fallback info must extract :externs");
     assert_eq!(info.externs, unlinked.externs());
@@ -672,7 +672,7 @@ mod declare_with_externs_tests {
             artifact
         );
         assert!(
-            artifact.starts_with("{:version 6 "),
+            artifact.starts_with("{:version 7 "),
             "expected v6 artifact, got: {artifact}"
         );
         assert!(
@@ -708,7 +708,7 @@ mod declare_with_externs_tests {
             Err(ArtifactError::InvalidFormat(_))
         ));
 
-        let future = artifact.replacen("{:version 6 ", "{:version 999 ", 1);
+        let future = artifact.replacen("{:version 7 ", "{:version 999 ", 1);
         assert_eq!(
             CompiledFn::from_artifact_text_with_dialect(&dialect, &future).unwrap_err(),
             ArtifactError::UnsupportedVersion(999)
@@ -1576,7 +1576,7 @@ mod linker_tests {
             Value::Int(31)
         );
 
-        let future_artifact = artifact.replacen("{:version 6 ", "{:version 999 ", 1);
+        let future_artifact = artifact.replacen("{:version 7 ", "{:version 999 ", 1);
         let recompiled = recompile_artifact_with(
             &dialect,
             "triple_plus_one",
@@ -1662,9 +1662,9 @@ mod linker_tests {
             .try_to_artifact_text()
             .expect("partial artifact");
         let full_art = full_caller.try_to_artifact_text().expect("full artifact");
-        assert!(helper_art.starts_with("{:version 6 "), "{helper_art}");
-        assert!(partial_art.starts_with("{:version 6 "), "{partial_art}");
-        assert!(full_art.starts_with("{:version 6 "), "{full_art}");
+        assert!(helper_art.starts_with("{:version 7 "), "{helper_art}");
+        assert!(partial_art.starts_with("{:version 7 "), "{partial_art}");
+        assert!(full_art.starts_with("{:version 7 "), "{full_art}");
 
         let restored_helper = Arc::new(
             CompiledFn::from_artifact_text_with_dialect(&dialect, &helper_art)

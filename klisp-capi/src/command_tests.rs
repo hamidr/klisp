@@ -664,7 +664,7 @@ fn given_named_effects_and_ops_when_registered_then_capabilities_and_with_handle
         klisp_string_get_text(art_str, &mut art_ptr, &mut art_len);
         let art_text =
             std::str::from_utf8(std::slice::from_raw_parts(art_ptr.cast(), art_len)).unwrap();
-        assert!(art_text.contains(":version 6"));
+        assert!(art_text.contains(":version 7"));
 
         let mut restored_fn: *mut klisp_compiled_fn = ptr::null_mut();
         assert_eq!(

@@ -342,7 +342,7 @@ static void given_named_effects_when_registered_in_cpp_then_with_handlers_and_ar
   CHECK(OK(partial_sig.io_capability(0)) == "audit");
 
   std::string art_text = OK(partial_with.to_artifact_text());
-  CHECK(art_text.find(":version 6") != std::string::npos);
+  CHECK(art_text.find(":version 7") != std::string::npos);
   CompiledFn restored = OK(CompiledFn::from_artifact_text(art_text));
 
   klisp::Journal journal = OK(klisp::Journal::create());

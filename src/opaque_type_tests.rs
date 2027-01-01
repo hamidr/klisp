@@ -1006,7 +1006,7 @@ fn given_opaque_artifact_when_round_tripped_and_mismatched_then_backcompat_and_f
         Err(ArtifactError::InvalidFormat(_))
     ));
 
-    let stale = text.replacen(":version 6", ":version 3", 1);
+    let stale = text.replacen(":version 7", ":version 3", 1);
     let recompiled =
         recompile_artifact_with(&dialect, "sum-and-tag", &stale, SourceLimits::default())
             .expect("recompile_artifact_with with matching dialect must succeed");

@@ -412,10 +412,10 @@ fn artifact_version_fallback() {
     )
     .expect("declare tier");
     let artifact_v6 = orig.to_artifact_text();
-    assert!(artifact_v6.starts_with("{:version 6 "));
+    assert!(artifact_v6.starts_with("{:version 7 "));
 
-    for bumped_ver in [0i64, 1, 2, 3, 4, 5, 7, 999] {
-        let bumped = artifact_v6.replacen("{:version 6 ", &format!("{{:version {bumped_ver} "), 1);
+    for bumped_ver in [0i64, 1, 2, 3, 4, 5, 6, 8, 999] {
+        let bumped = artifact_v6.replacen("{:version 7 ", &format!("{{:version {bumped_ver} "), 1);
         let err =
             CompiledFn::from_artifact_text_with(&bumped, SourceLimits::default()).unwrap_err();
         assert_eq!(err, ArtifactError::UnsupportedVersion(bumped_ver));
@@ -450,7 +450,7 @@ fn artifact_version_fallback() {
         let future_artifact =
             pred_fn
                 .to_artifact_text()
-                .replacen("{:version 6 ", "{:version 42 ", 1);
+                .replacen("{:version 7 ", "{:version 42 ", 1);
         assert_eq!(
             CompiledFn::from_artifact_text(&future_artifact).unwrap_err(),
             ArtifactError::UnsupportedVersion(42)
