@@ -1256,8 +1256,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                     }
                     let split = stack.len() - count;
-                    let items = stack.split_off(split);
-                    stack.push(Value::tuple(items));
+                    let tup = Value::tuple_from_iter(stack.drain(split..));
+                    stack.push(tup);
                     pc += 1;
                 }
                 Op::GetField(idx) => {
@@ -3818,22 +3818,21 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 })));
                             } else {
                                 self.alloc_values(desc.capture_slots.len())?;
-                                let mut caps = Vec::with_capacity(desc.capture_slots.len());
-                                for (i, &s) in desc.capture_slots.iter().enumerate() {
-                                    let val = if desc.move_captures.get(i).copied().unwrap_or(false)
-                                    {
-                                        std::mem::replace(
-                                            &mut locals[usize::from(s)],
-                                            Value::nil(),
-                                        )
-                                    } else {
-                                        locals[usize::from(s)].clone()
-                                    };
-                                    caps.push(val);
-                                }
+                                let caps = Captures::from_iter_nonempty(
+                                    desc.capture_slots.iter().enumerate().map(|(i, &s)| {
+                                        if desc.move_captures.get(i).copied().unwrap_or(false) {
+                                            std::mem::replace(
+                                                &mut locals[usize::from(s)],
+                                                Value::nil(),
+                                            )
+                                        } else {
+                                            locals[usize::from(s)].clone()
+                                        }
+                                    }),
+                                );
                                 stack.push(Value::Func(Func(Callable::Closure {
                                     chunk_id: desc.chunk_id,
-                                    captures: Captures::new(caps),
+                                    captures: caps,
                                 })));
                             }
                         }
@@ -3843,20 +3842,18 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let caps = if desc.capture_slots.is_empty() {
                                 Captures::empty()
                             } else {
-                                let mut caps = Vec::with_capacity(desc.capture_slots.len());
-                                for (i, &s) in desc.capture_slots.iter().enumerate() {
-                                    let val = if desc.move_captures.get(i).copied().unwrap_or(false)
-                                    {
-                                        std::mem::replace(
-                                            &mut locals[usize::from(s)],
-                                            Value::nil(),
-                                        )
-                                    } else {
-                                        locals[usize::from(s)].clone()
-                                    };
-                                    caps.push(val);
-                                }
-                                Captures::new(caps)
+                                Captures::from_iter_nonempty(
+                                    desc.capture_slots.iter().enumerate().map(|(i, &s)| {
+                                        if desc.move_captures.get(i).copied().unwrap_or(false) {
+                                            std::mem::replace(
+                                                &mut locals[usize::from(s)],
+                                                Value::nil(),
+                                            )
+                                        } else {
+                                            locals[usize::from(s)].clone()
+                                        }
+                                    }),
+                                )
                             };
                             stack.push(Value::Lazy(LazyVal::new(Func(Callable::Closure {
                                 chunk_id: desc.chunk_id,
@@ -3874,8 +3871,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let count = usize::from(n);
                             self.alloc_values(count)?;
                             let split = stack.len() - count;
-                            let vals = stack.split_off(split);
-                            stack.push(Value::tuple(vals));
+                            let tup = Value::tuple_from_iter(stack.drain(split..));
+                            stack.push(tup);
                         }
                         Op::MakeSet(n) => {
                             let count = usize::from(n);
@@ -5603,7 +5600,7 @@ mod runtime_walk_tests {
                 }
                 1 => {
                     rule.root = rule.push(PatRuleNode::Tuple(vec![prev]));
-                    val = Value::Tuple(Arc::new(vec![val]));
+                    val = Value::tuple(vec![val]);
                 }
                 2 => {
                     rule.root = rule.push(PatRuleNode::Record(vec![(Arc::clone(&field), prev)]));
@@ -5728,11 +5725,11 @@ mod runtime_walk_tests {
         assert_eq!(locals[0], Value::Int(1));
         assert_eq!(locals[1], Value::Unit);
 
-        let tuple_val = Value::Tuple(Arc::new(vec![
+        let tuple_val = Value::tuple(vec![
             Value::Int(10),
             Value::Int(20),
             Value::Int(30),
-        ]));
+        ]);
         let tuple_rule = PatRule {
             nodes: vec![
                 PatRuleNode::Var(0),
@@ -5789,7 +5786,7 @@ mod runtime_walk_tests {
                         expected += base;
                     }
                     2 => {
-                        val = Value::Tuple(Arc::new(vec![val]));
+                        val = Value::tuple(vec![val]);
                         expected += base;
                     }
                     3 => {
@@ -5854,7 +5851,7 @@ mod runtime_walk_tests {
                     val = match i % 6 {
                         0 => Value::Option(Some(Arc::new(val))),
                         1 => Value::list(vec![val]),
-                        2 => Value::Tuple(Arc::new(vec![val])),
+                        2 => Value::tuple(vec![val]),
                         3 => {
                             let mut m = imbl::OrdMap::new();
                             m.insert(Key::Int(1), val);

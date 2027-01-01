@@ -504,8 +504,19 @@ fn unique_items(items: &mut Arc<Vec<Value>>) -> Option<Orphans> {
         .map(|items| Orphans::Values(std::mem::take(items)))
 }
 
+fn unique_slice_items(items: &mut Arc<[Value]>) -> Option<Orphans> {
+    let slice = Arc::get_mut(items)?;
+    let mut owned = Vec::new();
+    for item in slice.iter_mut() {
+        if !item.holds_no_values() {
+            owned.push(std::mem::replace(item, Value::Unit));
+        }
+    }
+    (!owned.is_empty()).then_some(Orphans::Values(owned))
+}
+
 #[derive(Clone, PartialEq)]
-pub(crate) struct Captures(Option<Arc<Vec<Value>>>);
+pub(crate) struct Captures(Option<Arc<[Value]>>);
 
 impl Captures {
     #[inline]
@@ -518,13 +529,22 @@ impl Captures {
         if items.is_empty() {
             Captures(None)
         } else {
-            Captures(Some(Arc::new(items)))
+            Captures(Some(Arc::from(items)))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_iter_nonempty(iter: impl ExactSizeIterator<Item = Value>) -> Self {
+        if iter.len() == 0 {
+            Captures(None)
+        } else {
+            Captures(Some(Arc::from_iter(iter)))
         }
     }
 
     #[inline]
     pub(crate) fn as_slice(&self) -> &[Value] {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
+        self.0.as_deref().unwrap_or(&[])
     }
 
     #[inline]
@@ -533,7 +553,7 @@ impl Captures {
     }
 
     fn take_unique_items(&mut self) -> Option<Orphans> {
-        self.0.as_mut().and_then(unique_items)
+        self.0.as_mut().and_then(unique_slice_items)
     }
 }
 
@@ -1564,7 +1584,7 @@ pub enum Value {
     /// Zero-payload `unit` value (`unit` literal).
     Unit,
     List(ListVal),
-    Tuple(Arc<Vec<Value>>),
+    Tuple(Arc<[Value]>),
     Map(OrdMap<Key, Value>),
     /// Structural typed record with deterministic sorted field names.
     Record(Arc<BTreeMap<Arc<str>, Value>>),
@@ -1639,8 +1659,12 @@ impl Value {
         Value::List(ListVal::new(items))
     }
 
-    pub fn tuple(items: Vec<Value>) -> Value {
-        Value::Tuple(Arc::new(items))
+    pub fn tuple(items: impl Into<Arc<[Value]>>) -> Value {
+        Value::Tuple(items.into())
+    }
+
+    pub(crate) fn tuple_from_iter(iter: impl ExactSizeIterator<Item = Value>) -> Value {
+        Value::Tuple(Arc::from_iter(iter))
     }
 
     /// Builds a structural record value from sorted field names and values.
@@ -2171,7 +2195,7 @@ impl Value {
     fn take_orphans(&mut self) -> Option<Orphans> {
         match self {
             Value::List(list) => unique_items(&mut list.buf),
-            Value::Tuple(items) => unique_items(items),
+            Value::Tuple(items) => unique_slice_items(items),
             Value::Func(Func(Callable::Closure { captures, .. })) => captures.take_unique_items(),
             Value::Map(map) if !map.is_empty() => Some(Orphans::Entries(std::mem::take(map))),
             Value::Record(fields) => Arc::get_mut(fields)

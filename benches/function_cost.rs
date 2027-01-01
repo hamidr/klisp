@@ -88,6 +88,13 @@ const RESULT_CLONES: &str = "(fn [n]
         acc
         (recur (+ i 1) (match r (ok v) (+ acc v) (err _) acc))))))";
 
+const TUPLE_ALLOCS: &str = "(fn [n]
+  (loop [i 0 acc 0]
+    (if (>= i n)
+      acc
+      (let [t (tuple i (+ i 1))]
+        (recur (+ i 1) (+ acc (+ (fst t) (snd t))))))))";
+
 const LOOP_ITERATIONS: i64 = 10_000;
 
 const TYPED_LETS: &str = r##"(fn [n name]
@@ -277,6 +284,7 @@ fn bench_hot_loops(c: &mut Criterion, limits: &Limits<'_>) {
     let closure_calls = declare("closure_calls", CLOSURE_CALLS).unwrap();
     let record_reads = declare("record_reads", RECORD_READS).unwrap();
     let result_clones = declare("result_clones", RESULT_CLONES).unwrap();
+    let tuple_allocs = declare("tuple_allocs", TUPLE_ALLOCS).unwrap();
     let loop_sum_lazy = declare_lazy_twin("loop_sum_lazy", LOOP_SUM_LAZY, &loop_sum, limits);
     let closure_calls_lazy = declare_lazy_twin(
         "closure_calls_lazy",
@@ -337,6 +345,9 @@ fn bench_hot_loops(c: &mut Criterion, limits: &Limits<'_>) {
     });
     group.bench_function("result_clones_10k", |b| {
         b.iter(|| result_clones.call(black_box(&[Value::Int(LOOP_ITERATIONS)]), limits))
+    });
+    group.bench_function("tuple_allocs_10k", |b| {
+        b.iter(|| tuple_allocs.call(black_box(&[Value::Int(LOOP_ITERATIONS)]), limits))
     });
     group.bench_function("loop_sum_10k_dispatch_lazy", |b| {
         b.iter(|| loop_sum_lazy.call(black_box(&[Value::Int(LOOP_ITERATIONS)]), limits))

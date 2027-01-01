@@ -54,7 +54,7 @@ fn nested_value(levels: usize, core: i64) -> Value {
     for level in 0..levels {
         value = match level % 6 {
             0 => Value::list(vec![value]),
-            1 => Value::Tuple(Arc::new(vec![Value::Int(level as i64), value])),
+            1 => Value::tuple(vec![Value::Int(level as i64), value]),
             2 => {
                 let mut fields = BTreeMap::new();
                 fields.insert(Arc::clone(&field), value);
