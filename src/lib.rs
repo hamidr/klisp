@@ -243,6 +243,16 @@ impl OpaqueTypeSpec {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static OPAQUE_TYPE_VALIDATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn opaque_type_validations() -> u64 {
+    OPAQUE_TYPE_VALIDATIONS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn is_valid_opaque_type_name(name: &str) -> bool {
     if name.is_empty() || name.trim() != name || name.contains('^') {
         return false;
@@ -277,7 +287,10 @@ pub struct Dialect {
     pub(crate) pure_fn_handlers: Arc<Vec<Arc<dyn HostPureFn>>>,
     pub(crate) opaque_types: Arc<Vec<OpaqueTypeSpec>>,
     pub(crate) opaque_dyn_codecs: Arc<Vec<(String, Arc<dyn HostDynCodec>)>>,
+    opaque_validation_cache:
+        Arc<std::sync::OnceLock<Result<Arc<std::collections::BTreeSet<String>>, Diagnostic>>>,
     pub(crate) io_capabilities: std::collections::BTreeSet<String>,
+    io_cap_validation_cache: Arc<std::sync::OnceLock<Result<(), Diagnostic>>>,
     preludes: Vec<String>,
     compiled_preludes: macros::PreludeCache,
     expansion_limits: ExpansionLimits,
@@ -546,6 +559,7 @@ impl Dialect {
     /// rejected by [`Dialect::validate_opaque_types`] and at compile/declare time.
     pub fn opaque_type(mut self, spec: OpaqueTypeSpec) -> Self {
         Arc::make_mut(&mut self.opaque_types).push(spec);
+        self.opaque_validation_cache = Arc::new(std::sync::OnceLock::new());
         self
     }
 
@@ -570,39 +584,26 @@ impl Dialect {
         codec: Arc<dyn HostDynCodec>,
     ) -> Self {
         Arc::make_mut(&mut self.opaque_dyn_codecs).push((type_name.into(), codec));
+        self.opaque_validation_cache = Arc::new(std::sync::OnceLock::new());
         self
     }
 
-    pub(crate) fn opaque_dyn_codec_names(&self) -> std::collections::BTreeSet<String> {
-        self.opaque_dyn_codecs
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    pub(crate) fn opaque_dyn_codec_handler(&self, name: &str) -> Option<Arc<dyn HostDynCodec>> {
-        self.opaque_dyn_codecs
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, h)| Arc::clone(h))
-    }
-
-    pub(crate) fn resolve_opaque_codec_handlers(
+    pub(crate) fn validated_opaque_dyn_codec_names(
         &self,
-        names: &[String],
-    ) -> Vec<Arc<dyn HostDynCodec>> {
-        names
-            .iter()
-            .filter_map(|name| self.opaque_dyn_codec_handler(name))
-            .collect()
+    ) -> Result<Arc<std::collections::BTreeSet<String>>, Diagnostic> {
+        self.opaque_validation_cache
+            .get_or_init(|| self.validate_opaque_types_uncached())
+            .clone()
     }
 
-    /// Validates every registered host opaque type specification on this dialect.
-    ///
-    /// Rejects invalid klisp type symbols, built-in type names, duplicate
-    /// registrations, and opaque dyn codecs targeting unregistered or duplicate
-    /// opaque types.
-    pub fn validate_opaque_types(&self) -> Result<(), Diagnostic> {
+    fn validate_opaque_types_uncached(
+        &self,
+    ) -> Result<Arc<std::collections::BTreeSet<String>>, Diagnostic> {
+        #[cfg(test)]
+        OPAQUE_TYPE_VALIDATIONS.with(|n| n.set(n.get() + 1));
+        if self.opaque_types.is_empty() && self.opaque_dyn_codecs.is_empty() {
+            return Ok(Arc::new(std::collections::BTreeSet::new()));
+        }
         let mut seen = std::collections::BTreeSet::new();
         for spec in self.opaque_types.iter() {
             let name = spec.name();
@@ -629,13 +630,39 @@ impl Dialect {
                     "opaque dyn codec `{name}` does not match any registered opaque type"
                 )));
             }
-            if !seen_codecs.insert(name.as_str()) {
+            if !seen_codecs.insert(name.clone()) {
                 return Err(Diagnostic::unplaced(format!(
                     "duplicate opaque dyn codec for `{name}`"
                 )));
             }
         }
-        Ok(())
+        Ok(Arc::new(seen_codecs))
+    }
+
+    pub(crate) fn opaque_dyn_codec_handler(&self, name: &str) -> Option<Arc<dyn HostDynCodec>> {
+        self.opaque_dyn_codecs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, h)| Arc::clone(h))
+    }
+
+    pub(crate) fn resolve_opaque_codec_handlers(
+        &self,
+        names: &[String],
+    ) -> Vec<Arc<dyn HostDynCodec>> {
+        names
+            .iter()
+            .filter_map(|name| self.opaque_dyn_codec_handler(name))
+            .collect()
+    }
+
+    /// Validates every registered host opaque type specification on this dialect.
+    ///
+    /// Rejects invalid klisp type symbols, built-in type names, duplicate
+    /// registrations, and opaque dyn codecs targeting unregistered or duplicate
+    /// opaque types.
+    pub fn validate_opaque_types(&self) -> Result<(), Diagnostic> {
+        self.validated_opaque_dyn_codec_names().map(|_| ())
     }
 
     /// Registers a host-defined IO capability label on this dialect.
@@ -646,6 +673,7 @@ impl Dialect {
     /// [`Dialect::validate_io_capabilities`] and at compile/declare time.
     pub fn io_capability(mut self, cap: impl Into<String>) -> Self {
         self.io_capabilities.insert(cap.into());
+        self.io_cap_validation_cache = Arc::new(std::sync::OnceLock::new());
         self
     }
 
@@ -676,14 +704,18 @@ impl Dialect {
 
     /// Validates every host-defined IO capability label registered on this dialect.
     pub fn validate_io_capabilities(&self) -> Result<(), Diagnostic> {
-        for cap in &self.io_capabilities {
-            if !io::is_valid_io_capability_name(cap) {
-                return Err(Diagnostic::unplaced(format!(
-                    "invalid IO capability `{cap}`"
-                )));
-            }
-        }
-        Ok(())
+        self.io_cap_validation_cache
+            .get_or_init(|| {
+                for cap in &self.io_capabilities {
+                    if !io::is_valid_io_capability_name(cap) {
+                        return Err(Diagnostic::unplaced(format!(
+                            "invalid IO capability `{cap}`"
+                        )));
+                    }
+                }
+                Ok(())
+            })
+            .clone()
     }
 
     /// Registers a macro prelude source containing `defsyntax` definitions.
@@ -742,7 +774,9 @@ impl Dialect {
             pure_fn_handlers: Arc::clone(&self.pure_fn_handlers),
             opaque_types: Arc::clone(&self.opaque_types),
             opaque_dyn_codecs: Arc::clone(&self.opaque_dyn_codecs),
+            opaque_validation_cache: Arc::clone(&self.opaque_validation_cache),
             io_capabilities: self.io_capabilities.clone(),
+            io_cap_validation_cache: Arc::clone(&self.io_cap_validation_cache),
             preludes: Vec::new(),
             compiled_preludes: macros::PreludeCache::default(),
             expansion_limits: self.expansion_limits,
@@ -1090,7 +1124,7 @@ fn compile_core_with_budget(
 ) -> Result<Core, Diagnostic> {
     #[cfg(test)]
     lower::bump_reads();
-    dialect.validate_opaque_types()?;
+    let opaque_codec_names = dialect.validated_opaque_dyn_codec_names()?;
     dialect.validate_io_capabilities()?;
     let reservation = lower::Reservation::new(&dialect.reserved_names, name);
     reservation.check(name, Pos { line: 1, col: 1 })?;
@@ -1115,7 +1149,6 @@ fn compile_core_with_budget(
     };
     let resolved_contract =
         dialect.resolve_contract(&lowered.meta, lowered.ir.lambda(lowered.root).pos)?;
-    let opaque_codec_names = dialect.opaque_dyn_codec_names();
     let inferred = typer::check_lambda_with_limits(
         &lowered.ir,
         &aliases,

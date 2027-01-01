@@ -1059,3 +1059,24 @@ fn given_opaque_artifact_when_round_tripped_and_mismatched_then_backcompat_and_f
         "artifact referencing opaque type without :opaque_types entry must fail closed"
     );
 }
+
+#[test]
+fn given_dialect_with_opaque_types_when_declaring_multiple_fns_then_validates_once_and_invalidates_on_mutation()
+{
+    let dialect = Dialect::new()
+        .opaque_type(OpaqueTypeSpec::new("Uuid").with_key(true))
+        .opaque_type(OpaqueTypeSpec::new("Decimal").with_ord(true));
+    let before = crate::opaque_type_validations();
+    for i in 0..5 {
+        declare_with(&dialect, &format!("f{i}"), "(fn [^Uuid u] u)").unwrap();
+    }
+    let after = crate::opaque_type_validations();
+    assert_eq!(
+        after - before,
+        1,
+        "repeated declarations on the same dialect should validate opaque types once"
+    );
+
+    let bad = dialect.clone().opaque_type(OpaqueTypeSpec::new("Uuid"));
+    assert!(declare_with(&bad, "dup", "(fn [^Uuid u] u)").is_err());
+}

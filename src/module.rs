@@ -1597,7 +1597,7 @@ fn compile_collected_with_externs(
     let target_contract = resolved_target_contract
         .as_ref()
         .map(|(name, c)| (*name, c.as_ref()));
-    let opaque_codec_names = dialect.opaque_dyn_codec_names();
+    let opaque_codec_names = dialect.validated_opaque_dyn_codec_names()?;
     let module_inferred = typer::check_module_defs_with_limits(
         &ir,
         &type_aliases,

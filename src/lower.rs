@@ -3452,6 +3452,7 @@ enum ExprTask<'a> {
 struct Lower<'a, 'b, 'g> {
     ir: IrArena,
     locals: Vec<(StrId, SymbolOrigin)>,
+    local_counts: Vec<u32>,
     aliases: &'a TypeAliases,
     enum_cache: BTreeMap<EnumId, EnumId>,
     opaque_enum_cache: BTreeMap<StrId, EnumId>,
@@ -3475,6 +3476,7 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
         Self {
             ir,
             locals: Vec::new(),
+            local_counts: Vec::new(),
             aliases,
             enum_cache: BTreeMap::new(),
             opaque_enum_cache: BTreeMap::new(),
@@ -3488,19 +3490,43 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
         }
     }
 
+    #[inline]
+    fn local_slot_idx(name: StrId, origin: SymbolOrigin) -> usize {
+        let o = match origin {
+            SymbolOrigin::User => 0,
+            SymbolOrigin::Module => 1,
+            SymbolOrigin::Prelude => 2,
+        };
+        (name.0 as usize) * 3 + o
+    }
+
     fn bind(&mut self, name: StrId, origin: SymbolOrigin, pos: Pos) -> Res<()> {
         if origin != SymbolOrigin::Prelude {
             self.reserved.check(self.ir.str(name), pos)?;
         }
+        let idx = Self::local_slot_idx(name, origin);
+        if idx >= self.local_counts.len() {
+            self.local_counts.resize(idx + 1, 0);
+        }
+        self.local_counts[idx] += 1;
         self.locals.push((name, origin));
         Ok(())
+    }
+
+    fn truncate_locals(&mut self, mark: usize) {
+        while self.locals.len() > mark {
+            let (name, origin) = self.locals.pop().expect("local entry");
+            let idx = Self::local_slot_idx(name, origin);
+            self.local_counts[idx] -= 1;
+        }
     }
 
     fn is_bound_for(&self, name: &str, origin: SymbolOrigin) -> bool {
         let Some(id) = self.ir.lookup_str(name) else {
             return false;
         };
-        self.locals.iter().any(|&(n, o)| n == id && o == origin)
+        let idx = Self::local_slot_idx(id, origin);
+        self.local_counts.get(idx).copied().unwrap_or(0) > 0
     }
 
     fn bind_pat(&mut self, root: PatId) -> Res<()> {
@@ -3720,7 +3746,7 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
             })?;
             match task {
                 ExprTask::TruncateLocals(mark) => {
-                    self.locals.truncate(mark);
+                    self.truncate_locals(mark);
                 }
                 ExprTask::BindPat(pat_id) => {
                     self.bind_pat(pat_id)?;

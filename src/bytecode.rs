@@ -978,6 +978,8 @@ struct Compiler<'a> {
     non_const_gen: &'a mut Vec<u32>,
     locals_gen: &'a mut u32,
     locals: Vec<(StrId, SymbolOrigin, u16)>,
+    local_slots: Vec<u32>,
+    local_trail: Vec<(usize, u32)>,
     next_slot: u32,
     max_slot: u32,
     slot_overflow: Option<Pos>,
@@ -1022,6 +1024,8 @@ fn compile_chunk(
         non_const_gen,
         locals_gen,
         locals: Vec::with_capacity(8),
+        local_slots: Vec::new(),
+        local_trail: Vec::with_capacity(8),
         next_slot: 0,
         max_slot: 0,
         slot_overflow: None,
@@ -1100,13 +1104,34 @@ impl Compiler<'_> {
         }
     }
 
+    #[inline]
+    fn local_slot_idx(name: StrId, origin: SymbolOrigin) -> usize {
+        let o = match origin {
+            SymbolOrigin::User => 0,
+            SymbolOrigin::Module => 1,
+            SymbolOrigin::Prelude => 2,
+        };
+        (name.0 as usize) * 3 + o
+    }
+
     fn push_local(&mut self, name: StrId, origin: SymbolOrigin, slot: u16) {
+        let idx = Self::local_slot_idx(name, origin);
+        if idx >= self.local_slots.len() {
+            self.local_slots.resize(idx + 1, 0);
+        }
+        let prev = self.local_slots[idx];
+        self.local_slots[idx] = u32::from(slot) + 1;
+        self.local_trail.push((idx, prev));
         self.locals.push((name, origin, slot));
         self.bump_locals_gen();
     }
 
     fn truncate_locals(&mut self, len: usize) {
         if self.locals.len() != len {
+            while self.local_trail.len() > len {
+                let (idx, prev) = self.local_trail.pop().expect("local trail entry");
+                self.local_slots[idx] = prev;
+            }
             self.locals.truncate(len);
             self.bump_locals_gen();
         }
@@ -1125,12 +1150,11 @@ impl Compiler<'_> {
         s as u16
     }
 
+    #[inline]
     fn lookup_local(&self, name: StrId, origin: SymbolOrigin) -> Option<u16> {
-        self.locals
-            .iter()
-            .rev()
-            .find(|&&(n, o, _)| n == name && o == origin)
-            .map(|&(_, _, s)| s)
+        let idx = Self::local_slot_idx(name, origin);
+        let raw = self.local_slots.get(idx).copied().unwrap_or(0);
+        raw.checked_sub(1).map(|s| s as u16)
     }
 
     fn resolve_direct_builtin(&self, id: ExprId) -> Option<Builtin> {
