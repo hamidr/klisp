@@ -893,6 +893,9 @@ pub(crate) fn eval_pure_batch<R: AsRef<[Value]>>(
     let mut total_fuel_used = 0u64;
     let mut m = Machine::with_used(program, limits, 0);
     let mut scratch = ScratchGuard::take();
+    let chunk_id = program.entry_chunk;
+    let entry_chunk = program.chunks.get(chunk_id as usize);
+    let max_depth_ok = limits.max_depth > 0;
     for (row, args_ref) in rows.iter().enumerate() {
         if m.has_cancel && (limits.cancel)() {
             m.reset_for_next_row();
@@ -914,7 +917,12 @@ pub(crate) fn eval_pure_batch<R: AsRef<[Value]>>(
                 total_fuel_used,
             };
         }
-        let row_res = m.call_top_batch_row(args, &mut scratch);
+        let row_res = match entry_chunk {
+            Some(chunk) if max_depth_ok && usize::from(chunk.params_count) == args.len() => {
+                m.call_entry_chunk_batch(chunk_id, chunk, args, &mut scratch)
+            }
+            _ => m.call_top_batch_row(args, &mut scratch),
+        };
         total_fuel_used = total_fuel_used.saturating_add(m.used);
         m.reset_for_next_row();
         match row_res {
@@ -949,6 +957,9 @@ pub(crate) fn eval_pure_batch_all<R: AsRef<[Value]>>(
     let mut out = Vec::with_capacity(rows.len());
     let mut m = Machine::with_used(program, limits, 0);
     let mut scratch = ScratchGuard::take();
+    let chunk_id = program.entry_chunk;
+    let entry_chunk = program.chunks.get(chunk_id as usize);
+    let max_depth_ok = limits.max_depth > 0;
     for args_ref in rows {
         if m.has_cancel && (limits.cancel)() {
             out.push(crate::CallOutcome {
@@ -965,7 +976,12 @@ pub(crate) fn eval_pure_batch_all<R: AsRef<[Value]>>(
             });
             continue;
         }
-        let row_res = m.call_top_batch_row(args, &mut scratch);
+        let row_res = match entry_chunk {
+            Some(chunk) if max_depth_ok && usize::from(chunk.params_count) == args.len() => {
+                m.call_entry_chunk_batch(chunk_id, chunk, args, &mut scratch)
+            }
+            _ => m.call_top_batch_row(args, &mut scratch),
+        };
         let fuel_used = m.used;
         m.reset_for_next_row();
         let result = match row_res {
@@ -1058,6 +1074,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         }
     }
 
+    #[inline]
     pub(crate) fn reset_for_next_row(&mut self) {
         self.release_all();
         self.used = 0;
@@ -1111,6 +1128,17 @@ impl<'p, 'l> Machine<'p, 'l> {
                 Pos::default(),
             );
         }
+        self.call_entry_chunk_batch(chunk_id, chunk, args, scratch)
+    }
+
+    #[inline]
+    fn call_entry_chunk_batch(
+        &mut self,
+        chunk_id: u32,
+        chunk: &Chunk,
+        args: &[Value],
+        scratch: &mut ScratchGuard,
+    ) -> Result<Value, Stop> {
         let total = usize::from(chunk.locals_count).max(args.len());
         self.alloc_values(total)?;
 
