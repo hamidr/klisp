@@ -1571,7 +1571,7 @@ pub enum Value {
     Set(OrdSet<Key>),
     Option(Option<Arc<Value>>),
     /// First-class polymorphic result value (`(ok v)` / `(err e)`).
-    Result(Result<Box<Value>, Box<Value>>),
+    Result(Result<Arc<Value>, Arc<Value>>),
     /// Nominal tagged union value (`Enum/Variant` or `(Enum/Variant payload)`).
     ///
     /// Constructed from scripts via `defdata` constructors (`Event/Pending`,
@@ -1611,37 +1611,9 @@ impl Clone for Value {
             Value::Opaque(o) => Value::Opaque(Arc::clone(o)),
             Value::Dyn(d) => Value::Dyn(Arc::clone(d)),
             Value::Lazy(l) => Value::Lazy(l.clone()),
-            Value::Result(_) => self.clone_result_iter(),
+            Value::Result(Ok(v)) => Value::Result(Ok(Arc::clone(v))),
+            Value::Result(Err(v)) => Value::Result(Err(Arc::clone(v))),
         }
-    }
-}
-
-impl Value {
-    #[inline(never)]
-    fn clone_result_iter(&self) -> Value {
-        let mut tags: Vec<bool> = Vec::new();
-        let mut cur = self;
-        while let Value::Result(res) = cur {
-            match res {
-                Ok(inner) => {
-                    tags.push(true);
-                    cur = inner;
-                }
-                Err(inner) => {
-                    tags.push(false);
-                    cur = inner;
-                }
-            }
-        }
-        let mut acc = cur.clone();
-        while let Some(is_ok) = tags.pop() {
-            acc = if is_ok {
-                Value::ok(acc)
-            } else {
-                Value::err(acc)
-            };
-        }
-        acc
     }
 }
 
@@ -1706,12 +1678,12 @@ impl Value {
 
     /// Builds an `Ok` result value (`(ok value)`).
     pub fn ok(value: Value) -> Value {
-        Value::Result(Ok(Box::new(value)))
+        Value::Result(Ok(Arc::new(value)))
     }
 
     /// Builds an `Err` result value (`(err value)`).
     pub fn err(value: Value) -> Value {
-        Value::Result(Err(Box::new(value)))
+        Value::Result(Err(Arc::new(value)))
     }
 
     /// Builds a nominal tagged union value (`Enum/Variant` or `(Enum/Variant payload)`).
@@ -2179,8 +2151,9 @@ impl Value {
             Value::Record(fields) => Arc::strong_count(fields) == 1,
             Value::Variant(variant) => Arc::strong_count(variant) == 1,
             Value::Map(map) => !map.is_empty(),
-            Value::Option(Some(inner)) => Arc::strong_count(inner) == 1,
-            Value::Result(_) => true,
+            Value::Option(Some(inner)) | Value::Result(Ok(inner) | Err(inner)) => {
+                Arc::strong_count(inner) == 1
+            }
             Value::Pipe(pipe) => Arc::strong_count(&pipe.0) == 1,
             Value::Lazy(lazy) => Arc::strong_count(&lazy.0) == 1,
             _ => false,
@@ -2209,12 +2182,10 @@ impl Value {
                 .and_then(Arc::into_inner)
                 .filter(|inner| !inner.holds_no_values())
                 .map(Orphans::Value),
-            Value::Result(res) => {
-                let inner = match res {
-                    Ok(b) | Err(b) => std::mem::replace(b.as_mut(), Value::Unit),
-                };
-                (!inner.holds_no_values()).then_some(Orphans::Value(inner))
-            }
+            Value::Result(Ok(inner) | Err(inner)) => Arc::get_mut(inner)
+                .map(|inner| std::mem::replace(inner, Value::Unit))
+                .filter(|inner| !inner.holds_no_values())
+                .map(Orphans::Value),
             Value::Variant(variant) => Arc::get_mut(variant)
                 .and_then(|variant| variant.payload.take())
                 .filter(|payload| !payload.holds_no_values())
@@ -3489,6 +3460,29 @@ mod opaque_tests {
         }
 
         assert_eq!(a.try_fold_ref(&mut BytesFolder), Ok("bytes:3".to_string()));
+    }
+
+    #[test]
+    fn given_result_value_when_cloned_then_shares_inner_allocation() {
+        let ok = Value::ok(Value::Int(42));
+        let ok_clone = ok.clone();
+        let (Value::Result(Ok(a)), Value::Result(Ok(b))) = (&ok, &ok_clone) else {
+            unreachable!();
+        };
+        assert!(
+            std::ptr::eq(&**a as *const Value, &**b as *const Value),
+            "cloning Value::Result(Ok) should share the inner allocation"
+        );
+
+        let err = Value::err(Value::text("boom"));
+        let err_clone = err.clone();
+        let (Value::Result(Err(c)), Value::Result(Err(d))) = (&err, &err_clone) else {
+            unreachable!();
+        };
+        assert!(
+            std::ptr::eq(&**c as *const Value, &**d as *const Value),
+            "cloning Value::Result(Err) should share the inner allocation"
+        );
     }
 }
 

@@ -227,7 +227,7 @@ enum Node<'a> {
     VariantKey(&'a VariantKey),
     KeyPayload(&'a Option<Key>),
     Shared(&'a Option<Arc<Value>>),
-    Result(&'a Result<Box<Value>, Box<Value>>),
+    Result(&'a Result<Arc<Value>, Arc<Value>>),
     Payload(&'a Option<Value>),
     Variant(&'a VariantVal),
     Leaf(Leaf<'a>),
