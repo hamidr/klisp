@@ -51,10 +51,10 @@ fn given_a_value_of_another_kind_when_taken_as_a_list_record_map_or_set_then_eac
 
 #[test]
 fn given_a_record_owned_alone_when_into_record_then_the_fields_stay_owned_alone() {
-    let mut fields = record().into_record().expect("a record");
+    let fields = record().into_record().expect("a record");
 
-    assert_eq!(Arc::strong_count(&fields), 1);
-    assert!(Arc::get_mut(&mut fields).is_some());
+    assert_eq!(fields.strong_count(), 1);
+    assert!(fields.is_unique());
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn given_a_record_shared_with_a_clone_when_into_record_then_the_fields_stay_shar
 
     let fields = value.into_record().expect("a record");
 
-    assert_eq!(Arc::strong_count(&fields), 2);
+    assert_eq!(fields.strong_count(), 2);
     drop(other);
-    assert_eq!(Arc::strong_count(&fields), 1);
+    assert_eq!(fields.strong_count(), 1);
 }

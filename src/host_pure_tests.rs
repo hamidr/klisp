@@ -464,10 +464,10 @@ fn given_pure_fn_returning_scalar_record_list_option_unit_enum_when_called_then_
                 rec_ty,
             ),
             |args: &[Value], _ctx: &mut HostCallContext<'_>| match args {
-                [Value::Text(s)] => Ok(Value::Record(Arc::new(BTreeMap::from([
+                [Value::Text(s)] => Ok(Value::record(BTreeMap::from([
                     (Arc::from("len"), Value::Int(s.len() as i64)),
                     (Arc::from("upper"), Value::Text(Arc::from(s.to_uppercase()))),
-                ])))),
+                ]))),
                 _ => Err(HostPureError::new("expected text")),
             },
         )

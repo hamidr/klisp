@@ -325,6 +325,233 @@ impl Ord for Key {
     }
 }
 
+#[derive(Clone)]
+struct RecordInner {
+    keys: Arc<[Arc<str>]>,
+    vals: Box<[Value]>,
+}
+
+/// An immutable, shape-backed structural record with deterministic sorted field names.
+///
+/// Cloning is `O(1)` via a single `Arc`; records built from the same literal shape
+/// share their sorted key array.
+#[derive(Clone)]
+pub struct RecordVal(Arc<RecordInner>);
+
+/// Iterator over sorted `(&Arc<str>, &Value)` field pairs in a [`RecordVal`].
+#[derive(Clone)]
+pub struct RecordIter<'a>(
+    std::iter::Zip<std::slice::Iter<'a, Arc<str>>, std::slice::Iter<'a, Value>>,
+);
+
+impl<'a> Iterator for RecordIter<'a> {
+    type Item = (&'a Arc<str>, &'a Value);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl ExactSizeIterator for RecordIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl DoubleEndedIterator for RecordIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back()
+    }
+}
+
+impl RecordVal {
+    pub fn empty() -> Self {
+        static EMPTY: std::sync::OnceLock<Arc<RecordInner>> = std::sync::OnceLock::new();
+        RecordVal(Arc::clone(EMPTY.get_or_init(|| {
+            Arc::new(RecordInner {
+                keys: Arc::from([]),
+                vals: Box::new([]),
+            })
+        })))
+    }
+
+    pub fn from_btree_map(map: BTreeMap<Arc<str>, Value>) -> Self {
+        if map.is_empty() {
+            return Self::empty();
+        }
+        let mut keys = Vec::with_capacity(map.len());
+        let mut vals = Vec::with_capacity(map.len());
+        for (k, v) in map {
+            keys.push(k);
+            vals.push(v);
+        }
+        Self::from_sorted_parts(Arc::from(keys), vals.into_boxed_slice())
+    }
+
+    pub fn to_btree_map(&self) -> BTreeMap<Arc<str>, Value> {
+        self.iter().map(|(k, v)| (Arc::clone(k), v.clone())).collect()
+    }
+
+    #[inline]
+    pub(crate) fn from_sorted_parts(keys: Arc<[Arc<str>]>, vals: Box<[Value]>) -> Self {
+        debug_assert_eq!(keys.len(), vals.len());
+        if keys.is_empty() {
+            return Self::empty();
+        }
+        RecordVal(Arc::new(RecordInner { keys, vals }))
+    }
+
+    pub(crate) fn from_pairs(pairs: impl IntoIterator<Item = (Arc<str>, Value)>) -> Self {
+        let mut map = BTreeMap::new();
+        for (k, v) in pairs {
+            map.insert(k, v);
+        }
+        Self::from_btree_map(map)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.keys.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.keys.is_empty()
+    }
+
+    #[inline]
+    pub fn index_of(&self, key: &str) -> Option<usize> {
+        let keys = &self.0.keys;
+        if keys.len() <= 8 {
+            keys.iter().position(|k| k.as_ref() == key)
+        } else {
+            keys.binary_search_by(|k| k.as_ref().cmp(key)).ok()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn index_of_arc(&self, key: &Arc<str>) -> Option<usize> {
+        let keys = &self.0.keys;
+        if keys.len() <= 8 {
+            keys.iter()
+                .position(|k| Arc::ptr_eq(k, key) || k.as_ref() == key.as_ref())
+        } else {
+            keys.binary_search_by(|k| {
+                if Arc::ptr_eq(k, key) {
+                    Ordering::Equal
+                } else {
+                    k.as_ref().cmp(key.as_ref())
+                }
+            })
+            .ok()
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.index_of(key).map(|idx| &self.0.vals[idx])
+    }
+
+    #[inline]
+    pub(crate) fn get_arc(&self, key: &Arc<str>) -> Option<&Value> {
+        self.index_of_arc(key).map(|idx| &self.0.vals[idx])
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.index_of(key).is_some()
+    }
+
+    #[inline]
+    pub fn keys(&self) -> std::slice::Iter<'_, Arc<str>> {
+        self.0.keys.iter()
+    }
+
+    #[inline]
+    pub fn values(&self) -> std::slice::Iter<'_, Value> {
+        self.0.vals.iter()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> RecordIter<'_> {
+        RecordIter(self.0.keys.iter().zip(self.0.vals.iter()))
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    #[inline]
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
+    #[inline]
+    pub fn shares_shape(&self, other: &RecordVal) -> bool {
+        Arc::ptr_eq(&self.0.keys, &other.0.keys)
+    }
+
+    #[inline]
+    pub(crate) fn set_field(&mut self, key: &Arc<str>, val: Value) -> bool {
+        let Some(idx) = self.index_of_arc(key) else {
+            return false;
+        };
+        Arc::make_mut(&mut self.0).vals[idx] = val;
+        true
+    }
+
+    fn take_unique_values(&mut self) -> Option<Orphans> {
+        let inner = Arc::get_mut(&mut self.0)?;
+        let mut owned = Vec::new();
+        for item in inner.vals.iter_mut() {
+            if !item.holds_no_values() {
+                owned.push(std::mem::replace(item, Value::Unit));
+            }
+        }
+        (!owned.is_empty()).then_some(Orphans::Values(owned))
+    }
+}
+
+impl std::ops::Index<&str> for RecordVal {
+    type Output = Value;
+
+    #[inline]
+    fn index(&self, key: &str) -> &Value {
+        self.get(key).expect("record field present")
+    }
+}
+
+impl std::ops::Index<&Arc<str>> for RecordVal {
+    type Output = Value;
+
+    #[inline]
+    fn index(&self, key: &Arc<str>) -> &Value {
+        self.get_arc(key).expect("record field present")
+    }
+}
+
+impl PartialEq for RecordVal {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.0.keys, &other.0.keys) || self.0.keys == other.0.keys)
+            && self.0.vals == other.0.vals
+    }
+}
+
+impl fmt::Debug for RecordVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
 /// An immutable, slice-backed list value supporting `O(1)` [`ListVal::tail`].
 #[derive(Clone)]
 pub struct ListVal {
@@ -436,7 +663,6 @@ pub struct Func(pub(crate) Callable);
 /// a time.
 enum Orphans {
     Values(Vec<Value>),
-    Fields(BTreeMap<Arc<str>, Value>),
     Entries(OrdMap<Key, Value>),
     Value(Value),
     Pipe(Option<PipeHead>, StageChain),
@@ -481,7 +707,6 @@ impl Orphans {
     fn into_values(self, out: &mut Vec<Value>) {
         match self {
             Orphans::Values(values) => out.extend(values),
-            Orphans::Fields(fields) => out.extend(fields.into_values()),
             Orphans::Entries(entries) => out.extend(entries.into_iter().map(|(_, value)| value)),
             Orphans::Value(value) => out.push(value),
             Orphans::Pipe(head, chain) => {
@@ -1587,7 +1812,7 @@ pub enum Value {
     Tuple(Arc<[Value]>),
     Map(OrdMap<Key, Value>),
     /// Structural typed record with deterministic sorted field names.
-    Record(Arc<BTreeMap<Arc<str>, Value>>),
+    Record(RecordVal),
     Set(OrdSet<Key>),
     Option(Option<Arc<Value>>),
     /// First-class polymorphic result value (`(ok v)` / `(err e)`).
@@ -1622,7 +1847,7 @@ impl Clone for Value {
             Value::List(l) => Value::List(l.clone()),
             Value::Tuple(t) => Value::Tuple(Arc::clone(t)),
             Value::Map(m) => Value::Map(m.clone()),
-            Value::Record(r) => Value::Record(Arc::clone(r)),
+            Value::Record(r) => Value::Record(r.clone()),
             Value::Set(s) => Value::Set(s.clone()),
             Value::Option(o) => Value::Option(o.clone()),
             Value::Variant(v) => Value::Variant(Arc::clone(v)),
@@ -1669,7 +1894,7 @@ impl Value {
 
     /// Builds a structural record value from sorted field names and values.
     pub fn record(fields: BTreeMap<Arc<str>, Value>) -> Value {
-        Value::Record(Arc::new(fields))
+        Value::Record(RecordVal::from_btree_map(fields))
     }
 
     /// Builds a map value from typed scalar keys and values.
@@ -2057,7 +2282,7 @@ impl Value {
             Value::List(l) => Some(Children::Items(l.as_slice().iter())),
             Value::Tuple(items) => Some(Children::Items(items.iter())),
             Value::Map(m) => Some(Children::Entries(Box::new(m.iter()))),
-            Value::Record(r) => Some(Children::Fields(Box::new(r.iter()))),
+            Value::Record(r) => Some(Children::Fields(r.iter())),
             Value::Option(Some(v)) => Some(Children::Items(std::slice::from_ref(&**v).iter())),
             Value::Result(Ok(v) | Err(v)) => {
                 Some(Children::Items(std::slice::from_ref(v.as_ref()).iter()))
@@ -2094,7 +2319,7 @@ impl<'a> Child<'a> {
 pub(crate) enum Children<'a> {
     Items(std::slice::Iter<'a, Value>),
     Entries(Box<imbl::ordmap::Iter<'a, Key, Value, imbl::shared_ptr::DefaultSharedPtr>>),
-    Fields(Box<std::collections::btree_map::Iter<'a, Arc<str>, Value>>),
+    Fields(RecordIter<'a>),
 }
 
 impl<'a> Iterator for Children<'a> {
@@ -2172,7 +2397,7 @@ impl Value {
             Value::List(list) => Arc::strong_count(&list.buf) == 1,
             Value::Tuple(items) => Arc::strong_count(items) == 1,
             Value::Func(Func(Callable::Closure { captures, .. })) => captures.is_unique(),
-            Value::Record(fields) => Arc::strong_count(fields) == 1,
+            Value::Record(fields) => fields.is_unique(),
             Value::Variant(variant) => Arc::strong_count(variant) == 1,
             Value::Map(map) => !map.is_empty(),
             Value::Option(Some(inner)) | Value::Result(Ok(inner) | Err(inner)) => {
@@ -2198,9 +2423,7 @@ impl Value {
             Value::Tuple(items) => unique_slice_items(items),
             Value::Func(Func(Callable::Closure { captures, .. })) => captures.take_unique_items(),
             Value::Map(map) if !map.is_empty() => Some(Orphans::Entries(std::mem::take(map))),
-            Value::Record(fields) => Arc::get_mut(fields)
-                .filter(|fields| !fields.is_empty())
-                .map(|fields| Orphans::Fields(std::mem::take(fields))),
+            Value::Record(fields) => fields.take_unique_values(),
             Value::Option(slot) => slot
                 .take()
                 .and_then(Arc::into_inner)
@@ -2256,8 +2479,7 @@ impl Value {
 
     /// Takes the fields out of a [`Value::Record`], or returns `None` for
     /// any other variant; see [`Value::into_list`]. The fields come back
-    /// exactly as shared as they were, so `Arc::get_mut` or `Arc::make_mut`
-    /// on a record this value owned alone updates it in place.
+    /// exactly as shared as they were.
     ///
     /// ```
     /// use klisp::Value;
@@ -2265,14 +2487,14 @@ impl Value {
     /// use std::sync::Arc;
     ///
     /// let value = Value::record(BTreeMap::from([(Arc::from("age"), Value::Int(30))]));
-    /// let mut fields = value.into_record().expect("a record");
-    /// Arc::make_mut(&mut fields).insert(Arc::from("age"), Value::Int(31));
-    /// assert_eq!(fields.get("age"), Some(&Value::Int(31)));
+    /// let fields = value.into_record().expect("a record");
+    /// assert!(fields.is_unique());
+    /// assert_eq!(fields.get("age"), Some(&Value::Int(30)));
     /// assert!(Value::Unit.into_record().is_none());
     /// ```
-    pub fn into_record(self) -> Option<Arc<BTreeMap<Arc<str>, Value>>> {
+    pub fn into_record(self) -> Option<RecordVal> {
         match &self {
-            Value::Record(fields) => Some(Arc::clone(fields)),
+            Value::Record(fields) => Some(fields.clone()),
             _ => None,
         }
     }
@@ -3507,6 +3729,28 @@ mod opaque_tests {
             std::ptr::eq(&**c as *const Value, &**d as *const Value),
             "cloning Value::Result(Err) should share the inner allocation"
         );
+    }
+
+    #[test]
+    fn given_record_val_when_built_from_same_literal_shape_then_shares_shape_and_fits_32_bytes() {
+        assert_eq!(std::mem::size_of::<Value>(), 32);
+        let f = crate::declare("mk", "(fn [n] {:id n :sq (* n n) :tag \"row\"})").unwrap();
+        let limits = crate::Limits::unbounded(10_000);
+        let r1 = f
+            .call(&[Value::Int(1)], &limits)
+            .result
+            .unwrap()
+            .into_record()
+            .unwrap();
+        let r2 = f
+            .call(&[Value::Int(2)], &limits)
+            .result
+            .unwrap()
+            .into_record()
+            .unwrap();
+        assert!(r1.shares_shape(&r2));
+        assert_eq!(r1.get("id"), Some(&Value::Int(1)));
+        assert_eq!(r2.get("sq"), Some(&Value::Int(4)));
     }
 }
 

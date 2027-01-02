@@ -648,7 +648,7 @@ impl<'a> DeftestRun<'a> {
         }
     }
 
-    fn start_script(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), Stop> {
+    fn start_script(&mut self, fields: &klisp::RecordVal) -> Result<(), Stop> {
         let text = text_field(fields, "script")?;
         let assertion = format!("(with-commands {text} ...)");
         let line = line_field(fields)?;
@@ -677,7 +677,7 @@ impl<'a> DeftestRun<'a> {
         }
     }
 
-    fn start_stubs(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), Stop> {
+    fn start_stubs(&mut self, fields: &klisp::RecordVal) -> Result<(), Stop> {
         let text = text_field(fields, "stubs")?;
         let line = line_field(fields)?;
         let assertion = format!("(with-stubs {text} ...)");
@@ -712,7 +712,7 @@ impl<'a> DeftestRun<'a> {
         }
     }
 
-    fn start_fuel(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), Stop> {
+    fn start_fuel(&mut self, fields: &klisp::RecordVal) -> Result<(), Stop> {
         let text = text_field(fields, "fuel")?;
         let line = line_field(fields)?;
         let opened = fuel_amount(text)
@@ -755,7 +755,7 @@ impl<'a> DeftestRun<'a> {
         }
     }
 
-    fn check_runtime_error(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), Stop> {
+    fn check_runtime_error(&mut self, fields: &klisp::RecordVal) -> Result<(), Stop> {
         let assertion = format!(
             "(runtime-error? {} {})",
             text_field(fields, "expected")?,
@@ -834,7 +834,7 @@ impl<'a> DeftestRun<'a> {
         Ok(outcome.result)
     }
 
-    fn check_fails(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
+    fn check_fails(&mut self, fields: &klisp::RecordVal) -> Result<(), String> {
         let expected_text = text_field(fields, "expected")?;
         let assertion = format!("(fails? {expected_text} {})", text_field(fields, "form")?);
         let line = line_field(fields)?;
@@ -857,7 +857,7 @@ impl<'a> DeftestRun<'a> {
         Ok(())
     }
 
-    fn check_signature(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
+    fn check_signature(&mut self, fields: &klisp::RecordVal) -> Result<(), String> {
         let expected_text = text_field(fields, "expected")?;
         let name_text = text_field(fields, "name")?;
         let assertion = format!("(signature? {expected_text} {name_text})");
@@ -883,7 +883,7 @@ impl<'a> DeftestRun<'a> {
         })
     }
 
-    fn check_refused(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
+    fn check_refused(&mut self, fields: &klisp::RecordVal) -> Result<(), String> {
         let expected_text = text_field(fields, "expected")?;
         let source_text = text_field(fields, "source")?;
         let assertion = format!("(refused? {expected_text} {source_text})");
@@ -911,7 +911,7 @@ impl<'a> DeftestRun<'a> {
         }
     }
 
-    fn check_true(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
+    fn check_true(&mut self, fields: &klisp::RecordVal) -> Result<(), String> {
         let actual = field(fields, "actual")?;
         if *actual != Value::Bool(true) {
             self.fail(
@@ -926,7 +926,7 @@ impl<'a> DeftestRun<'a> {
         Ok(())
     }
 
-    fn check_equal(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
+    fn check_equal(&mut self, fields: &klisp::RecordVal) -> Result<(), String> {
         let expected_text = text_field(fields, "expected")?;
         let assertion = format!("(is (= {expected_text} {}))", text_field(fields, "form")?);
         let line = line_field(fields)?;
@@ -1041,20 +1041,20 @@ fn contained_text(text: &str) -> Result<String, String> {
     Ok(expected)
 }
 
-fn field<'v>(fields: &'v BTreeMap<Arc<str>, Value>, name: &str) -> Result<&'v Value, String> {
+fn field<'v>(fields: &'v klisp::RecordVal, name: &str) -> Result<&'v Value, String> {
     fields
         .get(name)
         .ok_or_else(|| format!("assertion record lacks `:{name}`"))
 }
 
-fn text_field<'v>(fields: &'v BTreeMap<Arc<str>, Value>, name: &str) -> Result<&'v str, String> {
+fn text_field<'v>(fields: &'v klisp::RecordVal, name: &str) -> Result<&'v str, String> {
     match field(fields, name)? {
         Value::Text(text) => Ok(text),
         other => Err(format!("assertion field `:{name}` is not text: {other}")),
     }
 }
 
-fn line_field(fields: &BTreeMap<Arc<str>, Value>) -> Result<u32, String> {
+fn line_field(fields: &klisp::RecordVal) -> Result<u32, String> {
     match field(fields, "line")? {
         Value::Int(line) => {
             u32::try_from(*line).map_err(|_| format!("line {line} is out of range"))

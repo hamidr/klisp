@@ -58,7 +58,7 @@ fn nested_value(levels: usize, core: i64) -> Value {
             2 => {
                 let mut fields = BTreeMap::new();
                 fields.insert(Arc::clone(&field), value);
-                Value::Record(Arc::new(fields))
+                Value::record(fields)
             }
             3 => Value::Option(Some(Arc::new(value))),
             4 => Value::Variant(Arc::new(VariantVal {

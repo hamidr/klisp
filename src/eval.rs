@@ -7,7 +7,7 @@ use crate::traverse::{Event, Traversal};
 use crate::typer::{EffectfulLambdas, ExprDynSchemas, RecoverPatTypes};
 use crate::value::{
     Callable, Captures, Func, Key, LazyState, LazyVal, ListVal, Pipe, PipeHead, PipeStage, PipeVal,
-    Value,
+    RecordVal, Value,
 };
 use imbl::{OrdMap, OrdSet};
 use std::cell::RefCell;
@@ -503,7 +503,7 @@ pub(crate) struct UpdateMapFrame {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct UpdateRecordFrame {
-    pub(crate) record: Arc<BTreeMap<Arc<str>, Value>>,
+    pub(crate) record: RecordVal,
     pub(crate) field: Arc<str>,
     pub(crate) pending: Option<(Value, Value)>,
     pub(crate) pos: Pos,
@@ -1217,21 +1217,26 @@ impl<'p, 'l> Machine<'p, 'l> {
                     locals[usize::from(slot)] = v;
                 }
                 Op::MakeRecord(idx) => {
-                    let keys = &pools.field_lists[idx as usize];
-                    let count = keys.len();
+                    let fields = &pools.field_lists[idx as usize];
+                    let count = fields.len();
                     if self.has_budget {
-                        let key_bytes: usize = keys.iter().map(|k| k.len()).sum();
-                        if let Err(stop) = self.alloc_record(count, key_bytes) {
+                        if let Err(stop) = self.alloc_record(count, fields.key_bytes) {
                             stack.clear();
                             return Err(Self::attach_chunk_source(chunk, stop));
                         }
                     }
                     let split = stack.len() - count;
-                    let mut rec = BTreeMap::new();
-                    for (k, v) in keys.iter().zip(stack.drain(split..)) {
-                        rec.insert(Arc::clone(k), v);
-                    }
-                    stack.push(Value::Record(Arc::new(rec)));
+                    let rec = if fields.is_sorted {
+                        RecordVal::from_sorted_parts(
+                            Arc::clone(&fields.keys),
+                            stack.drain(split..).collect(),
+                        )
+                    } else {
+                        RecordVal::from_pairs(
+                            fields.keys.iter().cloned().zip(stack.drain(split..)),
+                        )
+                    };
+                    stack.push(Value::Record(rec));
                     pc += 1;
                 }
                 Op::MakeList(n) => {
@@ -1263,7 +1268,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                 Op::GetField(idx) => {
                     let field = &pools.strings[idx as usize];
                     if let Some(Value::Record(rec)) = stack.last() {
-                        if let Some(val) = rec.get(field) {
+                        if let Some(val) = rec.get_arc(field) {
                             let val = val.clone();
                             *stack.last_mut().expect("record on stack") = val;
                             pc += 1;
@@ -1643,18 +1648,18 @@ impl<'p, 'l> Machine<'p, 'l> {
 
     fn insert_updated_record(
         &mut self,
-        mut record: Arc<BTreeMap<Arc<str>, Value>>,
+        mut record: RecordVal,
         field: Arc<str>,
         val: Value,
     ) -> Result<Value, Stop> {
-        if Arc::strong_count(&record) == 1 {
+        if record.is_unique() {
             self.spend(1)?;
         } else {
             let key_bytes: usize = record.keys().map(|k| k.len()).sum();
             self.spend(record.len() as u64)?;
             self.alloc_record(record.len(), key_bytes)?;
         }
-        Arc::make_mut(&mut record).insert(field, val);
+        record.set_field(&field, val);
         Ok(Value::Record(record))
     }
 
@@ -3944,16 +3949,21 @@ impl<'p, 'l> Machine<'p, 'l> {
                             stack.push(Value::Map(map));
                         }
                         Op::MakeRecord(idx) => {
-                            let keys = &pools.field_lists[idx as usize];
-                            let count = keys.len();
-                            let key_bytes: usize = keys.iter().map(|k| k.len()).sum();
-                            self.alloc_record(count, key_bytes)?;
+                            let fields = &pools.field_lists[idx as usize];
+                            let count = fields.len();
+                            self.alloc_record(count, fields.key_bytes)?;
                             let split = stack.len() - count;
-                            let mut rec = BTreeMap::new();
-                            for (k, v) in keys.iter().zip(stack.drain(split..)) {
-                                rec.insert(Arc::clone(k), v);
-                            }
-                            stack.push(Value::Record(Arc::new(rec)));
+                            let rec = if fields.is_sorted {
+                                RecordVal::from_sorted_parts(
+                                    Arc::clone(&fields.keys),
+                                    stack.drain(split..).collect(),
+                                )
+                            } else {
+                                RecordVal::from_pairs(
+                                    fields.keys.iter().cloned().zip(stack.drain(split..)),
+                                )
+                            };
+                            stack.push(Value::Record(rec));
                         }
                         Op::MakeVariant(idx) => {
                             let desc = &pools.variants[idx as usize];
@@ -3994,7 +4004,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 }
                                 return body_error("value is not a record", pos);
                             };
-                            let Some(val) = rec.get(field) else {
+                            let Some(val) = rec.get_arc(field) else {
                                 return body_error(format!("record has no field :{field}"), pos);
                             };
                             stack.push(val.clone());
@@ -4028,22 +4038,21 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 stack.truncate(rec_idx);
                                 return body_error("value is not a record", pos);
                             };
-                            for k in keys {
+                            for k in keys.iter() {
                                 if !rec.contains_key(k) {
                                     stack.truncate(rec_idx);
                                     return body_error(format!("record has no field :{k}"), pos);
                                 }
                             }
-                            if Arc::strong_count(&rec) == 1 {
+                            if rec.is_unique() {
                                 self.spend(keys.len() as u64)?;
                             } else {
                                 let key_bytes: usize = rec.keys().map(|k| k.len()).sum();
                                 self.spend(rec.len() as u64)?;
                                 self.alloc_record(rec.len(), key_bytes)?;
                             }
-                            let out = Arc::make_mut(&mut rec);
                             for (k, v) in keys.iter().zip(stack.drain(split..)) {
-                                out.insert(Arc::clone(k), v);
+                                rec.set_field(k, v);
                             }
                             stack[rec_idx] = Value::Record(rec);
                         }

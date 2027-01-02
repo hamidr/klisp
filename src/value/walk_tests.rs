@@ -532,7 +532,7 @@ struct Old<'a>(&'a Value);
 struct OldList<'a>(&'a ListVal);
 struct OldValues<'a>(&'a [Value]);
 struct OldEntries<'a>(&'a OrdMap<Key, Value>);
-struct OldFields<'a>(&'a BTreeMap<Arc<str>, Value>);
+struct OldFields<'a>(&'a crate::RecordVal);
 struct OldVariant<'a>(&'a VariantVal);
 
 impl fmt::Debug for Old<'_> {
@@ -834,7 +834,7 @@ fn old_decode_list_form(children: &[Node]) -> Result<Value, String> {
 
 fn old_decode_map_form(pairs: &[(Node, Node)]) -> Result<Value, String> {
     if pairs.is_empty() {
-        return Ok(Value::Record(Arc::new(BTreeMap::new())));
+        return Ok(Value::Record(crate::RecordVal::empty()));
     }
     let mut rec = BTreeMap::new();
     for (k, v) in pairs {
@@ -848,7 +848,7 @@ fn old_decode_map_form(pairs: &[(Node, Node)]) -> Result<Value, String> {
             return Err(format!("duplicate record key :{field}"));
         }
     }
-    Ok(Value::Record(Arc::new(rec)))
+    Ok(Value::record(rec))
 }
 
 mod pipes {

@@ -76,12 +76,40 @@ pub(crate) struct VariantDesc {
     pub(crate) has_payload: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FieldList {
+    pub(crate) keys: Arc<[Arc<str>]>,
+    pub(crate) key_bytes: usize,
+    pub(crate) is_sorted: bool,
+}
+
+impl FieldList {
+    pub(crate) fn new(fields: Vec<Arc<str>>) -> Self {
+        let key_bytes: usize = fields.iter().map(|k| k.len()).sum();
+        let is_sorted = fields.windows(2).all(|w| w[0] < w[1]);
+        FieldList {
+            keys: Arc::from(fields),
+            key_bytes,
+            is_sorted,
+        }
+    }
+}
+
+impl std::ops::Deref for FieldList {
+    type Target = [Arc<str>];
+
+    #[inline]
+    fn deref(&self) -> &[Arc<str>] {
+        &self.keys
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ChunkPools {
     pub(crate) strings: Vec<Arc<str>>,
     pub(crate) consts: Vec<crate::value::Value>,
     pub(crate) closures: Vec<ClosureDesc>,
-    pub(crate) field_lists: Vec<Vec<Arc<str>>>,
+    pub(crate) field_lists: Vec<FieldList>,
     pub(crate) variants: Vec<VariantDesc>,
     pub(crate) pat_rules: Vec<PatRule>,
 }
@@ -107,7 +135,7 @@ impl ChunkPools {
 
     pub(crate) fn add_field_list(&mut self, fields: Vec<Arc<str>>) -> u32 {
         let idx = u32::try_from(self.field_lists.len()).unwrap_or(u32::MAX);
-        self.field_lists.push(fields);
+        self.field_lists.push(FieldList::new(fields));
         idx
     }
 
@@ -1450,7 +1478,7 @@ impl Compiler<'_> {
                     for (&(name, _), v) in fields.iter().zip(field_vals) {
                         out.insert(self.ir.str_arc(name), v);
                     }
-                    vals.push(Value::Record(Arc::new(out)));
+                    vals.push(Value::record(out));
                 }
                 ConstTask::FinishVariant { enum_id, tag, .. } => {
                     let payload_val = vals.pop().expect("variant payload");

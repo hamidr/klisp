@@ -533,7 +533,7 @@ fn schedule_map_form<'a, 'e>(
     walk: &mut DecodeWalk<'a, 'e>,
 ) -> Option<Value> {
     if pairs.is_empty() {
-        return Some(Value::Record(Arc::new(BTreeMap::new())));
+        return Some(Value::Record(crate::RecordVal::empty()));
     }
     schedule_record(pairs, walk);
     None
@@ -592,7 +592,7 @@ impl Build {
                 for (name, value) in names.into_iter().zip(values) {
                     record.insert(name, value);
                 }
-                Value::Record(Arc::new(record))
+                Value::record(record)
             }
             Build::Some => Value::Option(built.pop().map(Arc::new)),
             Build::Ok => Value::ok(built.pop().unwrap_or_else(Value::nil)),

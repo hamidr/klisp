@@ -541,7 +541,7 @@ let dialect = Dialect::new().command(CommandSig::new(
 
 let compiled = declare_with(&dialect, "notify", r#"(fn [msg] (log! msg))"#)
     .expect("effectful function compiles");
-let stale = compiled.to_artifact_text().replacen(":version 6", ":version 3", 1);
+let stale = compiled.to_artifact_text().replacen(":version 7", ":version 3", 1);
 
 assert_eq!(
     CompiledFn::from_artifact_text(&stale).unwrap_err(),

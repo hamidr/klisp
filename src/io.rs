@@ -2130,7 +2130,7 @@ fn run_journal_encode<'a>(first: JournalEncTask<'a>) -> Value {
                 for (k, v) in keys.into_iter().zip(vals) {
                     r.insert(k, v);
                 }
-                out.push(Value::Record(Arc::new(r)));
+                out.push(Value::record(r));
             }
             JournalEncTask::BuildSome => {
                 let inner = out.pop().expect("some inner");

@@ -1508,7 +1508,7 @@ fn write_call_frame(out: &mut String, frame: &CallFrame, thunks: &RefCell<ThunkT
                 pos,
             } = frame.as_ref();
             out.push_str("[\"update_record\" ");
-            write_rt_value_with_thunks(out, &Value::Record(Arc::clone(record)), thunks);
+            write_rt_value_with_thunks(out, &Value::Record(record.clone()), thunks);
             out.push(' ');
             write_str(out, field);
             out.push(' ');
@@ -7097,18 +7097,18 @@ mod record_artifact_tests {
         let mut fields = BTreeMap::new();
         fields.insert(Arc::from("age"), Value::Int(30));
         fields.insert(Arc::from("name"), Value::text("ada"));
-        let rec = Arc::new(fields);
+        let rec = crate::RecordVal::from_btree_map(fields);
         let empty_map = Value::Map(imbl::OrdMap::new());
 
         let cache = IoCache {
             snapshot: Some(CachedSnapshot {
                 chunks_digest: 42,
-                args: vec![Value::Record(Arc::clone(&rec)), empty_map.clone()],
+                args: vec![Value::Record(rec.clone()), empty_map.clone()],
                 journal: Journal::new(),
                 journal_lineage: None,
                 frames: vec![CallFrame::UpdateRecord(Box::new(
                     crate::eval::UpdateRecordFrame {
-                        record: Arc::clone(&rec),
+                        record: rec.clone(),
                         field: Arc::from("age"),
                         pending: Some((
                             Value::Func(Func(Callable::Builtin(Builtin::Add))),
@@ -7117,9 +7117,9 @@ mod record_artifact_tests {
                         pos: Pos { line: 3, col: 5 },
                     },
                 ))],
-                stack: vec![Value::Record(Arc::clone(&rec)), empty_map.clone()],
+                stack: vec![Value::Record(rec.clone()), empty_map.clone()],
                 pending_name: Arc::from("bump"),
-                pending_args: vec![Value::Record(Arc::clone(&rec))],
+                pending_args: vec![Value::Record(rec.clone())],
                 pending_pipe: None,
             }),
         };
@@ -7129,9 +7129,9 @@ mod record_artifact_tests {
         let snap = decoded.snapshot.expect("snapshot present");
         assert_eq!(
             snap.args,
-            vec![Value::Record(Arc::clone(&rec)), empty_map.clone()]
+            vec![Value::Record(rec.clone()), empty_map.clone()]
         );
-        assert_eq!(snap.pending_args, vec![Value::Record(Arc::clone(&rec))]);
+        assert_eq!(snap.pending_args, vec![Value::Record(rec.clone())]);
         assert!(matches!(
             &snap.frames[0],
             CallFrame::UpdateRecord(frame)
@@ -7140,7 +7140,7 @@ mod record_artifact_tests {
                 && matches!(&frame.pending, Some((_, Value::Int(30))))
                 && frame.pos == Pos { line: 3, col: 5 }
         ));
-        assert_eq!(snap.stack, vec![Value::Record(Arc::clone(&rec)), empty_map]);
+        assert_eq!(snap.stack, vec![Value::Record(rec), empty_map]);
     }
 
     #[test]

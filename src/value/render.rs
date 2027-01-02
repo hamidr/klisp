@@ -4,12 +4,13 @@
 //! `Debug` writes exactly what `#[derive(Debug)]` wrote, in plain and
 //! alternate (`{:#?}`) form, and passes the caller's flags to every leaf.
 
-use super::{write_char, Child, Children, Key, ListVal, OpaqueVal, Value, VariantKey, VariantVal};
+use super::{
+    write_char, Child, Children, Key, ListVal, OpaqueVal, RecordVal, Value, VariantKey, VariantVal,
+};
 use super::{Pipe, PipeHead, PipeStage, PipeVal, StageChain};
 use crate::dyn_val::DynVal;
 use crate::traverse::{DebugOut, Event, Traversal};
 use imbl::{OrdMap, OrdSet};
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
@@ -221,7 +222,7 @@ enum Node<'a> {
     List(&'a ListVal),
     Values(&'a [Value]),
     Entries(&'a OrdMap<Key, Value>),
-    Fields(&'a BTreeMap<Arc<str>, Value>),
+    Fields(&'a RecordVal),
     Keys(&'a OrdSet<Key>),
     Key(&'a Key),
     VariantKey(&'a VariantKey),
@@ -372,7 +373,7 @@ impl<'a> Node<'a> {
             ),
             Node::Fields(fields) => Shape::Items(
                 Brackets::Set,
-                Items::Children(Children::Fields(Box::new(fields.iter()))),
+                Items::Children(Children::Fields(fields.iter())),
             ),
             Node::Keys(keys) => Shape::Items(Brackets::Set, Items::Keys(Box::new(keys.iter()))),
             Node::Key(key) => match key {
