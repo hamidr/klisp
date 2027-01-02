@@ -125,7 +125,7 @@ against external `Signature`s without loading helper source code:
   `(map helper xs)`).
 - Calling an unlinked `CompiledFn` (`!compiled.is_linked()`) fails immediately
   with `CallError::Body` naming the unlinked extern.
-- Unlinked functions serialize to artifact v6 with `:externs` (omitting helper
+- Unlinked functions serialize to artifact v7 with `:externs` (omitting helper
   bytecode) via `to_artifact_text()` or `try_to_artifact_text()`. Linked
   outputs refuse `try_to_artifact_text()` with `ArtifactError::InvalidFormat`
   because their `:expanded` source does not include merged helpers' sources.
@@ -171,7 +171,7 @@ assert!(artifact.contains(":externs"));
 
 let restored = Arc::new(
     CompiledFn::from_artifact_text_with_dialect(&dialect, &artifact)
-        .expect("v6 artifact restores"),
+        .expect("v7 artifact restores"),
 );
 assert!(!restored.is_linked());
 

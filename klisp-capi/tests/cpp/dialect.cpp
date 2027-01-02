@@ -299,8 +299,8 @@ static void given_opaque_dyn_codec_when_registered_in_cpp_then_decode_and_encode
 }
 
 static void given_named_effects_when_registered_in_cpp_then_with_handlers_and_artifacts_work() {
-  CHECK(klisp::header_abi_version == 18);
-  CHECK(klisp::abi_version() == 18);
+  CHECK(klisp::header_abi_version == 19);
+  CHECK(klisp::abi_version() == 19);
   CHECK(klisp::abi_matches());
 
   DialectBuilder builder = OK(DialectBuilder::create());

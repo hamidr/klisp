@@ -387,7 +387,7 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
 
 - `CompiledFn::to_artifact_text() -> String`
 - `CompiledFn::try_to_artifact_text() -> Result<String, ArtifactError>`:
-  serialize a standalone or unlinked function to artifact v6 (including
+  serialize a standalone or unlinked function to artifact v7 (including
   `:externs` when present), returning `ArtifactError::InvalidFormat` on linked
   outputs whose `:expanded` source omits merged helpers.
 - `CompiledFn::from_artifact_text(text) -> Result<CompiledFn, ArtifactError>`
@@ -465,7 +465,7 @@ assert!(text.contains(":meta "));
 let restored = CompiledFn::from_artifact_text(&text).expect("restores :meta");
 assert_eq!(restored.meta(), tagged.meta());
 
-let stale = text.replacen(":version 6", ":version 3", 1);
+let stale = text.replacen(":version 7", ":version 3", 1);
 let recompiled = recompile_artifact(&Dialect::new(), "inc", &stale)
     .expect("recompiles with preserved metadata");
 assert_eq!(recompiled.meta(), tagged.meta());

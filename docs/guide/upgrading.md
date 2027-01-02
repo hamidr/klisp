@@ -3,6 +3,34 @@
 This guide lists breaking changes across `klisp`, `klisp-capi`, and
 `klisp-lazyflow` releases and how to migrate host code.
 
+## Upgrading to `0.19.0`
+
+### `klisp`
+
+- **`Value` container representation changes**:
+  - `Value::Record` now wraps a shape-backed `RecordVal` (re-exported at the
+    crate root) instead of `BTreeMap<Arc<str>, Value>`, sharing a sorted
+    `Arc<[Arc<str>]>` field shape and flat `Box<[Value]>` values. Update host
+    code matching `Value::Record(map)` to use `RecordVal` methods (`get`,
+    `contains_key`, `len`, `is_empty`, `iter`, `keys`, `values`,
+    `from_btree_map`, `to_btree_map`).
+  - `Value::Tuple` now wraps `Arc<[Value]>` instead of `Arc<Vec<Value>>`.
+  - `Value::Result` now wraps `Result<Arc<Value>, Arc<Value>>` instead of
+    `Result<Box<Value>, Box<Value>>`, matching `Value::Option` for O(1)
+    cloning.
+- **Artifact format bumped to version 7 (`ARTIFACT_VERSION = 7`)**:
+  - Artifacts now serialize fused `Op::CallGlobal` and `Op::TailCallGlobal`
+    opcodes (`CACHE_VERSION` remains `3`).
+  - Stored v6 artifacts fail `from_artifact_text*` with
+    `ArtifactError::UnsupportedVersion(6)` and upgrade automatically through
+    `recompile_artifact` / `recompile_artifact_with`.
+
+### `klisp-capi`
+
+- **`KLISP_ABI_VERSION` bumped from `18` to `19`** (tracking the `0.19.0` minor
+  release and `ARTIFACT_VERSION = 7`; no C ABI or `klisp.hpp` signature
+  changes).
+
 ## Upgrading to `0.18.0`
 
 ### `klisp`

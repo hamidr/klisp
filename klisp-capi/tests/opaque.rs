@@ -49,8 +49,8 @@ fn c_str(s: &str) -> (*const c_char, usize) {
 
 #[test]
 fn given_abi_17_and_opaque_constants_then_values_match_spec() {
-    assert_eq!(KLISP_ABI_VERSION, 18);
-    assert_eq!(klisp_abi_version(), 18);
+    assert_eq!(KLISP_ABI_VERSION, 19);
+    assert_eq!(klisp_abi_version(), 19);
     assert_eq!(KLISP_TYPE_KIND_OPAQUE, 16);
     assert_eq!(KLISP_KEY_KIND_OPAQUE, 4);
     assert_eq!(KLISP_VALUE_KIND_OPAQUE, 15);

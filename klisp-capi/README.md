@@ -5,14 +5,14 @@ for embedding `klisp` in non-Rust hosts (ADR-031).
 
 ## ABI and versioning
 
-- `KLISP_ABI_VERSION` tracks the `klisp` 0.x minor version (currently `18`).
+- `KLISP_ABI_VERSION` tracks the `klisp` 0.x minor version (currently `19`).
   Check `klisp_abi_version() == KLISP_ABI_VERSION` at startup and refuse on
   mismatch.
 - All handle types are opaque; every FFI entry point is wrapped in a panic guard
   and returns a `klisp_status` code.
 - `klisp_features()` reports the compiled feature bitmask (`KLISP_FEATURE_BIT_*`).
 
-## Key capabilities in ABI 18
+## Key capabilities in ABI 19
 
 - **Host-named effects and scoped `with` handlers (ADR-058):**
   `klisp_dialect_builder_add_effect` and `klisp_dialect_builder_add_effect_op`

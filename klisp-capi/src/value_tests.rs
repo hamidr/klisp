@@ -1120,8 +1120,8 @@ fn given_bytes_value_and_type_in_capi_when_constructed_inspected_and_keyed_then_
     use crate::value_get::klisp_value_get_bytes;
     use crate::value_new::klisp_value_new_bytes;
 
-    assert_eq!(KLISP_ABI_VERSION, 18);
-    assert_eq!(klisp_abi_version(), 18);
+    assert_eq!(KLISP_ABI_VERSION, 19);
+    assert_eq!(klisp_abi_version(), 19);
 
     let payload = [0u8, 1, 2, 255];
     let v = built(Box::new(move |out, err| unsafe {
