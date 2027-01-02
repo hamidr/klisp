@@ -523,7 +523,7 @@ fn given_dyn_and_match_function_when_called_then_stays_on_fast_path_and_matches_
     );
     let limits = Limits::unbounded(10_000);
     let before = crate::eval::batch_fast_path_bailouts();
-    let out = f.call(&[doc.clone()], &limits);
+    let out = f.call(std::slice::from_ref(&doc), &limits);
     let after = crate::eval::batch_fast_path_bailouts();
     assert_eq!(out.result, Ok(Value::Int(1)));
     assert_eq!(

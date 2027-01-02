@@ -397,7 +397,9 @@ impl RecordVal {
     }
 
     pub fn to_btree_map(&self) -> BTreeMap<Arc<str>, Value> {
-        self.iter().map(|(k, v)| (Arc::clone(k), v.clone())).collect()
+        self.iter()
+            .map(|(k, v)| (Arc::clone(k), v.clone()))
+            .collect()
     }
 
     #[inline]
@@ -793,10 +795,7 @@ impl std::ops::Deref for Captures {
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Callable {
-    Closure {
-        chunk_id: u32,
-        captures: Captures,
-    },
+    Closure { chunk_id: u32, captures: Captures },
     Builtin(Builtin),
     Command(Arc<str>),
     PipeSource(Arc<str>),

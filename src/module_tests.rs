@@ -393,10 +393,7 @@ fn given_declare_with_included_deftype_without_modules_then_aliases_expand_and_l
         std::sync::Arc::from("email"),
         Value::Text("ada@klisp.dev".into()),
     );
-    let out = compiled.call(
-        &[Value::record(rec)],
-        &Limits::unbounded(DEFAULT_FUEL),
-    );
+    let out = compiled.call(&[Value::record(rec)], &Limits::unbounded(DEFAULT_FUEL));
     assert_eq!(out.result.unwrap(), Value::Text("ada@klisp.dev".into()));
 
     let open_src = r#"

@@ -5695,7 +5695,7 @@ fn given_first_class_command_in_hof_inside_with_when_executed_then_intercepts_ea
     let input = Value::list(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
     let expected = Value::list(vec![Value::Int(10), Value::Int(20), Value::Int(30)]);
     assert_eq!(
-        f.call(&[input.clone()], &limits).result,
+        f.call(std::slice::from_ref(&input), &limits).result,
         Ok(expected.clone())
     );
     assert_eq!(

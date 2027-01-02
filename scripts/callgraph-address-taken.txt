@@ -11,6 +11,7 @@ address	<&klisp::ast::Pos as core::fmt::Debug>::fmt
 address	<&klisp::builtins::Builtin as core::fmt::Debug>::fmt
 address	<&klisp::bytecode::Chunk as core::fmt::Debug>::fmt
 address	<&klisp::bytecode::ClosureDesc as core::fmt::Debug>::fmt
+address	<&klisp::bytecode::FieldList as core::fmt::Debug>::fmt
 address	<&klisp::bytecode::Op as core::fmt::Debug>::fmt
 address	<&klisp::bytecode::PatRule as core::fmt::Debug>::fmt
 address	<&klisp::bytecode::PatRuleNode as core::fmt::Debug>::fmt
@@ -96,7 +97,9 @@ address	<<klisp_capi::limits::klisp_limits>::apply<klisp::io::StepOutcome, <klis
 address	<<klisp_capi::limits::klisp_limits>::apply<klisp::io::StepOutcome, <klisp_capi::limits::klisp_limits>::apply_chain<klisp::io::StepOutcome, klisp_capi::step::klisp_compiled_fn_step_cached::{closure#0}::{closure#0}>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
 address	<<std::sync::once::Once>::call_once<klisp_capi::guard::chain_quiet_hook>::{closure#0} as core::ops::function::FnOnce<(&std::sync::once::OnceState,)>>::call_once::{shim:vtable#0}
 address	<<std::sync::once::Once>::call_once_force<<std::sync::once_lock::OnceLock<alloc::boxed::Box<[u64]>>>::initialize<<std::sync::once_lock::OnceLock<alloc::boxed::Box<[u64]>>>::get_or_init<<klisp_capi::pipe::klisp_pipe>::stage_prefix_ids::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(&std::sync::once::OnceState,)>>::call_once::{shim:vtable#0}
-address	<<std::sync::once::Once>::call_once_force<<std::sync::once_lock::OnceLock<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>>>>::initialize<<std::sync::once_lock::OnceLock<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>>>>::get_or_init<klisp::eval::empty_captures::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(&std::sync::once::OnceState,)>>::call_once::{shim:vtable#0}
+address	<<std::sync::once::Once>::call_once_force<<std::sync::once_lock::OnceLock<alloc::sync::Arc<klisp::value::RecordInner>>>::initialize<<std::sync::once_lock::OnceLock<alloc::sync::Arc<klisp::value::RecordInner>>>::get_or_init<<klisp::value::RecordVal>::empty::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(&std::sync::once::OnceState,)>>::call_once::{shim:vtable#0}
+address	<<std::sync::once::Once>::call_once_force<<std::sync::once_lock::OnceLock<core::result::Result<(), klisp::diag::Diagnostic>>>::initialize<<std::sync::once_lock::OnceLock<core::result::Result<(), klisp::diag::Diagnostic>>>::get_or_init<<klisp::Dialect>::validate_io_capabilities::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(&std::sync::once::OnceState,)>>::call_once::{shim:vtable#0}
+address	<<std::sync::once::Once>::call_once_force<<std::sync::once_lock::OnceLock<core::result::Result<alloc::sync::Arc<alloc::collections::btree::set::BTreeSet<alloc::string::String>>, klisp::diag::Diagnostic>>>::initialize<<std::sync::once_lock::OnceLock<core::result::Result<alloc::sync::Arc<alloc::collections::btree::set::BTreeSet<alloc::string::String>>, klisp::diag::Diagnostic>>>::get_or_init<<klisp::Dialect>::validated_opaque_dyn_codec_names::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(&std::sync::once::OnceState,)>>::call_once::{shim:vtable#0}
 address	<<std::sync::once::Once>::call_once_force<<std::sync::once_lock::OnceLock<core::result::Result<klisp::macros::PreludeMacros, klisp::diag::Diagnostic>>>::initialize<<std::sync::once_lock::OnceLock<core::result::Result<klisp::macros::PreludeMacros, klisp::diag::Diagnostic>>>::get_or_init<<klisp::macros::PreludeCache>::get_or_compile::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(&std::sync::once::OnceState,)>>::call_once::{shim:vtable#0}
 address	<alloc::collections::btree::map::BTreeMap<usize, klisp::contract::ParamConstraint> as core::fmt::Debug>::fmt
 address	<alloc::sync::Arc<alloc::vec::Vec<klisp::OpaqueTypeSpec>> as core::fmt::Debug>::fmt
@@ -111,6 +114,7 @@ address	<alloc::sync::Arc<klisp::bytecode::ChunkSet> as core::fmt::Debug>::fmt
 address	<alloc::vec::Vec<klisp::ast::Pos> as core::fmt::Debug>::fmt
 address	<alloc::vec::Vec<klisp::bytecode::Chunk> as core::fmt::Debug>::fmt
 address	<alloc::vec::Vec<klisp::bytecode::ClosureDesc> as core::fmt::Debug>::fmt
+address	<alloc::vec::Vec<klisp::bytecode::FieldList> as core::fmt::Debug>::fmt
 address	<alloc::vec::Vec<klisp::bytecode::Op> as core::fmt::Debug>::fmt
 address	<alloc::vec::Vec<klisp::bytecode::PatRuleNode> as core::fmt::Debug>::fmt
 address	<alloc::vec::Vec<klisp::bytecode::VariantDesc> as core::fmt::Debug>::fmt
@@ -226,7 +230,9 @@ address	<klisp_capi::syntax::klisp_form_info_get_form_position::{closure#0} as c
 address	<klisp_capi::syntax::klisp_form_info_get_head_position::{closure#0} as core::ops::function::FnOnce<(&klisp::syntax::FormInfo,)>>::call_once
 address	<std::sync::once::Once>::call_once::<klisp_capi::guard::chain_quiet_hook>::{closure#0}
 address	<std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLock<alloc::boxed::Box<[u64]>>>::initialize<<std::sync::once_lock::OnceLock<alloc::boxed::Box<[u64]>>>::get_or_init<<klisp_capi::pipe::klisp_pipe>::stage_prefix_ids::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0}
-address	<std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLock<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>>>>::initialize<<std::sync::once_lock::OnceLock<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>>>>::get_or_init<klisp::eval::empty_captures::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0}
+address	<std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLock<alloc::sync::Arc<klisp::value::RecordInner>>>::initialize<<std::sync::once_lock::OnceLock<alloc::sync::Arc<klisp::value::RecordInner>>>::get_or_init<<klisp::value::RecordVal>::empty::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0}
+address	<std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLock<core::result::Result<(), klisp::diag::Diagnostic>>>::initialize<<std::sync::once_lock::OnceLock<core::result::Result<(), klisp::diag::Diagnostic>>>::get_or_init<<klisp::Dialect>::validate_io_capabilities::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0}
+address	<std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLock<core::result::Result<alloc::sync::Arc<alloc::collections::btree::set::BTreeSet<alloc::string::String>>, klisp::diag::Diagnostic>>>::initialize<<std::sync::once_lock::OnceLock<core::result::Result<alloc::sync::Arc<alloc::collections::btree::set::BTreeSet<alloc::string::String>>, klisp::diag::Diagnostic>>>::get_or_init<<klisp::Dialect>::validated_opaque_dyn_codec_names::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0}
 address	<std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLock<core::result::Result<klisp::macros::PreludeMacros, klisp::diag::Diagnostic>>>::initialize<<std::sync::once_lock::OnceLock<core::result::Result<klisp::macros::PreludeMacros, klisp::diag::Diagnostic>>>::get_or_init<<klisp::macros::PreludeCache>::get_or_compile::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0}
 address	<std::sync::poison::PoisonError<std::sync::poison::mutex::MutexGuard<klisp::value::LazyState>> as core::fmt::Debug>::fmt
 address	core::ptr::drop_glue::<<klisp::Dialect>::with_fs_loader<alloc::string::String>::{closure#0}>
@@ -239,6 +245,7 @@ address	core::ptr::drop_glue::<alloc::sync::Arc<klisp::bytecode::ChunkSet>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::ast::Pos>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::bytecode::Chunk>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::bytecode::ClosureDesc>>
+address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::bytecode::FieldList>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::bytecode::Op>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::bytecode::PatRuleNode>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::bytecode::VariantDesc>>

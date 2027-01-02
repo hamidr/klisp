@@ -1235,7 +1235,7 @@ impl ResolvedTypes {
         self.aliases.get(&name).is_some_and(|m| m.has_open)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "modules"))]
     pub(crate) fn alias_closed_type(&self, name: StrId) -> Option<TypeId> {
         match self.aliases.get(&name)?.resolved {
             ResolvedAlias::Closed(id) => Some(id),

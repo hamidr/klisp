@@ -423,6 +423,7 @@ pub(crate) enum DeepTask {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+#[allow(clippy::box_collection)]
 pub(crate) struct HandlerStack(Option<Box<Vec<HandlerFrame>>>);
 
 impl HandlerStack {
@@ -834,6 +835,7 @@ pub(crate) struct Machine<'p, 'l> {
     pub(crate) used: u64,
     charged: usize,
     depth: usize,
+    #[allow(clippy::box_collection)]
     locals_pool: Option<Box<Vec<Vec<Value>>>>,
 }
 
@@ -1232,9 +1234,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                             stack.drain(split..).collect(),
                         )
                     } else {
-                        RecordVal::from_pairs(
-                            fields.keys.iter().cloned().zip(stack.drain(split..)),
-                        )
+                        RecordVal::from_pairs(fields.keys.iter().cloned().zip(stack.drain(split..)))
                     };
                     stack.push(Value::Record(rec));
                     pc += 1;
@@ -4644,7 +4644,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                     }
                 }
-            }
+            },
         }
     }
 }
@@ -5095,10 +5095,7 @@ fn match_rule_lazy(
                 node_idx = *inner;
                 continue;
             }
-            (
-                PatRuleNode::Cons(_, _) | PatRuleNode::Tuple(_) | PatRuleNode::Record(_),
-                _,
-            ) => break,
+            (PatRuleNode::Cons(_, _) | PatRuleNode::Tuple(_) | PatRuleNode::Record(_), _) => break,
             _ => return Ok(MatchOutcome::Failed),
         }
     }
@@ -5771,11 +5768,7 @@ mod runtime_walk_tests {
         assert_eq!(locals[0], Value::Int(1));
         assert_eq!(locals[1], Value::Unit);
 
-        let tuple_val = Value::tuple(vec![
-            Value::Int(10),
-            Value::Int(20),
-            Value::Int(30),
-        ]);
+        let tuple_val = Value::tuple(vec![Value::Int(10), Value::Int(20), Value::Int(30)]);
         let tuple_rule = PatRule {
             nodes: vec![
                 PatRuleNode::Var(0),

@@ -1061,8 +1061,8 @@ fn given_opaque_artifact_when_round_tripped_and_mismatched_then_backcompat_and_f
 }
 
 #[test]
-fn given_dialect_with_opaque_types_when_declaring_multiple_fns_then_validates_once_and_invalidates_on_mutation()
-{
+fn given_dialect_with_opaque_types_when_declaring_multiple_fns_then_validates_once_and_invalidates_on_mutation(
+) {
     let dialect = Dialect::new()
         .opaque_type(OpaqueTypeSpec::new("Uuid").with_key(true))
         .opaque_type(OpaqueTypeSpec::new("Decimal").with_ord(true));
